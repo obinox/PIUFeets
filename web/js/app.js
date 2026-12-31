@@ -34,16 +34,12 @@ const els = {
   player: $("player"),
   overlayCanvas: $("overlay-canvas"),
   emptyState: $("empty-state"),
-  editHint: $("edit-hint"),
   minimapCanvas: $("minimap-canvas"),
   facingReadout: $("facing-readout"),
   stepTags: $("step-tags"),
   presetGroup: $("preset-group"),
   optHeelToe: $("opt-heel-toe"),
-  diffStrip: $("diff-strip"),
-  diffText: $("diff-text"),
-  jumpDiffBtn: $("jump-diff-btn"),
-  resetOverridesBtn: $("reset-overrides-btn"),
+  optTrail: $("opt-trail"),
   wTwist: $("w-twist"),
   wSpin: $("w-spin"),
   wDouble: $("w-double"),
@@ -84,6 +80,7 @@ const state = {
   activeView: "p1", // playfield_id or "both" (for dual_single)
   inspectorPfId: "p1",
   style: { preset: "standard", weights: null, heel_toe: false },
+  showTrail: false,
   syncOffsetMs: 0,
   loopA: null,
   loopB: null,
@@ -230,10 +227,7 @@ function setActivePresetButton(presetName) {
   }
 }
 
-function updateOverrideResetVisibility() {
-  const ov = state.overrides[state.inspectorPfId] || {};
-  els.resetOverridesBtn.classList.toggle("hidden", Object.keys(ov).length === 0);
-}
+function updateOverrideResetVisibility() {}
 
 function updateSummaryPanel() {
   const footing = state.footings[state.inspectorPfId];
@@ -325,40 +319,8 @@ function trackJob(job) {
 
 let recalcTimer = null;
 
-function diffFootingSteps(prevPlan, nextPlan) {
-  if (!prevPlan || !nextPlan || !prevPlan.steps || !nextPlan.steps) return [];
-  const changed = [];
-  const n = Math.min(prevPlan.steps.length, nextPlan.steps.length);
-  for (let i = 0; i < n; i++) {
-    const a = prevPlan.steps[i];
-    const b = nextPlan.steps[i];
-    const sameL = a.left_panels.join(",") === b.left_panels.join(",");
-    const sameR = a.right_panels.join(",") === b.right_panels.join(",");
-    const sameF = a.facing_deg === b.facing_deg;
-    if (!sameL || !sameR || !sameF) {
-      changed.push(b.time_sec);
-    }
-  }
-  return changed;
-}
-
-function updateDiffStrip(changedTimes) {
-  state.changedStepTimes = changedTimes;
-  els.diffStrip.classList.remove("hidden");
-  if (changedTimes.length > 0) {
-    els.diffStrip.classList.add("changed");
-    els.diffText.textContent = `변경됨: ${changedTimes.length}개 스텝`;
-    els.jumpDiffBtn.classList.remove("hidden");
-  } else {
-    els.diffStrip.classList.remove("changed");
-    els.diffText.textContent = "변경 없음 (현재 채보 동일)";
-    els.jumpDiffBtn.classList.add("hidden");
-  }
-}
-
-async function requestFootingUpdate(pfId, { notes = null, overrides = null, trackDiff = false } = {}) {
+async function requestFootingUpdate(pfId, { notes = null, overrides = null } = {}) {
   if (!state.videoId || !pfId) return;
-  const prevPlan = state.footings[pfId];
   const payload = {
     playfield_id: pfId,
     style: state.style,
@@ -370,18 +332,14 @@ async function requestFootingUpdate(pfId, { notes = null, overrides = null, trac
   state.charts[pfId] = res.chart;
   state.footings[pfId] = res.footing;
   state.overrides[pfId] = res.overrides;
-  if (trackDiff && pfId === state.inspectorPfId) {
-    updateDiffStrip(diffFootingSteps(prevPlan, res.footing));
-  }
   state.lastStepIdx = -999;
   updateSummaryPanel();
-  updateOverrideResetVisibility();
 }
 
 async function applyStyleToAllPlayfields() {
   if (!state.layout) return;
   for (const pf of state.layout.playfields) {
-    await requestFootingUpdate(pf.id, { trackDiff: true });
+    await requestFootingUpdate(pf.id);
   }
 }
 
@@ -554,6 +512,10 @@ els.optHeelToe.addEventListener("change", () => {
   scheduleStyleRecalc();
 });
 
+els.optTrail.addEventListener("change", () => {
+  state.showTrail = Boolean(els.optTrail.checked);
+});
+
 for (const [input, out, key, digits] of [
   [els.wTwist, els.valTwist, "twist", 1],
   [els.wSpin, els.valSpin, "spin_bonus", 2],
@@ -561,6 +523,7 @@ for (const [input, out, key, digits] of [
   [els.wBracket, els.valBracket, "bracket", 1],
 ]) {
   input.addEventListener("input", () => {
+    if (state.videoId && !els.player.paused) els.player.pause();
     const val = Number(input.value);
     out.textContent = val.toFixed(digits);
     if (!state.style.weights) {
@@ -576,20 +539,6 @@ for (const [input, out, key, digits] of [
     scheduleStyleRecalc();
   });
 }
-
-els.jumpDiffBtn.addEventListener("click", () => {
-  if (!state.changedStepTimes.length) return;
-  const now = els.player.currentTime + state.syncOffsetMs / 1000;
-  const next = state.changedStepTimes.find((t) => t > now + 0.05) ?? state.changedStepTimes[0];
-  els.player.pause();
-  els.player.currentTime = Math.max(0, next - state.syncOffsetMs / 1000);
-});
-
-els.resetOverridesBtn.addEventListener("click", () => {
-  requestFootingUpdate(state.inspectorPfId, { overrides: {} }).catch((err) =>
-    setStatus(err.message, null, true)
-  );
-});
 
 // Pattern jump buttons
 document.querySelectorAll(".metric-cell[data-jump-tag]").forEach((btn) => {
@@ -641,11 +590,9 @@ els.nextStepBtn.addEventListener("click", () => jumpStep(1));
 
 els.player.addEventListener("play", () => {
   els.playBtn.textContent = "정지";
-  els.editHint.classList.add("hidden");
 });
 els.player.addEventListener("pause", () => {
   els.playBtn.textContent = "재생";
-  if (state.videoId && !state.calibrationMode) els.editHint.classList.remove("hidden");
 });
 
 els.speedGroup.addEventListener("click", (e) => {
@@ -700,25 +647,7 @@ els.overlayCanvas.addEventListener("pointerdown", async (e) => {
     return;
   }
 
-  // Only edit notes when paused (clicking while playing toggles play/pause)
-  if (!els.player.paused) {
-    togglePlay();
-    return;
-  }
-
-  const hit = overlay.pickNoteAt(px, py);
-  if (hit) {
-    state.inspectorPfId = hit.pfId;
-    const nextOv = { ...(state.overrides[hit.pfId] || {}) };
-    if (e.altKey) {
-      delete nextOv[hit.note.id];
-    } else {
-      const currentFoot = nextOv[hit.note.id] || hit.foot || "L";
-      nextOv[hit.note.id] = currentFoot === "L" ? "R" : "L";
-    }
-    await requestFootingUpdate(hit.pfId, { overrides: nextOv });
-    return;
-  }
+  togglePlay();
 });
 
 els.overlayCanvas.addEventListener("pointermove", (e) => {
@@ -826,7 +755,7 @@ function tick() {
       mode: pf.mode,
       footing: state.footings[pf.id],
     }));
-    minimap.renderPlayfields(minimapEntries, tNow);
+    minimap.renderPlayfields(minimapEntries, tNow, { showTrail: state.showTrail });
 
     const inspFooting = state.footings[state.inspectorPfId];
     const inspChart = state.charts[state.inspectorPfId];

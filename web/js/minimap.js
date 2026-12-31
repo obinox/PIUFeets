@@ -242,37 +242,38 @@ export class MinimapRenderer {
    * Render 1 playfield (Single or Double) or 2 playfields side-by-side (Dual Single "양쪽" mode).
    * entries: [{ label, mode, footing }]
    */
-  renderPlayfields(entries, tNow) {
+  renderPlayfields(entries, tNow, options = {}) {
     this.resize();
     const ctx = this.ctx;
     const cw = this.canvas.clientWidth;
     const ch = this.canvas.clientHeight;
     ctx.clearRect(0, 0, cw, ch);
+    const showTrail = Boolean(options.showTrail);
 
     if (!entries || entries.length === 0) {
-      this._renderSingleSlot(ctx, { x: 0, y: 0, w: cw, h: ch }, null, "single", null, tNow, false);
+      this._renderSingleSlot(ctx, { x: 0, y: 0, w: cw, h: ch }, null, "single", null, tNow, false, showTrail);
       return;
     }
 
     if (entries.length === 1) {
       const e = entries[0];
-      this._renderSingleSlot(ctx, { x: 0, y: 0, w: cw, h: ch }, e.label, e.mode, e.footing, tNow, false);
+      this._renderSingleSlot(ctx, { x: 0, y: 0, w: cw, h: ch }, e.label, e.mode, e.footing, tNow, false, showTrail);
       return;
     }
 
     // Dual-Single side-by-side split (P1 left | P2 right)
     const halfW = Math.floor(cw * 0.5);
-    this._renderSingleSlot(ctx, { x: 0, y: 0, w: halfW, h: ch }, entries[0].label, entries[0].mode, entries[0].footing, tNow, true);
+    this._renderSingleSlot(ctx, { x: 0, y: 0, w: halfW, h: ch }, entries[0].label, entries[0].mode, entries[0].footing, tNow, true, showTrail);
     ctx.strokeStyle = "#2b2b30";
     ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.moveTo(halfW + 0.5, 6);
     ctx.lineTo(halfW + 0.5, ch - 6);
     ctx.stroke();
-    this._renderSingleSlot(ctx, { x: halfW, y: 0, w: cw - halfW, h: ch }, entries[1].label, entries[1].mode, entries[1].footing, tNow, true);
+    this._renderSingleSlot(ctx, { x: halfW, y: 0, w: cw - halfW, h: ch }, entries[1].label, entries[1].mode, entries[1].footing, tNow, true, showTrail);
   }
 
-  _renderSingleSlot(ctx, box, label, mode, footing, tNow, compact) {
+  _renderSingleSlot(ctx, box, label, mode, footing, tNow, compact, showTrail) {
     const isDouble = mode === "double";
     const cols = isDouble ? 6 : 3;
     const rows = 3;
@@ -298,7 +299,6 @@ export class MinimapRenderer {
 
     const sample =
       footing && footing.steps ? sampleContinuousPose(footing.steps, tNow, panelCenter, gridToPx) : null;
-    const isHeelToeMode = Boolean(footing && footing.style && footing.style.heel_toe);
 
     // Stage frame
     ctx.strokeStyle = "#2b2b30";
@@ -347,8 +347,8 @@ export class MinimapRenderer {
       }
     }
 
-    // Draw minimum-movement trajectory trails (in heel-toe mode) + active glide trails
-    if (isHeelToeMode) {
+    // Draw trajectory trails when '궤적' toggle is enabled + active glide trails
+    if (showTrail) {
       this._drawMinMovementTrail(ctx, sample.L, FOOT_STYLE.L.stroke);
       this._drawMinMovementTrail(ctx, sample.R, FOOT_STYLE.R.stroke);
     }
