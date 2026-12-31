@@ -1,0 +1,663 @@
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+
+from piufeets.footing.geometry import (
+    FACINGS,
+    MAX_FOOT_SPAN,
+    PANEL_COORDS,
+    classify_bracket_toe_heel,
+    foot_centroid,
+    is_valid_bracket,
+    lane_count_for_mode,
+    panel_distance,
+    project_to_torso,
+    shortest_angle_diff,
+)
+from piufeets.footing.presets import resolve_style_config
+from piufeets.models import (
+    ChartData,
+    ChartNote,
+    FootAssignment,
+    FootingPlan,
+    FootingStep,
+    FootingSummary,
+    FootSide,
+    ModeType,
+    StyleConfig,
+    StyleWeights,
+)
+
+CHORD_WINDOW_SEC = 0.025
+HOLD_RELEASE_EPS = 0.015
+LOW_CONFIDENCE_THRESHOLD = 0.55
+
+
+@dataclass(frozen=True)
+class _StepEvent:
+    time_sec: float
+    pressed_notes: tuple[ChartNote, ...]
+    active_hold_notes: tuple[ChartNote, ...]
+
+
+@dataclass(frozen=True)
+class _DPState:
+    left_panels: tuple[int, ...]
+    right_panels: tuple[int, ...]
+    facing: int
+    last_moved: str  # "L", "R", "BOTH", "NONE"
+    rot_dir: int  # -1, 0, +1
+
+
+def _build_events(chart: ChartData) -> list[_StepEvent]:
+    """Group near-simultaneous notes into chronological step events with active holds."""
+    if not chart.notes:
+        return []
+
+    n_lanes = lane_count_for_mode(chart.mode)
+    valid_notes = [n for n in chart.notes if 0 <= n.lane < n_lanes]
+    valid_notes.sort(key=lambda n: (n.time_sec, n.lane, n.id))
+
+    groups: list[list[ChartNote]] = []
+    for note in valid_notes:
+        if not groups or (note.time_sec - groups[-1][0].time_sec) > CHORD_WINDOW_SEC:
+            groups.append([note])
+        else:
+            groups[-1].append(note)
+
+    events: list[_StepEvent] = []
+    holds = [n for n in valid_notes if n.kind == "hold" and n.end_sec is not None]
+
+    for grp in groups:
+        # Deduplicate same lane inside one chord (keep highest confidence)
+        by_lane: dict[int, ChartNote] = {}
+        for n in grp:
+            if n.lane not in by_lane or n.confidence > by_lane[n.lane].confidence:
+                by_lane[n.lane] = n
+        pressed = tuple(sorted(by_lane.values(), key=lambda x: x.lane))
+        t_mean = round(sum(n.time_sec for n in pressed) / len(pressed), 4)
+        pressed_ids = {n.id for n in pressed}
+        pressed_lanes = {n.lane for n in pressed}
+
+        active_holds: list[ChartNote] = []
+        for h in holds:
+            if h.id in pressed_ids or h.lane in pressed_lanes:
+                continue
+            assert h.end_sec is not None
+            if h.time_sec < t_mean - CHORD_WINDOW_SEC and h.end_sec > t_mean + HOLD_RELEASE_EPS:
+                active_holds.append(h)
+        active_holds.sort(key=lambda x: x.lane)
+
+        events.append(
+            _StepEvent(
+                time_sec=t_mean,
+                pressed_notes=pressed,
+                active_hold_notes=tuple(active_holds),
+            )
+        )
+    return events
+
+
+def _valid_foot_subsets(lanes: list[int]) -> list[tuple[int, ...]]:
+    """Return all valid 0-, 1-, or 2-panel subsets of lanes that a single foot can cover."""
+    out: list[tuple[int, ...]] = [()]
+    for p in lanes:
+        out.append((p,))
+    for i in range(len(lanes)):
+        for j in range(i + 1, len(lanes)):
+            if is_valid_bracket(lanes[i], lanes[j]):
+                out.append((lanes[i], lanes[j]))
+    return out
+
+
+def _generate_foot_splits(
+    event: _StepEvent,
+    overrides: dict[str, FootSide],
+) -> list[tuple[tuple[int, ...], tuple[int, ...]]]:
+    """Partition all required lanes (pressed + active holds) between Left and Right feet."""
+    req_lanes = sorted({n.lane for n in event.pressed_notes} | {n.lane for n in event.active_hold_notes})
+    if not req_lanes or len(req_lanes) > 4:
+        return []
+
+    pinned_L: set[int] = set()
+    pinned_R: set[int] = set()
+    for n in event.pressed_notes:
+        ov = overrides.get(n.id)
+        if ov == "L":
+            pinned_L.add(n.lane)
+        elif ov == "R":
+            pinned_R.add(n.lane)
+
+    if pinned_L & pinned_R:
+        return []
+
+    req_set = set(req_lanes)
+    splits: list[tuple[tuple[int, ...], tuple[int, ...]]] = []
+    for left_sub in _valid_foot_subsets(req_lanes):
+        left_set = set(left_sub)
+        if not pinned_L.issubset(left_set):
+            continue
+        if pinned_R & left_set:
+            continue
+        right_list = sorted(req_set - left_set)
+        if len(right_list) > 2:
+            continue
+        if len(right_list) == 2 and not is_valid_bracket(right_list[0], right_list[1]):
+            continue
+        if not pinned_R.issubset(set(right_list)):
+            continue
+        splits.append((left_sub, tuple(right_list)))
+    return splits
+
+
+def _nearby_rest_panels(anchor_panels: tuple[int, ...], mode: ModeType) -> list[tuple[int, ...]]:
+    """Return plausible resting single-panel placements for an idle foot near anchor_panels."""
+    n_lanes = lane_count_for_mode(mode)
+    ax, ay = foot_centroid(anchor_panels)
+    anchor_set = set(anchor_panels)
+    scored: list[tuple[float, int]] = []
+    for p in range(n_lanes):
+        if p in anchor_set:
+            continue
+        px, py = PANEL_COORDS[p]
+        d = math.hypot(px - ax, py - ay)
+        if d <= 2.6:
+            scored.append((d, p))
+    scored.sort()
+    return [(p,) for _, p in scored[:5]]
+
+
+def _pose_cost(
+    left_panels: tuple[int, ...],
+    right_panels: tuple[int, ...],
+    facing: int,
+    n_required: int,
+    weights: StyleWeights,
+    mode: ModeType,
+) -> float | None:
+    """Evaluate anatomical validity & static posture cost. Returns None if impossible."""
+    l_pos = foot_centroid(left_panels)
+    r_pos = foot_centroid(right_panels)
+    span = math.hypot(r_pos[0] - l_pos[0], r_pos[1] - l_pos[1])
+    if span > MAX_FOOT_SPAN:
+        return None
+
+    lateral, front_back = project_to_torso(l_pos, r_pos, facing)
+    if span > 0.25:
+        lat_ratio = lateral / span
+        # Physically, torso facing cannot diverge more than ~60° from the hip line (R - L).
+        # If lat_ratio < 0.35 (hip-to-torso misalignment > ~70° or crossed legs), prune.
+        if lat_ratio < 0.35:
+            return None
+    elif lateral < -0.2:
+        return None
+
+    cost = 0.0
+    if span > 0.25:
+        # Hip-to-torso alignment cost: strongly favor facing aligned with actual foot line
+        # so the solver reports realistic 90°/180° twists instead of pretending 0°/45°.
+        hip_angle_rad = math.atan2(abs(front_back), max(lateral, 1e-6))
+        hip_deg = math.degrees(hip_angle_rad)
+        if hip_deg > 20.0:
+            cost += ((hip_deg - 20.0) / 22.0) ** 2 * 1.9 * weights.front_back_cross
+        else:
+            cost += (hip_deg / 45.0) * 0.20 * weights.front_back_cross
+
+    # Torso facing twist cost
+    abs_f = abs(facing)
+    if abs_f == 45:
+        cost += 0.35 * weights.twist
+    elif abs_f == 90:
+        cost += 1.00 * weights.twist
+    elif abs_f == 135:
+        cost += 0.72 * weights.back_twist
+    elif abs_f == 180:
+        cost += 1.00 * weights.back_twist
+
+    # Bracket toe/heel alignment + optional bracket preference
+    n_brackets = (1 if len(left_panels) == 2 else 0) + (1 if len(right_panels) == 2 else 0)
+    for foot_side, panels in (("L", left_panels), ("R", right_panels)):
+        if len(panels) == 2:
+            _, _, align_cos = classify_bracket_toe_heel(panels[0], panels[1], facing, foot_side)
+            # Poor ankle alignment relative to torso facing adds ergonomic cost
+            cost += (1.0 - align_cos) * 2.6
+            if align_cos < 0.25:
+                cost += 1.2
+
+    if n_brackets > 0 and n_required <= 2:
+        cost += n_brackets * weights.bracket
+
+    # Subtle natural side preference (L on left half, R on right half)
+    mid_x = 1.0 if mode == "single" else 2.5
+    if facing == 0:
+        if l_pos[0] > mid_x:
+            cost += weights.side_bias * (l_pos[0] - mid_x)
+        if r_pos[0] < mid_x:
+            cost += weights.side_bias * (mid_x - r_pos[0])
+
+    # Slight stretch cost for wide Double splits
+    if span > 2.6:
+        cost += (span - 2.6) * 0.9
+
+    return cost
+
+
+def _transition_cost(
+    prev: _DPState,
+    cur: _DPState,
+    pressed_L: tuple[int, ...],
+    pressed_R: tuple[int, ...],
+    dt: float,
+    weights: StyleWeights,
+    hold_switched: bool,
+    footswitched: bool,
+) -> float:
+    safe_dt = max(0.05, dt)
+    speed_factor = min(2.2, 0.32 / safe_dt)
+    cost = 0.0
+
+    # 1. Double-step penalty
+    if cur.last_moved in ("L", "R") and cur.last_moved == prev.last_moved:
+        cost += weights.double_step * speed_factor
+
+    # 2. Foot travel distance / speed
+    prev_l = foot_centroid(prev.left_panels)
+    prev_r = foot_centroid(prev.right_panels)
+    cur_l = foot_centroid(cur.left_panels)
+    cur_r = foot_centroid(cur.right_panels)
+
+    if pressed_L:
+        dist_l = math.hypot(cur_l[0] - prev_l[0], cur_l[1] - prev_l[1])
+        cost += dist_l * weights.move_speed * (0.45 + 0.55 * speed_factor)
+    if pressed_R:
+        dist_r = math.hypot(cur_r[0] - prev_r[0], cur_r[1] - prev_r[1])
+        cost += dist_r * weights.move_speed * (0.45 + 0.55 * speed_factor)
+
+    # 3. Front-crossover vs back-crossover asymmetry when moving foot swings past pivot
+    if pressed_L and not pressed_R:
+        _, prev_fb = project_to_torso(prev_l, prev_r, prev.facing)
+        _, cur_fb = project_to_torso(cur_l, cur_r, cur.facing)
+        # Moving L behind R (front_back becomes strongly positive -> R ahead, L behind)
+        if cur_fb > 0.8 and cur_fb > prev_fb + 0.5:
+            cost += 0.30 * weights.front_back_cross
+    elif pressed_R and not pressed_L:
+        _, prev_fb_lr = project_to_torso(prev_l, prev_r, prev.facing)
+        _, cur_fb_lr = project_to_torso(cur_l, cur_r, cur.facing)
+        if cur_fb_lr < -0.8 and cur_fb_lr < prev_fb_lr - 0.5:
+            cost += 0.30 * weights.front_back_cross
+
+    # 4. Torso rotation / 360-degree spin continuity
+    delta = shortest_angle_diff(prev.facing, cur.facing)
+    abs_d = abs(delta)
+    if abs_d > 135.0:
+        # Impossible instant 180° teleport on fast notes
+        cost += 14.0 * speed_factor
+    elif abs_d > 0.0:
+        rot_cost = (abs_d / 90.0) * weights.spin_bonus * (0.5 + 0.5 * speed_factor)
+        cur_dir = 1 if delta > 0 else -1
+        # Smooth continuous spin momentum when already turned >= 90° in the same direction
+        if prev.rot_dir == cur_dir and abs(prev.facing) >= 90:
+            rot_cost *= 0.65
+        # Awkward rapid reverse snap while turned
+        elif prev.rot_dir == -cur_dir and abs_d >= 90.0 and safe_dt < 0.35:
+            rot_cost += 1.25 * weights.spin_bonus
+        cost += rot_cost
+
+    # 5. Footswitch & hold-switch penalties
+    if footswitched:
+        cost += 1.4 * (0.5 + 0.5 * speed_factor)
+    if hold_switched:
+        cost += 35.0
+
+    return cost
+
+
+def _idle_options(
+    prev_panels: tuple[int, ...],
+    other_req: tuple[int, ...],
+    mode: ModeType,
+) -> list[tuple[tuple[int, ...], bool]]:
+    """
+    Determine legal placements for a foot that has no required lanes on this step.
+    Returns list of (panels, is_footswitch).
+    """
+    other_set = set(other_req)
+    # If previous foot position is completely free of the active foot's panels, keep it planted
+    if not (set(prev_panels) & other_set):
+        opts: list[tuple[tuple[int, ...], bool]] = []
+        if len(prev_panels) == 1:
+            opts.append((prev_panels, False))
+        else:
+            # Relax a previous bracket onto either individual panel, or keep it
+            opts.append((prev_panels, False))
+            for p in prev_panels:
+                opts.append(((p,), False))
+        return opts
+
+    # Previous foot was occupying a panel now claimed by the other foot -> footswitch step-off
+    return [(rest, True) for rest in _nearby_rest_panels(other_req, mode)]
+
+
+def _expand_initial_states(
+    event: _StepEvent,
+    splits: list[tuple[tuple[int, ...], tuple[int, ...]]],
+    weights: StyleWeights,
+    mode: ModeType,
+) -> dict[_DPState, float]:
+    n_req = len({n.lane for n in event.pressed_notes} | {n.lane for n in event.active_hold_notes})
+    pressed_lanes = {n.lane for n in event.pressed_notes}
+    states: dict[_DPState, float] = {}
+
+    for l_req, r_req in splits:
+        l_cands = [l_req] if l_req else _nearby_rest_panels(r_req, mode)
+        r_cands = [r_req] if r_req else _nearby_rest_panels(l_req, mode)
+        p_l = tuple(p for p in l_req if p in pressed_lanes)
+        p_r = tuple(p for p in r_req if p in pressed_lanes)
+        moved = "BOTH" if (p_l and p_r) else ("L" if p_l else ("R" if p_r else "NONE"))
+
+        for l_pan in l_cands:
+            for r_pan in r_cands:
+                if set(l_pan) & set(r_pan):
+                    continue
+                for facing in FACINGS:
+                    pc = _pose_cost(l_pan, r_pan, facing, n_req, weights, mode)
+                    if pc is None:
+                        continue
+                    # Strongly prefer opening a chart near facing 0° unless forced
+                    init_facing_bias = 0.0 if facing == 0 else (abs(facing) / 90.0) * 1.2
+                    st = _DPState(
+                        left_panels=l_pan,
+                        right_panels=r_pan,
+                        facing=facing,
+                        last_moved=moved,
+                        rot_dir=0,
+                    )
+                    total = pc + init_facing_bias
+                    if st not in states or total < states[st]:
+                        states[st] = total
+    return states
+
+
+def solve_footing(
+    chart: ChartData,
+    style: StyleConfig | None = None,
+    overrides: dict[str, FootSide] | None = None,
+) -> FootingPlan:
+    """
+    Solve globally optimal Pump It Up foot placement via Viterbi DP (with beam pruning for Double).
+    """
+    resolved_style, weights = resolve_style_config(style)
+    override_map = overrides or {}
+    events = _build_events(chart)
+    if not events:
+        return FootingPlan(playfield_id=chart.playfield_id, style=resolved_style)
+
+    beam_width = 120 if chart.mode == "single" else 160
+
+    # DP tables: dp_layers[i] maps _DPState -> (best_cost, prev_state_or_None, extra_flags)
+    dp_layers: list[dict[_DPState, tuple[float, _DPState | None, bool]]] = []
+    unresolved_indices: set[int] = set()
+    # Keep track of the last valid layer index for unresolved skips
+    last_valid_layer_idx: int | None = None
+
+    for idx, event in enumerate(events):
+        splits = _generate_foot_splits(event, override_map)
+        if not splits:
+            unresolved_indices.add(idx)
+            dp_layers.append({})
+            continue
+
+        if last_valid_layer_idx is None:
+            init = _expand_initial_states(event, splits, weights, chart.mode)
+            if not init:
+                unresolved_indices.add(idx)
+                dp_layers.append({})
+                continue
+            trimmed = dict(sorted(init.items(), key=lambda kv: kv[1])[:beam_width])
+            dp_layers.append({st: (cost, None, False) for st, cost in trimmed.items()})
+            last_valid_layer_idx = idx
+            continue
+
+        prev_layer = dp_layers[last_valid_layer_idx]
+        prev_event = events[last_valid_layer_idx]
+        dt = event.time_sec - prev_event.time_sec
+        pressed_lanes = {n.lane for n in event.pressed_notes}
+        hold_lanes = {n.lane for n in event.active_hold_notes}
+        n_req = len(pressed_lanes | hold_lanes)
+
+        next_layer: dict[_DPState, tuple[float, _DPState | None, bool]] = {}
+
+        for prev_st, (prev_cost, _, _) in prev_layer.items():
+            prev_l_set = set(prev_st.left_panels)
+            prev_r_set = set(prev_st.right_panels)
+
+            for l_req, r_req in splits:
+                # Check hold continuity
+                hold_switched = False
+                for h in hold_lanes:
+                    if h in prev_l_set and h not in l_req:
+                        hold_switched = True
+                        break
+                    if h in prev_r_set and h not in r_req:
+                        hold_switched = True
+                        break
+
+                p_l = tuple(p for p in l_req if p in pressed_lanes)
+                p_r = tuple(p for p in r_req if p in pressed_lanes)
+                moved = "BOTH" if (p_l and p_r) else ("L" if p_l else ("R" if p_r else "NONE"))
+
+                l_opts = [(l_req, False)] if l_req else _idle_options(prev_st.left_panels, r_req, chart.mode)
+                r_opts = [(r_req, False)] if r_req else _idle_options(prev_st.right_panels, l_req, chart.mode)
+
+                for l_pan, fs_l in l_opts:
+                    for r_pan, fs_r in r_opts:
+                        if set(l_pan) & set(r_pan):
+                            continue
+                        footswitched = fs_l or fs_r
+
+                        for facing in FACINGS:
+                            pc = _pose_cost(l_pan, r_pan, facing, n_req, weights, chart.mode)
+                            if pc is None:
+                                continue
+
+                            delta = shortest_angle_diff(prev_st.facing, facing)
+                            if delta > 0:
+                                next_rot_dir = 1
+                            elif delta < 0:
+                                next_rot_dir = -1
+                            else:
+                                next_rot_dir = prev_st.rot_dir if abs(facing) >= 90 else 0
+
+                            cur_st = _DPState(
+                                left_panels=l_pan,
+                                right_panels=r_pan,
+                                facing=facing,
+                                last_moved=moved,
+                                rot_dir=next_rot_dir,
+                            )
+                            tc = _transition_cost(
+                                prev_st,
+                                cur_st,
+                                p_l,
+                                p_r,
+                                dt,
+                                weights,
+                                hold_switched,
+                                footswitched,
+                            )
+                            total = prev_cost + pc + tc
+                            existing = next_layer.get(cur_st)
+                            if existing is None or total < existing[0]:
+                                next_layer[cur_st] = (total, prev_st, hold_switched)
+
+        if not next_layer:
+            # Extremely rare: constraints conflicted with beam; mark unresolved and carry on
+            unresolved_indices.add(idx)
+            dp_layers.append({})
+            continue
+
+        if len(next_layer) > beam_width:
+            sorted_items = sorted(next_layer.items(), key=lambda kv: kv[1][0])[:beam_width]
+            next_layer = dict(sorted_items)
+
+        dp_layers.append(next_layer)
+        last_valid_layer_idx = idx
+
+    # Backtrack optimal path across valid layers
+    chosen_states: dict[int, tuple[_DPState, bool]] = {}
+    if last_valid_layer_idx is not None:
+        final_layer = dp_layers[last_valid_layer_idx]
+        best_st = min(final_layer.items(), key=lambda kv: kv[1][0])[0]
+        cur_idx: int | None = last_valid_layer_idx
+        cur_st: _DPState | None = best_st
+        valid_indices = [i for i in range(len(events)) if i not in unresolved_indices]
+        pos = len(valid_indices) - 1
+        while pos >= 0 and cur_st is not None:
+            layer_i = valid_indices[pos]
+            _, prev_st, hold_sw = dp_layers[layer_i][cur_st]
+            chosen_states[layer_i] = (cur_st, hold_sw)
+            cur_st = prev_st
+            pos -= 1
+
+    # Assemble FootingSteps + unwrapped cumulative yaw & pattern tags
+    steps: list[FootingStep] = []
+    summary = FootingSummary(total_steps=len(events))
+    summary.low_confidence_count = sum(
+        1 for n in chart.notes if n.confidence < LOW_CONFIDENCE_THRESHOLD
+    )
+
+    prev_valid_st: _DPState | None = None
+    prev_valid_time: float | None = None
+    cum_yaw = 0.0
+    spin_accum = 0.0
+
+    for idx, event in enumerate(events):
+        if idx not in chosen_states:
+            summary.unresolved_count += 1
+            fallback_l = list(prev_valid_st.left_panels) if prev_valid_st else [0]
+            fallback_r = list(prev_valid_st.right_panels) if prev_valid_st else [4]
+            fallback_f = prev_valid_st.facing if prev_valid_st else 0
+            steps.append(
+                FootingStep(
+                    step_index=idx,
+                    time_sec=event.time_sec,
+                    assignments={},
+                    left_panels=fallback_l,
+                    right_panels=fallback_r,
+                    facing_deg=fallback_f,
+                    cumulative_yaw_deg=round(cum_yaw, 1),
+                    tags=["UNRESOLVED"],
+                )
+            )
+            continue
+
+        st, hold_sw = chosen_states[idx]
+        tags: list[str] = []
+
+        # Update cumulative yaw and detect 360° spins
+        if prev_valid_st is not None:
+            delta = shortest_angle_diff(prev_valid_st.facing, st.facing)
+            cum_yaw += delta
+            if delta != 0:
+                if spin_accum == 0 or (spin_accum > 0 and delta > 0) or (spin_accum < 0 and delta < 0):
+                    spin_accum += delta
+                else:
+                    spin_accum = delta
+                if abs(spin_accum) >= 315.0:
+                    tags.append("SPIN_360")
+                    summary.spin_count += 1
+                    spin_accum = 0.0
+            elif st.facing == 0:
+                spin_accum = 0.0
+
+            # Double-step tag (only meaningful on non-pause intervals)
+            assert prev_valid_time is not None
+            dt = event.time_sec - prev_valid_time
+            if st.last_moved in ("L", "R") and st.last_moved == prev_valid_st.last_moved and dt < 0.65:
+                tags.append("DOUBLE_STEP")
+                summary.double_step_count += 1
+
+        if abs(st.facing) == 180:
+            tags.append("BACK_180")
+            summary.back_180_count += 1
+        elif abs(st.facing) in (90, 135):
+            tags.append("TWIST")
+            summary.twist_count += 1
+
+        if hold_sw:
+            tags.append("HOLD_SWITCH")
+
+        # Toe / Heel assignment for brackets
+        l_toe: int | None = None
+        l_heel: int | None = None
+        r_toe: int | None = None
+        r_heel: int | None = None
+
+        if len(st.left_panels) == 2:
+            l_toe, l_heel, _ = classify_bracket_toe_heel(
+                st.left_panels[0], st.left_panels[1], st.facing, "L"
+            )
+        if len(st.right_panels) == 2:
+            r_toe, r_heel, _ = classify_bracket_toe_heel(
+                st.right_panels[0], st.right_panels[1], st.facing, "R"
+            )
+
+        if len(st.left_panels) == 2 or len(st.right_panels) == 2:
+            tags.append("BRACKET")
+            summary.bracket_count += 1
+
+        # Map each pressed & held note to its FootAssignment
+        assignments: dict[str, FootAssignment] = {}
+        l_set = set(st.left_panels)
+        r_set = set(st.right_panels)
+
+        def _part_for(foot: FootSide, lane: int) -> str:
+            if foot == "L" and len(st.left_panels) == 2:
+                return "toe" if lane == l_toe else "heel"
+            if foot == "R" and len(st.right_panels) == 2:
+                return "toe" if lane == r_toe else "heel"
+            return "full"
+
+        for note in event.pressed_notes:
+            foot: FootSide = "L" if note.lane in l_set else "R"
+            assignments[note.id] = FootAssignment(
+                foot=foot,
+                part=_part_for(foot, note.lane),  # type: ignore[arg-type]
+                lane=note.lane,
+                is_hold_continuation=False,
+            )
+        for note in event.active_hold_notes:
+            foot = "L" if note.lane in l_set else "R"
+            assignments[note.id] = FootAssignment(
+                foot=foot,
+                part=_part_for(foot, note.lane),  # type: ignore[arg-type]
+                lane=note.lane,
+                is_hold_continuation=True,
+            )
+
+        steps.append(
+            FootingStep(
+                step_index=idx,
+                time_sec=event.time_sec,
+                assignments=assignments,
+                left_panels=list(st.left_panels),
+                right_panels=list(st.right_panels),
+                left_toe_lane=l_toe,
+                left_heel_lane=l_heel,
+                right_toe_lane=r_toe,
+                right_heel_lane=r_heel,
+                facing_deg=st.facing,
+                cumulative_yaw_deg=round(cum_yaw, 1),
+                tags=tags,
+            )
+        )
+        prev_valid_st = st
+        prev_valid_time = event.time_sec
+
+    return FootingPlan(
+        playfield_id=chart.playfield_id,
+        style=resolved_style,
+        steps=steps,
+        summary=summary,
+    )

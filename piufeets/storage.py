@@ -1,0 +1,102 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from piufeets.models import ChartData, FootSide, LayoutData, VideoMeta
+
+
+class CacheStorage:
+    """File-backed local cache under data/cache/{video_id}/."""
+
+    def __init__(self, base_dir: Path | str = Path("data/cache")) -> None:
+        self.base_dir = Path(base_dir)
+        self.base_dir.mkdir(parents=True, exist_ok=True)
+
+    def video_dir(self, video_id: str) -> Path:
+        path = self.base_dir / video_id
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    def video_path(self, video_id: str) -> Path:
+        return self.video_dir(video_id) / "video.mp4"
+
+    def has_video(self, video_id: str) -> bool:
+        p = self.base_dir / video_id / "video.mp4"
+        return p.exists() and p.stat().st_size > 0
+
+    def save_meta(self, meta: VideoMeta) -> None:
+        p = self.video_dir(meta.video_id) / "meta.json"
+        p.write_text(meta.model_dump_json(indent=2), encoding="utf-8")
+
+    def load_meta(self, video_id: str) -> VideoMeta | None:
+        p = self.base_dir / video_id / "meta.json"
+        if not p.exists():
+            return None
+        return VideoMeta.model_validate_json(p.read_text(encoding="utf-8"))
+
+    def save_layout(self, video_id: str, layout: LayoutData) -> None:
+        p = self.video_dir(video_id) / "layout.json"
+        p.write_text(layout.model_dump_json(indent=2), encoding="utf-8")
+
+    def load_layout(self, video_id: str) -> LayoutData | None:
+        p = self.base_dir / video_id / "layout.json"
+        if not p.exists():
+            return None
+        return LayoutData.model_validate_json(p.read_text(encoding="utf-8"))
+
+    def save_chart(self, chart: ChartData) -> None:
+        p = self.video_dir(chart.video_id) / f"chart_{chart.playfield_id}.json"
+        p.write_text(chart.model_dump_json(indent=2), encoding="utf-8")
+
+    def load_chart(self, video_id: str, playfield_id: str) -> ChartData | None:
+        p = self.base_dir / video_id / f"chart_{playfield_id}.json"
+        if not p.exists():
+            return None
+        return ChartData.model_validate_json(p.read_text(encoding="utf-8"))
+
+    def load_all_charts(self, video_id: str) -> dict[str, ChartData]:
+        d = self.base_dir / video_id
+        if not d.exists():
+            return {}
+        charts: dict[str, ChartData] = {}
+        for p in sorted(d.glob("chart_*.json")):
+            chart = ChartData.model_validate_json(p.read_text(encoding="utf-8"))
+            charts[chart.playfield_id] = chart
+        return charts
+
+    def clear_charts(self, video_id: str) -> None:
+        d = self.base_dir / video_id
+        if not d.exists():
+            return
+        for p in d.glob("chart_*.json"):
+            p.unlink(missing_ok=True)
+
+    def save_overrides(
+        self, video_id: str, overrides: dict[str, dict[str, FootSide]]
+    ) -> None:
+        p = self.video_dir(video_id) / "footing_overrides.json"
+        p.write_text(json.dumps(overrides, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    def load_overrides(self, video_id: str) -> dict[str, dict[str, FootSide]]:
+        p = self.base_dir / video_id / "footing_overrides.json"
+        if not p.exists():
+            return {}
+        raw = json.loads(p.read_text(encoding="utf-8"))
+        return {
+            pf: {nid: ("L" if foot == "L" else "R") for nid, foot in mapping.items()}
+            for pf, mapping in raw.items()
+        }
+
+    def list_videos(self) -> list[VideoMeta]:
+        items: list[VideoMeta] = []
+        if not self.base_dir.exists():
+            return items
+        for child in self.base_dir.iterdir():
+            if not child.is_dir():
+                continue
+            meta = self.load_meta(child.name)
+            if meta is not None and self.has_video(child.name):
+                items.append(meta)
+        items.sort(key=lambda m: m.created_at or "", reverse=True)
+        return items

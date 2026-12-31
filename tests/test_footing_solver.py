@@ -1,0 +1,186 @@
+from piufeets.footing.solver import solve_footing
+from piufeets.models import ChartData, ChartNote, StyleConfig
+
+
+def _make_chart(
+    lanes_and_times: list[tuple[int, float] | tuple[int, float, float]],
+    mode: str = "single",
+) -> ChartData:
+    notes: list[ChartNote] = []
+    for i, item in enumerate(lanes_and_times):
+        if len(item) == 2:
+            lane, t = item
+            notes.append(ChartNote(id=f"n_{i:04d}", lane=lane, time_sec=t, kind="tap"))
+        else:
+            lane, t, end_t = item
+            notes.append(
+                ChartNote(id=f"n_{i:04d}", lane=lane, time_sec=t, end_sec=end_t, kind="hold")
+            )
+    return ChartData(
+        video_id="test",
+        playfield_id="p1" if mode == "single" else "double",
+        label="S18" if mode == "single" else "D20",
+        mode=mode,  # type: ignore[arg-type]
+        notes=notes,
+    )
+
+
+def test_basic_single_alternation() -> None:
+    # ↙ ● ↘ ● ↖ ● ↗ ● at 8th-note pace
+    seq = [(0, 1.0), (2, 1.2), (4, 1.4), (2, 1.6), (1, 1.8), (2, 2.0), (3, 2.2), (2, 2.4)]
+    chart = _make_chart(seq, "single")
+    plan = solve_footing(chart, StyleConfig(preset="standard"))
+
+    assert len(plan.steps) == 8
+    assert plan.summary.double_step_count == 0
+    feet = [next(iter(s.assignments.values())).foot for s in plan.steps]
+    # Strictly alternating L, R, L, R...
+    for a, b in zip(feet, feet[1:]):
+        assert a != b
+
+
+def test_single_90_degree_twist() -> None:
+    # Classic PIU twist: ↙(0) → ●(2) → ↗(3) → ↘(4) → ●(2) → ↖(1)
+    seq = [(0, 1.0), (2, 1.18), (3, 1.36), (4, 1.54), (2, 1.72), (1, 1.90)]
+    chart = _make_chart(seq, "single")
+    plan = solve_footing(chart, StyleConfig(preset="standard"))
+
+    assert plan.summary.double_step_count == 0
+    assert plan.summary.twist_count >= 1
+    assert any(abs(s.facing_deg) >= 90 for s in plan.steps)
+
+
+def test_continuous_360_degree_spin() -> None:
+    # Neutral setup (↘ R, ↙ L) followed by full 360° spin around outer corners: ↖ → ↗ → ↘ → ↙
+    seq = [(4, 0.78), (0, 1.0), (1, 1.22), (3, 1.44), (4, 1.66), (0, 1.88)]
+    chart = _make_chart(seq, "single")
+    plan_std = solve_footing(chart, StyleConfig(preset="standard"))
+
+    assert plan_std.summary.double_step_count == 0
+    assert plan_std.summary.spin_count >= 1
+    assert any("SPIN_360" in s.tags for s in plan_std.steps)
+    assert any("BACK_180" in s.tags for s in plan_std.steps)
+    assert abs(plan_std.steps[-1].cumulative_yaw_deg) >= 315.0
+
+    # In low_twist mode, the solver should refuse the 360° spin / back-facing stance
+    plan_low = solve_footing(chart, StyleConfig(preset="low_twist"))
+    assert plan_low.summary.spin_count == 0
+    assert plan_low.summary.back_180_count == 0
+
+
+def test_three_note_and_four_note_brackets_with_toe_heel() -> None:
+    # 3-note chord: ↙(0) + ●(2) + ↗(3) -> one foot brackets (↙, ●) or (●, ↗)
+    chart3 = _make_chart([(0, 1.0), (2, 1.0), (3, 1.0)], "single")
+    plan3 = solve_footing(chart3, StyleConfig(preset="standard"))
+    assert len(plan3.steps) == 1
+    step = plan3.steps[0]
+    assert "BRACKET" in step.tags
+    assert len(step.left_panels) + len(step.right_panels) == 3
+    if len(step.left_panels) == 2:
+        assert step.left_toe_lane is not None and step.left_heel_lane is not None
+        assert {step.left_toe_lane, step.left_heel_lane} == set(step.left_panels)
+    else:
+        assert step.right_toe_lane is not None and step.right_heel_lane is not None
+        assert {step.right_toe_lane, step.right_heel_lane} == set(step.right_panels)
+
+    # 4-note chord: ↙(0) + ●(2) + ↗(3) + ↘(4)? Wait: (0,2) and (3,4) isn't valid because (3,4) dist=2.
+    # Valid Double 4-note quad: P1↙(0)+P1●(2) + P1↗(3)+P2↖(6)
+    chart4 = _make_chart([(0, 1.0), (2, 1.0), (3, 1.0), (6, 1.0)], "double")
+    plan4 = solve_footing(chart4, StyleConfig(preset="standard"))
+    s4 = plan4.steps[0]
+    assert "BRACKET" in s4.tags
+    assert len(s4.left_panels) == 2 and len(s4.right_panels) == 2
+    assert set(s4.left_panels) | set(s4.right_panels) == {0, 2, 3, 6}
+
+
+def test_hold_pinning_forces_other_foot_to_step() -> None:
+    # Hold ↙(0) from t=1.0 to t=2.5 while tapping ●(2), ↗(3), ↘(4)
+    seq = [
+        (0, 1.0, 2.5),
+        (2, 1.3),
+        (3, 1.6),
+        (4, 1.9),
+    ]
+    chart = _make_chart(seq, "single")
+    plan = solve_footing(chart, StyleConfig(preset="standard"))
+
+    hold_foot = plan.steps[0].assignments["n_0000"].foot
+    for step in plan.steps[1:]:
+        # Hold remains pinned on the same foot
+        assert step.assignments["n_0000"].foot == hold_foot
+        assert step.assignments["n_0000"].is_hold_continuation is True
+        # Taps on 3 and 4 must be hit by the opposite foot (not hold_foot)
+        for nid, asn in step.assignments.items():
+            if nid != "n_0000" and asn.lane in (3, 4):
+                assert asn.foot != hold_foot
+
+
+def test_double_10_panel_traversal_and_center_bridge_bracket() -> None:
+    # Walk from P1 left across center to P2 right, ending with Double center 3-note bracket (P1●, P1↗, P2↖)
+    seq = [
+        (0, 1.0),
+        (2, 1.2),
+        (4, 1.4),
+        (5, 1.6),
+        (7, 1.8),
+        (8, 2.0),
+        # Center 3-note bracket: P1●(2) + P1↗(3) + P2↖(6)
+        (2, 2.4),
+        (3, 2.4),
+        (6, 2.4),
+    ]
+    chart = _make_chart(seq, "double")
+    plan = solve_footing(chart, StyleConfig(preset="standard"))
+
+    assert plan.summary.unresolved_count == 0
+    assert plan.summary.double_step_count == 0
+    last = plan.steps[-1]
+    assert "BRACKET" in last.tags
+    assert set(last.left_panels) | set(last.right_panels) == {2, 3, 6}
+
+
+def test_bracket_preset_vs_standard_on_fast_jumps() -> None:
+    # Fast repeated adjacent 2-panel jumps: (↙, ●) then (↗, ●) -> bracket preset should bracket cleanly
+    seq = [
+        (0, 1.0), (2, 1.0),
+        (3, 1.18), (4, 1.18),
+        (0, 1.36), (2, 1.36),
+    ]
+    # Wait: (3,4) isn't bracketable, use (0,2) then (2,3) then (0,2)
+    seq2 = [
+        (0, 1.0), (2, 1.0),
+        (3, 1.16), (2, 1.16),
+        (0, 1.32), (2, 1.32),
+    ]
+    chart = _make_chart(seq2, "single")
+    plan_bracket = solve_footing(chart, StyleConfig(preset="bracket"))
+    plan_std = solve_footing(chart, StyleConfig(preset="standard"))
+
+    assert plan_bracket.summary.bracket_count >= plan_std.summary.bracket_count
+
+
+def test_manual_override_pins_foot() -> None:
+    seq = [(0, 1.0), (2, 1.2), (4, 1.4)]
+    chart = _make_chart(seq, "single")
+    plan_default = solve_footing(chart)
+    assert plan_default.steps[0].assignments["n_0000"].foot == "L"
+
+    # Force n_0000 to Right foot
+    plan_overridden = solve_footing(chart, overrides={"n_0000": "R"})
+    assert plan_overridden.steps[0].assignments["n_0000"].foot == "R"
+
+
+def test_impossible_5_note_chord_marks_unresolved_without_crashing() -> None:
+    seq = [
+        (0, 1.0),
+        (0, 1.5), (1, 1.5), (2, 1.5), (3, 1.5), (4, 1.5),  # 5 notes at once!
+        (4, 2.0),
+    ]
+    chart = _make_chart(seq, "single")
+    plan = solve_footing(chart)
+
+    assert len(plan.steps) == 3
+    assert plan.summary.unresolved_count == 1
+    assert "UNRESOLVED" in plan.steps[1].tags
+    assert len(plan.steps[0].assignments) == 1
+    assert len(plan.steps[2].assignments) == 1
