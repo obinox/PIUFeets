@@ -19,11 +19,12 @@ export async function scanYouTubeViaTabCapture({
     throw new Error("이 브라우저는 탭 화면 캡처(getDisplayMedia)를 지원하지 않습니다. Chrome 또는 Edge를 사용해 주세요.");
   }
 
-  // Request current-tab capture
+  // Request current-tab capture (exclude mouse cursor)
   const stream = await navigator.mediaDevices.getDisplayMedia({
     video: {
       frameRate: { ideal: 60, max: 60 },
       displaySurface: "browser",
+      cursor: "never",
     },
     audio: false,
     preferCurrentTab: true,
