@@ -205,30 +205,19 @@ function transitionCost(
   let cost = 0;
 
   if ((cur.lastMoved === "L" || cur.lastMoved === "R") && cur.lastMoved === prev.lastMoved) {
-    const isBracketRoll =
-      safeDt <= 0.135 &&
-      ((cur.lastMoved === "L" &&
-        cur.leftPanels.length === 2 &&
-        prev.leftPanels.every((p) => cur.leftPanels.includes(p))) ||
-        (cur.lastMoved === "R" &&
-          cur.rightPanels.length === 2 &&
-          prev.rightPanels.every((p) => cur.rightPanels.includes(p))));
     const isSamePanelJack =
       (cur.lastMoved === "L" && cur.leftPanels.join(",") === prev.leftPanels.join(",")) ||
       (cur.lastMoved === "R" && cur.rightPanels.join(",") === prev.rightPanels.join(","));
-
-    if (isBracketRoll) {
-      cost += 0.65;
-    } else if (isSamePanelJack) {
-      const dsMult = safeDt <= 0.15 ? Math.min(2.4, 0.28 / safeDt) : 0.35 * Math.pow(0.18 / safeDt, 2.4);
-      cost += weights.double_step * dsMult;
+    let dsMult;
+    if (isSamePanelJack) {
+      dsMult = safeDt <= 0.15 ? Math.min(2.4, 0.28 / safeDt) : 0.35 * Math.pow(0.18 / safeDt, 2.4);
     } else {
-      let dsMult = safeDt <= 0.22 ? Math.min(2.4, 0.30 / safeDt) : Math.pow(0.215 / safeDt, 2.6);
+      dsMult = safeDt <= 0.22 ? Math.min(2.4, 0.30 / safeDt) : Math.pow(0.215 / safeDt, 2.6);
       const dtOther = cur.lastMoved === "L" ? dtAvailR : dtAvailL;
       if (dtOther <= 0.045) dsMult *= 0.12;
       else if (dtOther < 0.15 && safeDt >= 0.16) dsMult *= 0.30;
-      cost += weights.double_step * dsMult;
     }
+    cost += weights.double_step * dsMult;
   }
 
   const prevL = footCentroid(prev.leftPanels);
@@ -415,23 +404,6 @@ export function solveFooting(chart, style = null, overrides = null) {
         const lOpts = lReq.length ? [[lReq, false]] : idleOptions(prevSt.leftPanels, rReq, chart.mode);
         const rOpts = rReq.length ? [[rReq, false]] : idleOptions(prevSt.rightPanels, lReq, chart.mode);
 
-        if (dt <= 0.135 && holdLanes.size > 0) {
-          if (lReq.length === 1 && prevSt.leftPanels.length === 1 && !holdLanes.has(lReq[0])) {
-            const pPrev = prevSt.leftPanels[0];
-            const pCur = lReq[0];
-            if (pPrev !== pCur && isValidBracket(pPrev, pCur)) {
-              lOpts.push([[pPrev, pCur].sort((a, b) => a - b), false]);
-            }
-          }
-          if (rReq.length === 1 && prevSt.rightPanels.length === 1 && !holdLanes.has(rReq[0])) {
-            const pPrev = prevSt.rightPanels[0];
-            const pCur = rReq[0];
-            if (pPrev !== pCur && isValidBracket(pPrev, pCur)) {
-              rOpts.push([[pPrev, pCur].sort((a, b) => a - b), false]);
-            }
-          }
-        }
-
         for (const [lPan, fsL] of lOpts) {
           for (const [rPan, fsR] of rOpts) {
             if (!panelsDisjoint(lPan, rPan)) continue;
@@ -466,34 +438,7 @@ export function solveFooting(chart, style = null, overrides = null) {
                 holdSw,
                 footswitched
               );
-              let rollRefund = 0;
-              if (dt <= 0.135 && holdLanes.size > 0 && nReq <= 2) {
-                const lRoll =
-                  lPan.length === 2 &&
-                  prevSt.leftPanels.length === 1 &&
-                  lPan.includes(prevSt.leftPanels[0]);
-                const rRoll =
-                  rPan.length === 2 &&
-                  prevSt.rightPanels.length === 1 &&
-                  rPan.includes(prevSt.rightPanels[0]);
-                if (lRoll || rRoll) rollRefund = weights.bracket;
-              }
-              let keepBracketRefund = 0;
-              if (nReq <= 2) {
-                const lKeep =
-                  lPan.length === 2 &&
-                  lPan.join(",") === prevSt.leftPanels.join(",") &&
-                  pL.length === 0 &&
-                  lPan.some((p) => holdLanes.has(p));
-                const rKeep =
-                  rPan.length === 2 &&
-                  rPan.join(",") === prevSt.rightPanels.join(",") &&
-                  pR.length === 0 &&
-                  rPan.some((p) => holdLanes.has(p));
-                if (lKeep || rKeep) keepBracketRefund = weights.bracket;
-              }
-              const total =
-                prevEntry.cost + pc - rollRefund - keepBracketRefund + holdBackPen + holdBracketPen + tc;
+              const total = prevEntry.cost + pc + holdBackPen + holdBracketPen + tc;
               const k = stateKey(curSt);
               const ex = nextLayer.get(k);
               if (!ex || total < ex.cost) {
@@ -692,42 +637,6 @@ export function solveFooting(chart, style = null, overrides = null) {
 
     prevValidSt = st;
     prevValidTime = event.time_sec;
-  }
-
-  // Post-pass: plant directly on the bracket position for fast bracket-rolls (<=0.14s)
-  // so the footpad UI lands once and stays still instead of twitching into the bracket.
-  for (let i = 0; i < steps.length - 1; i++) {
-    const curS = steps[i];
-    const nxtS = steps[i + 1];
-    if (nxtS.time_sec - curS.time_sec > 0.14) continue;
-    if (
-      curS.left_panels.length === 1 &&
-      nxtS.left_panels.length === 2 &&
-      nxtS.left_panels.includes(curS.left_panels[0]) &&
-      !nxtS.left_panels.some((p) => curS.right_panels.includes(p))
-    ) {
-      curS.left_panels = [...nxtS.left_panels];
-      curS.left_toe_lane = nxtS.left_toe_lane;
-      curS.left_heel_lane = nxtS.left_heel_lane;
-      if (nxtS.tags.includes("DOUBLE_STEP")) {
-        nxtS.tags = nxtS.tags.filter((t) => t !== "DOUBLE_STEP");
-        summary.double_step_count = Math.max(0, summary.double_step_count - 1);
-      }
-    }
-    if (
-      curS.right_panels.length === 1 &&
-      nxtS.right_panels.length === 2 &&
-      nxtS.right_panels.includes(curS.right_panels[0]) &&
-      !nxtS.right_panels.some((p) => curS.left_panels.includes(p))
-    ) {
-      curS.right_panels = [...nxtS.right_panels];
-      curS.right_toe_lane = nxtS.right_toe_lane;
-      curS.right_heel_lane = nxtS.right_heel_lane;
-      if (nxtS.tags.includes("DOUBLE_STEP")) {
-        nxtS.tags = nxtS.tags.filter((t) => t !== "DOUBLE_STEP");
-        summary.double_step_count = Math.max(0, summary.double_step_count - 1);
-      }
-    }
   }
 
   return { playfield_id: chart.playfield_id, style: resolvedStyle, steps, summary };

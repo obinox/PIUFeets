@@ -260,36 +260,19 @@ def _transition_cost(
     cost = 0.0
 
     # 1. Physiological non-linear double-step & same-panel jack penalty
-    #    - Bracket-roll (fast <=0.13s adjacent step where one foot expands into a 2-panel bracket
-    #      covering both previous & current panel without lifting): zero double-step penalty!
+    #    - Fast streams (dt <= 0.15s): steep penalty enforces strict L/R alternation & twists/spins.
+    #    - Same-panel jack (dt >= 0.18s): cheap & natural (tap the panel your foot is already on).
+    #    - Diff-panel double-step: strong through 8th-note spins (dt <= 0.22s), relaxes on pauses.
     if cur.last_moved in ("L", "R") and cur.last_moved == prev.last_moved:
-        is_bracket_roll = (
-            safe_dt <= 0.135
-            and (
-                (
-                    cur.last_moved == "L"
-                    and len(cur.left_panels) == 2
-                    and set(prev.left_panels).issubset(set(cur.left_panels))
-                )
-                or (
-                    cur.last_moved == "R"
-                    and len(cur.right_panels) == 2
-                    and set(prev.right_panels).issubset(set(cur.right_panels))
-                )
-            )
-        )
         is_same_panel_jack = (
             (cur.last_moved == "L" and cur.left_panels == prev.left_panels)
             or (cur.last_moved == "R" and cur.right_panels == prev.right_panels)
         )
-        if is_bracket_roll:
-            cost += 0.65
-        elif is_same_panel_jack:
+        if is_same_panel_jack:
             if safe_dt <= 0.15:
                 ds_mult = min(2.4, 0.28 / safe_dt)
             else:
                 ds_mult = 0.35 * ((0.18 / safe_dt) ** 2.4)
-            cost += weights.double_step * ds_mult
         else:
             if safe_dt <= 0.22:
                 ds_mult = min(2.4, 0.30 / safe_dt)
@@ -302,7 +285,7 @@ def _transition_cost(
                 ds_mult *= 0.12
             elif dt_other < 0.15 and safe_dt >= 0.16:
                 ds_mult *= 0.30
-            cost += weights.double_step * ds_mult
+        cost += weights.double_step * ds_mult
 
     # 2. Foot travel distance / speed using actual post-hold available travel time per foot
     prev_l = foot_centroid(prev.left_panels)
@@ -523,18 +506,6 @@ def solve_footing(
                 l_opts = [(l_req, False)] if l_req else _idle_options(prev_st.left_panels, r_req, chart.mode)
                 r_opts = [(r_req, False)] if r_req else _idle_options(prev_st.right_panels, l_req, chart.mode)
 
-                # Fast bracket-roll option (dt <= 0.135s): ONLY when an active hold pins the other foot,
-                # allow the free foot hitting an adjacent panel to expand into a 2-panel bracket without lifting!
-                if dt <= 0.135 and hold_lanes:
-                    if len(l_req) == 1 and len(prev_st.left_panels) == 1 and not (set(l_req) & hold_lanes):
-                        p_prev, p_cur = prev_st.left_panels[0], l_req[0]
-                        if p_prev != p_cur and is_valid_bracket(p_prev, p_cur):
-                            l_opts = list(l_opts) + [(tuple(sorted((p_prev, p_cur))), False)]
-                    if len(r_req) == 1 and len(prev_st.right_panels) == 1 and not (set(r_req) & hold_lanes):
-                        p_prev, p_cur = prev_st.right_panels[0], r_req[0]
-                        if p_prev != p_cur and is_valid_bracket(p_prev, p_cur):
-                            r_opts = list(r_opts) + [(tuple(sorted((p_prev, p_cur))), False)]
-
                 for l_pan, fs_l in l_opts:
                     for r_pan, fs_r in r_opts:
                         if set(l_pan) & set(r_pan):
@@ -584,31 +555,7 @@ def solve_footing(
                                 hold_switched,
                                 footswitched,
                             )
-                            # On a fast hold-constrained bracket-roll (<=0.135s covering prev+cur adjacent panels),
-                            # refund the optional-bracket surcharge since rolling IS a natural bracket.
-                            roll_refund = 0.0
-                            if dt <= 0.135 and hold_lanes and n_req <= 2:
-                                if (
-                                    len(l_pan) == 2
-                                    and len(prev_st.left_panels) == 1
-                                    and prev_st.left_panels[0] in l_pan
-                                ) or (
-                                    len(r_pan) == 2
-                                    and len(prev_st.right_panels) == 1
-                                    and prev_st.right_panels[0] in r_pan
-                                ):
-                                    roll_refund = weights.bracket
-
-                            # Keep an already-planted bracket stationary while one of its panels
-                            # continues holding (no need to slide the foot onto the single hold panel!)
-                            keep_bracket_refund = 0.0
-                            if n_req <= 2 and (
-                                (len(l_pan) == 2 and l_pan == prev_st.left_panels and not p_l and (set(l_pan) & hold_lanes))
-                                or (len(r_pan) == 2 and r_pan == prev_st.right_panels and not p_r and (set(r_pan) & hold_lanes))
-                            ):
-                                keep_bracket_refund = weights.bracket
-
-                            total = prev_cost + pc - roll_refund - keep_bracket_refund + hold_back_pen + hold_bracket_pen + tc
+                            total = prev_cost + pc + hold_back_pen + hold_bracket_pen + tc
                             existing = next_layer.get(cur_st)
                             if existing is None or total < existing[0]:
                                 next_layer[cur_st] = (total, prev_st, hold_switched)
@@ -776,39 +723,6 @@ def solve_footing(
         )
         prev_valid_st = st
         prev_valid_time = event.time_sec
-
-    # Post-pass: when a foot enters a fast bracket-roll (step i single [p] -> step i+1 bracket [p, q]
-    # within <=0.14s, e.g. D21 ending P2↙ tap + P1↘ hold), plant the foot directly on [p, q] at step i
-    # so the footpad UI lands once and stays completely still instead of twitching 70ms later.
-    for i in range(len(steps) - 1):
-        cur_s = steps[i]
-        nxt_s = steps[i + 1]
-        if nxt_s.time_sec - cur_s.time_sec > 0.14:
-            continue
-        if (
-            len(cur_s.left_panels) == 1
-            and len(nxt_s.left_panels) == 2
-            and cur_s.left_panels[0] in nxt_s.left_panels
-            and not (set(nxt_s.left_panels) & set(cur_s.right_panels))
-        ):
-            cur_s.left_panels = list(nxt_s.left_panels)
-            cur_s.left_toe_lane = nxt_s.left_toe_lane
-            cur_s.left_heel_lane = nxt_s.left_heel_lane
-            if "DOUBLE_STEP" in nxt_s.tags:
-                nxt_s.tags = [t for t in nxt_s.tags if t != "DOUBLE_STEP"]
-                summary.double_step_count = max(0, summary.double_step_count - 1)
-        if (
-            len(cur_s.right_panels) == 1
-            and len(nxt_s.right_panels) == 2
-            and cur_s.right_panels[0] in nxt_s.right_panels
-            and not (set(nxt_s.right_panels) & set(cur_s.left_panels))
-        ):
-            cur_s.right_panels = list(nxt_s.right_panels)
-            cur_s.right_toe_lane = nxt_s.right_toe_lane
-            cur_s.right_heel_lane = nxt_s.right_heel_lane
-            if "DOUBLE_STEP" in nxt_s.tags:
-                nxt_s.tags = [t for t in nxt_s.tags if t != "DOUBLE_STEP"]
-                summary.double_step_count = max(0, summary.double_step_count - 1)
 
     return FootingPlan(
         playfield_id=chart.playfield_id,
