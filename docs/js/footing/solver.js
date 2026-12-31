@@ -415,15 +415,15 @@ export function solveFooting(chart, style = null, overrides = null) {
         const lOpts = lReq.length ? [[lReq, false]] : idleOptions(prevSt.leftPanels, rReq, chart.mode);
         const rOpts = rReq.length ? [[rReq, false]] : idleOptions(prevSt.rightPanels, lReq, chart.mode);
 
-        if (dt <= 0.135) {
-          if (lReq.length === 1 && prevSt.leftPanels.length === 1) {
+        if (dt <= 0.135 && holdLanes.size > 0) {
+          if (lReq.length === 1 && prevSt.leftPanels.length === 1 && !holdLanes.has(lReq[0])) {
             const pPrev = prevSt.leftPanels[0];
             const pCur = lReq[0];
             if (pPrev !== pCur && isValidBracket(pPrev, pCur)) {
               lOpts.push([[pPrev, pCur].sort((a, b) => a - b), false]);
             }
           }
-          if (rReq.length === 1 && prevSt.rightPanels.length === 1) {
+          if (rReq.length === 1 && prevSt.rightPanels.length === 1 && !holdLanes.has(rReq[0])) {
             const pPrev = prevSt.rightPanels[0];
             const pCur = rReq[0];
             if (pPrev !== pCur && isValidBracket(pPrev, pCur)) {
@@ -467,7 +467,7 @@ export function solveFooting(chart, style = null, overrides = null) {
                 footswitched
               );
               let rollRefund = 0;
-              if (dt <= 0.135 && nReq <= 2) {
+              if (dt <= 0.135 && holdLanes.size > 0 && nReq <= 2) {
                 const lRoll =
                   lPan.length === 2 &&
                   prevSt.leftPanels.length === 1 &&

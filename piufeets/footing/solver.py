@@ -523,15 +523,14 @@ def solve_footing(
                 l_opts = [(l_req, False)] if l_req else _idle_options(prev_st.left_panels, r_req, chart.mode)
                 r_opts = [(r_req, False)] if r_req else _idle_options(prev_st.right_panels, l_req, chart.mode)
 
-                # Fast bracket-roll option (dt <= 0.135s): when a foot hits a panel adjacent to
-                # the panel it was just on, allow keeping the foot planted as a 2-panel bracket
-                # covering both panels without lifting/moving!
-                if dt <= 0.135:
-                    if len(l_req) == 1 and len(prev_st.left_panels) == 1:
+                # Fast bracket-roll option (dt <= 0.135s): ONLY when an active hold pins the other foot,
+                # allow the free foot hitting an adjacent panel to expand into a 2-panel bracket without lifting!
+                if dt <= 0.135 and hold_lanes:
+                    if len(l_req) == 1 and len(prev_st.left_panels) == 1 and not (set(l_req) & hold_lanes):
                         p_prev, p_cur = prev_st.left_panels[0], l_req[0]
                         if p_prev != p_cur and is_valid_bracket(p_prev, p_cur):
                             l_opts = list(l_opts) + [(tuple(sorted((p_prev, p_cur))), False)]
-                    if len(r_req) == 1 and len(prev_st.right_panels) == 1:
+                    if len(r_req) == 1 and len(prev_st.right_panels) == 1 and not (set(r_req) & hold_lanes):
                         p_prev, p_cur = prev_st.right_panels[0], r_req[0]
                         if p_prev != p_cur and is_valid_bracket(p_prev, p_cur):
                             r_opts = list(r_opts) + [(tuple(sorted((p_prev, p_cur))), False)]
@@ -585,10 +584,10 @@ def solve_footing(
                                 hold_switched,
                                 footswitched,
                             )
-                            # On a fast bracket-roll (<=0.135s covering prev+cur adjacent panels),
+                            # On a fast hold-constrained bracket-roll (<=0.135s covering prev+cur adjacent panels),
                             # refund the optional-bracket surcharge since rolling IS a natural bracket.
                             roll_refund = 0.0
-                            if dt <= 0.135 and n_req <= 2:
+                            if dt <= 0.135 and hold_lanes and n_req <= 2:
                                 if (
                                     len(l_pan) == 2
                                     and len(prev_st.left_panels) == 1
