@@ -321,9 +321,11 @@ def _extract_lane_notes(
     notes: list[ChartNote] = []
     body_floor = float(np.percentile(body_signal[valid_t], 25)) if np.any(valid_t) else 0.0
     body_thresh = max(0.24, body_floor + 0.20)
-    # Expected temporal duration of a single tap arrow crossing a point
+    # Expected temporal duration of a single tap arrow crossing a point.
+    # Since the peak sits near the arrow center, a single tap trails ~0.5 * tap_frames,
+    # while even a short 16th-note hold trails >= ~1.4 * tap_frames (including tail cap).
     tap_frames = max(2.5, arrow_h_rows / max(0.5, median_v))
-    min_hold_frames = max(6, int(round(tap_frames * 1.9)))
+    min_hold_frames = max(5, int(round(tap_frames * 1.25)))
 
     active_hold_until = -1
     for p_i, pk in enumerate(peaks):

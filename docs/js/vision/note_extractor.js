@@ -461,7 +461,7 @@ function extractLaneNotesDirect(rawLane, timestamps, nRaw, stripH, vPerEval, t0,
   const bodyFloor = percentileSorted(validBodies, 0.25);
   const bodyThresh = Math.max(0.20, bodyFloor + 0.18);
   const tapFrames = Math.max(2.0, arrowHRows / Math.max(0.4, medianV));
-  const minHoldFrames = Math.max(5, Math.round(tapFrames * 1.9));
+  const minHoldFrames = Math.max(4, Math.round(tapFrames * 1.25));
 
   const notes = [];
   let activeHoldUntil = -1;
