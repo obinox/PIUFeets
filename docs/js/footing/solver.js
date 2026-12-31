@@ -204,7 +204,7 @@ function transitionCost(
   const speedFactor = Math.min(2.2, 0.32 / safeDt);
   let cost = 0;
 
-  if ((cur.lastMoved === "L" || cur.lastMoved === "R") && cur.lastMoved === prev.lastMoved) {
+  if ((cur.lastMoved === "L" || cur.lastMoved === "R") && cur.lastMoved === prev.lastMoved && safeDt < 0.55) {
     const isSamePanelJack =
       (cur.lastMoved === "L" && cur.leftPanels.join(",") === prev.leftPanels.join(",")) ||
       (cur.lastMoved === "R" && cur.rightPanels.join(",") === prev.rightPanels.join(","));
@@ -226,12 +226,16 @@ function transitionCost(
   const curR = footCentroid(cur.rightPanels);
 
   if (pressedL.length > 0) {
-    const sfL = Math.min(3.8, 0.32 / Math.max(0.04, dtAvailL));
-    cost += Math.hypot(curL[0] - prevL[0], curL[1] - prevL[1]) * weights.move_speed * (0.45 + 0.55 * sfL);
+    const dL = Math.max(0.04, dtAvailL);
+    const sfL = Math.min(3.8, 0.32 / dL);
+    const pauseDecayL = dL <= 0.35 ? 1.0 : Math.pow(0.35 / dL, 1.5);
+    cost += Math.hypot(curL[0] - prevL[0], curL[1] - prevL[1]) * weights.move_speed * (0.45 + 0.55 * sfL) * pauseDecayL;
   }
   if (pressedR.length > 0) {
-    const sfR = Math.min(3.8, 0.32 / Math.max(0.04, dtAvailR));
-    cost += Math.hypot(curR[0] - prevR[0], curR[1] - prevR[1]) * weights.move_speed * (0.45 + 0.55 * sfR);
+    const dR = Math.max(0.04, dtAvailR);
+    const sfR = Math.min(3.8, 0.32 / dR);
+    const pauseDecayR = dR <= 0.35 ? 1.0 : Math.pow(0.35 / dR, 1.5);
+    cost += Math.hypot(curR[0] - prevR[0], curR[1] - prevR[1]) * weights.move_speed * (0.45 + 0.55 * sfR) * pauseDecayR;
   }
 
   if (pressedL.length > 0 && pressedR.length === 0) {
@@ -558,7 +562,7 @@ export function solveFooting(chart, style = null, overrides = null) {
       }
 
       const dt = event.time_sec - prevValidTime;
-      if ((st.lastMoved === "L" || st.lastMoved === "R") && st.lastMoved === prevValidSt.lastMoved && dt < 0.65) {
+      if ((st.lastMoved === "L" || st.lastMoved === "R") && st.lastMoved === prevValidSt.lastMoved && dt < 0.45) {
         tags.push("DOUBLE_STEP");
         summary.double_step_count++;
       }

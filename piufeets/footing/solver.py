@@ -260,10 +260,8 @@ def _transition_cost(
     cost = 0.0
 
     # 1. Physiological non-linear double-step & same-panel jack penalty
-    #    - Fast streams (dt <= 0.15s): steep penalty enforces strict L/R alternation & twists/spins.
-    #    - Same-panel jack (dt >= 0.18s): cheap & natural (tap the panel your foot is already on).
-    #    - Diff-panel double-step: strong through 8th-note spins (dt <= 0.22s), relaxes on pauses.
-    if cur.last_moved in ("L", "R") and cur.last_moved == prev.last_moved:
+    #    - Long pauses (dt >= 0.55s): complete phrase reset -> zero double-step penalty.
+    if cur.last_moved in ("L", "R") and cur.last_moved == prev.last_moved and safe_dt < 0.55:
         is_same_panel_jack = (
             (cur.last_moved == "L" and cur.left_panels == prev.left_panels)
             or (cur.last_moved == "R" and cur.right_panels == prev.right_panels)
@@ -287,7 +285,8 @@ def _transition_cost(
                 ds_mult *= 0.30
         cost += weights.double_step * ds_mult
 
-    # 2. Foot travel distance / speed using actual post-hold available travel time per foot
+    # 2. Foot travel distance / speed using actual post-hold available travel time per foot.
+    #    On long pauses (dt_avail >= 0.4s), foot travel effort decays smoothly toward zero.
     prev_l = foot_centroid(prev.left_panels)
     prev_r = foot_centroid(prev.right_panels)
     cur_l = foot_centroid(cur.left_panels)
@@ -295,12 +294,16 @@ def _transition_cost(
 
     if pressed_L:
         dist_l = math.hypot(cur_l[0] - prev_l[0], cur_l[1] - prev_l[1])
-        sf_l = min(3.8, 0.32 / max(0.04, dt_avail_L))
-        cost += dist_l * weights.move_speed * (0.45 + 0.55 * sf_l)
+        d_l = max(0.04, dt_avail_L)
+        sf_l = min(3.8, 0.32 / d_l)
+        pause_decay_l = 1.0 if d_l <= 0.35 else (0.35 / d_l) ** 1.5
+        cost += dist_l * weights.move_speed * (0.45 + 0.55 * sf_l) * pause_decay_l
     if pressed_R:
         dist_r = math.hypot(cur_r[0] - prev_r[0], cur_r[1] - prev_r[1])
-        sf_r = min(3.8, 0.32 / max(0.04, dt_avail_R))
-        cost += dist_r * weights.move_speed * (0.45 + 0.55 * sf_r)
+        d_r = max(0.04, dt_avail_R)
+        sf_r = min(3.8, 0.32 / d_r)
+        pause_decay_r = 1.0 if d_r <= 0.35 else (0.35 / d_r) ** 1.5
+        cost += dist_r * weights.move_speed * (0.45 + 0.55 * sf_r) * pause_decay_r
 
     # 3. Front-crossover vs back-crossover asymmetry when moving foot swings past pivot
     if pressed_L and not pressed_R:
@@ -640,10 +643,10 @@ def solve_footing(
             elif st.facing == 0:
                 spin_accum = 0.0
 
-            # Double-step tag (only meaningful on non-pause intervals)
+            # Double-step tag (only meaningful on non-pause intervals < 0.45s)
             assert prev_valid_time is not None
             dt = event.time_sec - prev_valid_time
-            if st.last_moved in ("L", "R") and st.last_moved == prev_valid_st.last_moved and dt < 0.65:
+            if st.last_moved in ("L", "R") and st.last_moved == prev_valid_st.last_moved and dt < 0.45:
                 tags.append("DOUBLE_STEP")
                 summary.double_step_count += 1
 
