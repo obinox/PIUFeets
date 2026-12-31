@@ -426,22 +426,38 @@ export class MinimapRenderer {
     }
 
     const spanDist = Math.hypot(pose.tx - pose.hx, pose.ty - pose.hy);
-    if (pose.morphBracket && spanDist > cell * 0.35) {
-      const len = (spanDist + cell * 0.42) * liftScale;
+    if (pose.morphBracket && spanDist > cell * 0.25) {
+      // Keep natural foot proportions and place centered right on the boundary between the 2 panels
+      const footLen = Math.max(18, cell * 0.66) * liftScale;
+      const footW = Math.max(11, cell * 0.34) * liftScale;
       const ang = Math.atan2(pose.ty - pose.hy, pose.tx - pose.hx);
-      const footW = Math.max(11, cell * 0.33) * liftScale;
+
+      // Subtle corner-to-corner bridge indicator between the two bracketed panels
+      ctx.strokeStyle = st.stroke;
+      ctx.globalAlpha = 0.35;
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(pose.hx, pose.hy);
+      ctx.lineTo(pose.tx, pose.ty);
+      ctx.stroke();
+      ctx.globalAlpha = 1.0;
 
       ctx.translate(pose.cx, pose.cy);
       ctx.rotate(ang);
-      this._footCapsule(ctx, len, footW, st, moveU > 0);
+      this._footCapsule(ctx, footLen, footW, st, moveU > 0);
 
+      // Center L/R label on the foot + tiny T/H markers toward each panel
       ctx.rotate(-ang);
       ctx.fillStyle = st.text;
-      ctx.font = `700 ${Math.max(9, Math.round(cell * 0.2))}px "JetBrains Mono", monospace`;
+      ctx.font = `700 ${Math.max(10, Math.round(cell * 0.24))}px "JetBrains Mono", monospace`;
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
-      ctx.fillText(`${side}T`, pose.tx - pose.cx, pose.ty - pose.cy);
-      ctx.fillText(`${side}H`, pose.hx - pose.cx, pose.hy - pose.cy);
+      ctx.fillText(side, 0, 0.5);
+
+      ctx.font = `600 ${Math.max(8, Math.round(cell * 0.17))}px "JetBrains Mono", monospace`;
+      ctx.fillStyle = st.stroke;
+      ctx.fillText("T", (pose.tx - pose.cx) * 0.88, (pose.ty - pose.cy) * 0.88);
+      ctx.fillText("H", (pose.hx - pose.cx) * 0.88, (pose.hy - pose.cy) * 0.88);
     } else {
       const footLen = Math.max(16, cell * 0.56) * liftScale;
       const footW = Math.max(10, cell * 0.32) * liftScale;
