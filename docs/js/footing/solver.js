@@ -263,6 +263,10 @@ function transitionCost(
     cost += rotCost;
   }
 
+  if (safeDt >= 0.45 && Math.abs(cur.facing) >= 90) {
+    cost += 2.6;
+  }
+
   if (footswitched) cost += 3.0 * (0.5 + 0.5 * speedFactor);
   if (holdSwitched) cost += 35.0;
   return cost;

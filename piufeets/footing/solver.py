@@ -335,6 +335,10 @@ def _transition_cost(
             rot_cost += 1.25 * weights.spin_bonus
         cost += rot_cost
 
+    # On slow relaxed gaps (dt >= 0.45s), there is no reason to twist >=90° when a forward stance exists
+    if safe_dt >= 0.45 and abs(cur.facing) >= 90:
+        cost += 2.6
+
     # 5. Footswitch & hold-switch penalties
     if footswitched:
         cost += 3.0 * (0.5 + 0.5 * speed_factor)
