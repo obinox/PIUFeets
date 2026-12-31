@@ -23,21 +23,23 @@ def compute_hsv_color_maps(bgr: np.ndarray) -> dict[str, np.ndarray]:
     v = hsv[:, :, 2].astype(np.float32) / 255.0
 
     # Gate out unsaturated grays/whites and dark background pixels
-    sv_gate = np.clip((s - 0.28) / 0.45, 0.0, 1.0) * np.clip((v - 0.22) / 0.45, 0.0, 1.0)
+    sv_gate = np.clip((s - 0.25) / 0.42, 0.0, 1.0) * np.clip((v - 0.20) / 0.45, 0.0, 1.0)
 
-    # Blue / Cyan-Blue (↙ ↘): H centered ~106, range ~[86, 132]
-    blue_dist = np.abs(h - 107.0)
-    blue_hue = np.clip(1.0 - np.maximum(0.0, blue_dist - 10.0) / 16.0, 0.0, 1.0)
+    # Blue / Cyan-Teal (↙ ↘): PIU XX/Phoenix down arrows have teal-cyan tips (H~84) & blue bodies (H~112)
+    blue_dist = np.abs(h - 103.0)
+    blue_hue = np.clip(1.0 - np.maximum(0.0, blue_dist - 18.0) / 10.0, 0.0, 1.0)
     blue = blue_hue * sv_gate
 
-    # Red / Pink-Red (↖ ↗): H near 0 or 179, range [0..14] U [163..179]
-    red_dist = np.minimum(h, 180.0 - h)
-    red_hue = np.clip(1.0 - np.maximum(0.0, red_dist - 7.0) / 11.0, 0.0, 1.0)
-    red = red_hue * sv_gate
+    # Red / Magenta-Crimson (↖ ↗): PIU XX/Phoenix up arrows span crimson (H 0..8) and magenta-red (H 154..179)
+    red_dist_low = h
+    red_dist_high = 180.0 - h
+    red_hue_low = np.clip(1.0 - np.maximum(0.0, red_dist_low - 6.0) / 5.0, 0.0, 1.0)
+    red_hue_high = np.clip(1.0 - np.maximum(0.0, red_dist_high - 20.0) / 10.0, 0.0, 1.0)
+    red = np.maximum(red_hue_low, red_hue_high) * sv_gate
 
-    # Yellow / Gold (●): H centered ~26, range ~[16, 40]
-    yellow_dist = np.abs(h - 26.0)
-    yellow_hue = np.clip(1.0 - np.maximum(0.0, yellow_dist - 6.0) / 11.0, 0.0, 1.0)
+    # Yellow / Orange-Gold (●): PIU center notes have bright orange footprints (H~13..20) & yellow glow (H~22..36)
+    yellow_dist = np.abs(h - 23.0)
+    yellow_hue = np.clip(1.0 - np.maximum(0.0, yellow_dist - 10.0) / 8.0, 0.0, 1.0)
     yellow = yellow_hue * sv_gate
 
     return {"blue": blue, "red": red, "yellow": yellow}

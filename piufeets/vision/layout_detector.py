@@ -195,50 +195,55 @@ def _detect_receptor_y(
     lane_w_norm: float,
 ) -> float:
     """
-    Locate receptor Y inside the top band [0.06, 0.28] by combining:
-    1) Static receptor horizontal edge strength in the temporal median image.
-    2) Top edge (vertical gradient) of note motion activity in the lane columns.
+    Locate the vertical CENTER of the static receptor icons inside [0.07, 0.24].
+    Convolving static edge + brightness with an arrow-height box kernel centers on the
+    receptor icon body rather than snapping to its top or bottom border.
     """
     h, w = median_bgr.shape[:2]
     mask = np.zeros(w, dtype=bool)
-    half_w = max(2, int(round(lane_w_norm * w * 0.45)))
+    half_w = max(2, int(round(lane_w_norm * w * 0.42)))
     for lx in lane_x_norm:
         cx = int(round(lx * w))
         mask[max(0, cx - half_w) : min(w, cx + half_w + 1)] = True
 
     if not mask.any():
-        return 0.14
+        return 0.135
 
     gray = cv2.cvtColor(median_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
-    # Static horizontal/vertical edge energy of receptor arrow outlines
     gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
     gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
     edge_mag = np.hypot(gx, gy)
-    edge_profile = edge_mag[:, mask].mean(axis=1)
 
-    act_profile = activity_map[:, mask].mean(axis=1)
-    # Smooth profiles vertically
-    k = max(3, int(round(h * 0.015)) | 1)
-    kern = np.ones(k, dtype=np.float32) / k
-    edge_s = np.convolve(edge_profile, kern, mode="same")
-    act_s = np.convolve(act_profile, kern, mode="same")
+    edge_prof = edge_mag[:, mask].mean(axis=1)
+    bright_prof = np.clip((gray[:, mask].mean(axis=1) - 40.0) / 180.0, 0.0, 1.0)
 
-    # Activity onset: below receptor_y activity is high; above receptor_y it drops
-    act_deriv = np.zeros_like(act_s)
-    step = max(4, int(round(lane_w_norm * w * 0.35)))
-    for y in range(step, h - step):
-        below = float(act_s[y : min(h, y + step * 2)].mean())
-        above = float(act_s[max(0, y - step * 2) : y].mean())
-        act_deriv[y] = max(0.0, below - above)
+    # Expected receptor icon height in pixels (16:9 aspect -> arrow_h_norm ~= lane_w * 1.35)
+    arrow_h_px = max(7, int(round(lane_w_norm * w * 0.85)) | 1)
+    box_k = np.ones(arrow_h_px, dtype=np.float32) / arrow_h_px
 
-    y_lo = int(round(h * 0.06))
-    y_hi = int(round(h * 0.28))
-    e_band = edge_s[y_lo:y_hi]
-    a_band = act_deriv[y_lo:y_hi]
-    e_norm = e_band / max(1e-5, float(e_band.max()))
-    a_norm = a_band / max(1e-5, float(a_band.max()))
+    e_norm = edge_prof / max(1e-5, float(edge_prof[int(h * 0.06) : int(h * 0.26)].max()))
+    receptor_mass = np.convolve(0.65 * e_norm + 0.35 * bright_prof, box_k, mode="same")
 
-    combined = 0.65 * e_norm + 0.35 * a_norm
+    # Also check activity onset right below the receptor icon (shifted up by 0.5 * arrow_h_px)
+    act_prof = activity_map[:, mask].mean(axis=1)
+    act_s = np.convolve(act_prof, np.ones(5, dtype=np.float32) / 5.0, mode="same")
+    act_center = np.zeros_like(act_s)
+    half_h = arrow_h_px // 2
+    for y in range(int(h * 0.07), int(h * 0.25)):
+        y_bot = min(h - 1, y + half_h)
+        y_top = max(0, y - half_h)
+        below = float(act_s[y_bot : min(h, y_bot + arrow_h_px)].mean())
+        above = float(act_s[max(0, y_top - arrow_h_px) : y_top].mean()) if y_top > 2 else 0.0
+        act_center[y] = max(0.0, below - above)
+
+    y_lo = int(round(h * 0.08))
+    y_hi = int(round(h * 0.23))
+    r_band = receptor_mass[y_lo:y_hi]
+    a_band = act_center[y_lo:y_hi]
+    r_n = r_band / max(1e-5, float(r_band.max()))
+    a_n = a_band / max(1e-5, float(a_band.max()))
+
+    combined = 0.72 * r_n + 0.28 * a_n
     best_y = y_lo + int(np.argmax(combined))
     return float(best_y) / h
 
@@ -334,6 +339,13 @@ def detect_layout(
     layout_type: LayoutType
     playfields: list[PlayfieldLayout] = []
 
+    # Contrast-based confidence: works equally well for sparse S7 and dense S19/D21 charts
+    col_bg = float(np.median(blue_col + red_col + yellow_col)) + 1e-4
+
+    def _peak_conf(score: float) -> float:
+        ratio = score / max(1e-4, col_bg)
+        return round(float(np.clip(ratio / (ratio + 1.2), 0.25, 0.99)), 3)
+
     if has_second:
         # Sort the two 5-panel groups left-to-right (P1 left, P2 right)
         g_left, g_right = sorted(candidates[:2], key=lambda c: c[1])
@@ -342,10 +354,10 @@ def detect_layout(
         avg_lw = 0.5 * (lw_left + lw_right)
         center_gap = lx_right[0] - lx_left[-1]  # distance between P1 lane 4 and P2 lane 0
 
-        # Distinguish dual_single (wide center gap >= 1.55 * lane_width) vs double (continuous 10 lanes)
-        is_double = center_gap < avg_lw * 1.55
-        # Title tiebreaker near boundary (1.35..1.85)
-        if avg_lw * 1.35 <= center_gap <= avg_lw * 1.85:
+        # Distinguish dual_single (wide center gap >= 1.30 * lane_width) vs double (~1.0 * lane_width)
+        is_double = center_gap < avg_lw * 1.30
+        # Title tiebreaker near boundary (1.15..1.75)
+        if avg_lw * 1.15 <= center_gap <= avg_lw * 1.75:
             if double_hints and not single_hints:
                 is_double = True
             elif len(single_hints) >= 2 and not double_hints:
@@ -353,9 +365,15 @@ def detect_layout(
 
         if is_double:
             layout_type = "double"
-            all_lanes = lx_left + lx_right
+            # Fit a unified 10-lane uniform spacing across P1+P2 so center lanes (4, 5)
+            # cannot drift inward due to bright receptor hit explosions in the center.
+            raw_10 = np.array(lx_left + lx_right, dtype=np.float32)
+            ks10 = np.arange(10, dtype=np.float32)
+            slope10, intercept10 = np.polyfit(ks10, raw_10, 1)
+            all_lanes = [float(intercept10 + k * slope10) for k in range(10)]
+            avg_lw = float(slope10)
             rec_y = _detect_receptor_y(median_bgr, activity_map, all_lanes, avg_lw)
-            conf = min(0.99, float((g_left[0] + g_right[0]) * 6.0))
+            conf = _peak_conf(0.5 * (g_left[0] + g_right[0]))
             playfields.append(
                 PlayfieldLayout(
                     id="double",
@@ -364,9 +382,9 @@ def detect_layout(
                     receptor_y=round(rec_y, 4),
                     lane_x=[round(x, 4) for x in all_lanes],
                     lane_width=round(avg_lw, 4),
-                    scan_y_top=round(min(0.90, rec_y + avg_lw * 0.45), 4),
+                    scan_y_top=round(min(0.90, rec_y + avg_lw * 0.65), 4),
                     scan_y_bottom=0.92,
-                    confidence=round(conf, 3),
+                    confidence=conf,
                 )
             )
         else:
@@ -384,9 +402,9 @@ def detect_layout(
                     receptor_y=round(rec_y_l if abs(rec_y_l - rec_y_r) >= 0.04 else rec_y, 4),
                     lane_x=[round(x, 4) for x in lx_left],
                     lane_width=round(lw_left, 4),
-                    scan_y_top=round(min(0.90, rec_y + lw_left * 0.45), 4),
+                    scan_y_top=round(min(0.90, rec_y + lw_left * 0.65), 4),
                     scan_y_bottom=0.92,
-                    confidence=round(min(0.99, float(g_left[0] * 12.0)), 3),
+                    confidence=_peak_conf(g_left[0]),
                 )
             )
             playfields.append(
@@ -397,9 +415,9 @@ def detect_layout(
                     receptor_y=round(rec_y_r if abs(rec_y_l - rec_y_r) >= 0.04 else rec_y, 4),
                     lane_x=[round(x, 4) for x in lx_right],
                     lane_width=round(lw_right, 4),
-                    scan_y_top=round(min(0.90, rec_y + lw_right * 0.45), 4),
+                    scan_y_top=round(min(0.90, rec_y + lw_right * 0.65), 4),
                     scan_y_bottom=0.92,
-                    confidence=round(min(0.99, float(g_right[0] * 12.0)), 3),
+                    confidence=_peak_conf(g_right[0]),
                 )
             )
     else:
@@ -414,9 +432,9 @@ def detect_layout(
                 receptor_y=round(rec_y, 4),
                 lane_x=[round(x, 4) for x in lx],
                 lane_width=round(lw, 4),
-                scan_y_top=round(min(0.90, rec_y + lw * 0.45), 4),
+                scan_y_top=round(min(0.90, rec_y + lw * 0.65), 4),
                 scan_y_bottom=0.92,
-                confidence=round(min(0.99, float(top1[0] * 12.0)), 3),
+                confidence=_peak_conf(top1[0]),
             )
         )
 

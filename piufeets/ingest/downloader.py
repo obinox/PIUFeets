@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import shutil
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
@@ -108,8 +109,17 @@ def download_youtube_video(
         elif status == "finished":
             progress_cb(0.98, "영상 스트림 정리 중...")
 
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        try:
+            import imageio_ffmpeg
+
+            ffmpeg_bin = imageio_ffmpeg.get_ffmpeg_exe()
+        except Exception:
+            ffmpeg_bin = None
+
     out_tmpl = str(storage.video_dir(video_id) / "video.%(ext)s")
-    ydl_opts = {
+    base_opts: dict = {
         "format": (
             "bestvideo[ext=mp4][vcodec^=avc1][height<=1080][fps>=50]+bestaudio[ext=m4a]/"
             "bestvideo[ext=mp4][height<=1080]+bestaudio[ext=m4a]/"
@@ -120,17 +130,42 @@ def download_youtube_video(
         "noplaylist": True,
         "quiet": True,
         "no_warnings": True,
+        "retries": 5,
+        "fragment_retries": 5,
+        "continuedl": True,
         "progress_hooks": [_hook],
     }
+    if ffmpeg_bin:
+        base_opts["ffmpeg_location"] = ffmpeg_bin
 
-    try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(f"https://www.youtube.com/watch?v={video_id}", download=True)
-    except Exception as exc:
+    # Try default client first, then fallback player clients on transient YouTube 403 errors
+    client_attempts: list[dict | None] = [
+        None,
+        {"youtube": {"player_client": ["android", "web"]}},
+        {"youtube": {"player_client": ["tv_embedded", "web"]}},
+    ]
+    info = None
+    last_exc: Exception | None = None
+    for extra_args in client_attempts:
+        ydl_opts = dict(base_opts)
+        if extra_args is not None:
+            ydl_opts["extractor_args"] = extra_args
+        try:
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                info = ydl.extract_info(f"https://www.youtube.com/watch?v={video_id}", download=True)
+            break
+        except Exception as exc:
+            last_exc = exc
+            # Remove partial fragments before trying alternate client
+            for part in storage.video_dir(video_id).glob("*.part"):
+                part.unlink(missing_ok=True)
+            continue
+
+    if info is None:
         raise RuntimeError(
             f"유튜브 영상을 다운로드할 수 없습니다. URL 공개 여부나 네트워크 상태를 확인하거나 "
-            f"로컬 MP4 업로드를 사용해 주세요. (상세: {exc})"
-        ) from exc
+            f"로컬 MP4 업로드를 사용해 주세요. (상세: {last_exc})"
+        ) from last_exc
 
     if not target_mp4.exists():
         # Fallback if yt-dlp saved another extension

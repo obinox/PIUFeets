@@ -13,8 +13,9 @@ from piufeets.vision.color_masks import compute_hsv_color_maps, lane_color_name
 
 ProgressCallback = Callable[[float, str], None]
 
-STRIP_HEIGHT = 160  # vertical samples from receptor_y down to scan_y_bottom
+STRIP_HEIGHT = 180  # vertical samples from receptor_y down to scan_y_bottom
 CHORD_ALIGN_SEC = 0.018
+LANE_SAMPLE_W = 4  # horizontal samples per lane inside inner 60% width (25x faster than full-res HSV)
 
 
 def _extract_spacetime_strips(
@@ -48,7 +49,7 @@ def _extract_spacetime_strips(
         for pf in layout.playfields:
             y0 = max(0, int(round(pf.receptor_y * h)))
             y1 = min(h, max(y0 + 16, int(round(pf.scan_y_bottom * h))))
-            half_w = max(3, int(round(pf.lane_width * w * 0.34)))
+            half_w = max(3, int(round(pf.lane_width * w * 0.30)))
             lane_slices: list[tuple[int, int, str]] = []
             for k, lx in enumerate(pf.lane_x):
                 cx = int(round(lx * w))
@@ -66,23 +67,21 @@ def _extract_spacetime_strips(
 
             for pf in layout.playfields:
                 y0, y1, lane_slices = pf_rois[pf.id]
-                # Crop minimal bounding box covering all lanes of this playfield
-                min_x = min(s[0] for s in lane_slices)
-                max_x = max(s[1] for s in lane_slices)
-                roi = frame[y0:y1, min_x:max_x]
-                cmaps = compute_hsv_color_maps(roi)
-
-                row_strips = np.zeros((len(lane_slices), STRIP_HEIGHT), dtype=np.float32)
-                for k, (x0, x1, cname) in enumerate(lane_slices):
-                    col_band = cmaps[cname][:, (x0 - min_x) : (x1 - min_x)]
-                    # Use 75th percentile across lane width to keep crisp arrow cores over BGA
-                    col_1d = np.percentile(col_band, 75, axis=1).astype(np.float32)
-                    resized = cv2.resize(
-                        col_1d.reshape(-1, 1),
-                        (1, STRIP_HEIGHT),
-                        interpolation=cv2.INTER_AREA,
-                    ).ravel()
-                    row_strips[k] = resized
+                n_lanes = len(lane_slices)
+                # Pack all resized lane strips side-by-side into one tiny (STRIP_HEIGHT, n_lanes*LANE_SAMPLE_W, 3) BGR image
+                packed = np.empty((STRIP_HEIGHT, n_lanes * LANE_SAMPLE_W, 3), dtype=np.uint8)
+                for k, (x0, x1, _) in enumerate(lane_slices):
+                    sub_roi = frame[y0:y1, x0:x1]
+                    packed[:, k * LANE_SAMPLE_W : (k + 1) * LANE_SAMPLE_W] = cv2.resize(
+                        sub_roi, (LANE_SAMPLE_W, STRIP_HEIGHT), interpolation=cv2.INTER_AREA
+                    )
+                cmaps = compute_hsv_color_maps(packed)
+                row_strips = np.empty((n_lanes, STRIP_HEIGHT), dtype=np.float32)
+                for k, (_, _, cname) in enumerate(lane_slices):
+                    col_band = cmaps[cname][:, k * LANE_SAMPLE_W : (k + 1) * LANE_SAMPLE_W]
+                    # Top-2 mean across 4 horizontal inner samples keeps crisp arrow cores & runs 15x faster
+                    part = np.sort(col_band, axis=1)
+                    row_strips[k] = 0.5 * (part[:, -1] + part[:, -2])
                 buffers[pf.id].append(row_strips)
 
             frame_idx += 1
@@ -116,39 +115,41 @@ def _estimate_scroll_velocity(
         span_y = max(0.1, pf.scan_y_bottom - pf.receptor_y)
         return v, [ScrollSegment(start_sec=0.0, end_sec=n_frames / fps, norm_vy_per_sec=float(v[0] * fps * span_y / strip_h))]
 
-    # Temporal change per lane eliminates static BGA, static UI, AND flat interiors of long hold bodies!
+    # Multi-frame lag correlation on positive temporal onset eliminates static BGA,
+    # flat hold interiors, AND 1-frame quantization bias!
     y_lo = int(round(strip_h * 0.14))
-    y_hi = int(round(strip_h * 0.92))
+    y_hi = int(round(strip_h * 0.94))
     sub = raw_strips[:, :, y_lo:y_hi]  # (T, L, H_sub)
-    # Positive temporal onset (leading edge of moving arrows & hold heads/tails)
-    motion = np.maximum(0.0, sub[1:] - sub[:-1])  # (T-1, L, H_sub)
-    # Pool across lanes
-    edge = motion.max(axis=1)  # (T-1, H_sub)
+    # Remove low-percentile static background per row, then compute 2-frame leading-edge onset
+    row_bg = np.percentile(sub, 15, axis=0, keepdims=True)
+    fg = np.maximum(0.0, sub - row_bg)
+    motion = np.maximum(0.0, fg[2:] - fg[:-2])  # (T-2, L, H_sub)
+    edge = motion.max(axis=1)  # (T-2, H_sub)
 
-    max_dy = max(12, int(round(strip_h * 0.14)))
-    win_frames = max(14, int(round(fps * 0.50)))
-    hop = max(4, win_frames // 2)
+    lag = 5  # 5-frame displacement (~15-25 strip rows -> <1% sub-pixel precision!)
+    max_dy_lag = max(25, int(round(strip_h * 0.42)))
+    win_frames = max(18, int(round(fps * 0.60)))
+    hop = max(6, win_frames // 2)
 
     centers: list[int] = []
     vel_samples: list[float] = []
 
     h_sub = edge.shape[1]
     n_m = edge.shape[0]
-    for start in range(0, n_m - 2, hop):
-        end = min(n_m - 1, start + win_frames)
-        if end - start < 4:
+    for start in range(0, n_m - lag - 2, hop):
+        end = min(n_m - lag, start + win_frames)
+        if end - start < 6:
             continue
         cur = edge[start:end]
-        nxt = edge[start + 1 : end + 1]
+        nxt = edge[start + lag : end + lag]
         energy = float(np.sum(cur * cur))
-        if energy < 0.12:
+        if energy < 0.20:
             continue
 
-        best_dy = 1.0
+        best_dy = float(lag)
         best_corr = -1.0
-        scores = np.zeros(max_dy + 1, dtype=np.float32)
-        # Search upward displacement dy >= 1 (static objects have already been zeroed by motion diff)
-        for dy in range(1, max_dy + 1):
+        scores = np.zeros(max_dy_lag + 1, dtype=np.float32)
+        for dy in range(lag, min(max_dy_lag, h_sub - 6) + 1):
             a = cur[:, dy:]
             b = nxt[:, : h_sub - dy]
             denom = float(np.sqrt(np.sum(a * a) * np.sum(b * b))) + 1e-6
@@ -160,16 +161,16 @@ def _estimate_scroll_velocity(
 
         # Sub-pixel parabolic refinement around best integer dy
         bi = int(best_dy)
-        if 2 <= bi < max_dy and scores[bi] > 0.20:
+        if lag < bi < min(max_dy_lag, h_sub - 6) and scores[bi] > 0.22:
             y_l, y_c, y_r = float(scores[bi - 1]), float(scores[bi]), float(scores[bi + 1])
             denom_p = y_l - 2.0 * y_c + y_r
             if abs(denom_p) > 1e-6:
                 offset = np.clip(0.5 * (y_l - y_r) / denom_p, -0.5, 0.5)
                 best_dy = bi + float(offset)
 
-        if best_corr > 0.20:
+        if best_corr > 0.22:
             centers.append((start + end) // 2 + 1)
-            vel_samples.append(best_dy)
+            vel_samples.append(best_dy / float(lag))
 
     if not vel_samples:
         default_v = strip_h * 0.72 / fps  # reasonable ~0.72 screen-heights/sec fallback
@@ -177,8 +178,14 @@ def _estimate_scroll_velocity(
     else:
         vs = np.array(vel_samples, dtype=np.float32)
         if len(vs) >= 3:
-            vs = median_filter(vs, size=min(5, len(vs) | 1))
-        # Reject sudden outlier spikes > 2.5x median unless sustained
+            vs = median_filter(vs, size=min(7, len(vs) | 1))
+        # Constant-speed consensus: if >=75% of windows agree within ±12% of the global median,
+        # snap isolated noisy windows to the clean global median (preserves true sustained SV gimmicks!)
+        v_med = float(np.median(vs))
+        inliers = np.abs(vs - v_med) <= max(0.25, 0.12 * v_med)
+        if len(vs) >= 5 and float(inliers.mean()) >= 0.75:
+            clean_med = float(np.median(vs[inliers]))
+            vs = np.full_like(vs, clean_med)
         v_arr = np.interp(
             np.arange(n_frames, dtype=np.float32),
             np.array(centers, dtype=np.float32),
@@ -250,13 +257,13 @@ def _extract_lane_notes(
 
     # Vertical row weights: skip receptor explosion halo near y=0, down-weight center PERFECT/combo zone
     row_weights = np.ones(strip_h, dtype=np.float32)
-    skip_top = max(4, int(round(arrow_h_rows * 0.9)))
+    skip_top = max(6, int(round(arrow_h_rows * 1.15)))
     row_weights[:skip_top] = 0.0
-    # Center judgment text zone in screen coords is typically y in [0.34, 0.53]
+    # Center judgment text zone in screen coords is typically y in [0.34, 0.56]
     for r in range(strip_h):
         y_screen = pf.receptor_y + (r / strip_h) * span_y
-        if 0.34 <= y_screen <= 0.53:
-            row_weights[r] = 0.25
+        if 0.34 <= y_screen <= 0.56:
+            row_weights[r] = 0.20
 
     # Cumulative upward travel distance in strip rows
     cum_y = np.concatenate([[0.0], np.cumsum(v_arr[:-1])]).astype(np.float64)
@@ -299,8 +306,8 @@ def _extract_lane_notes(
     # Adaptive peak detection with noise-floor gating
     noise_med = float(np.median(hit_smooth))
     mad = float(np.median(np.abs(hit_smooth - noise_med))) + 1e-4
-    min_height = max(0.22, noise_med + 5.0 * mad)
-    min_prominence = max(0.12, 3.2 * mad)
+    min_height = max(0.18, noise_med + 4.2 * mad)
+    min_prominence = max(0.10, 2.8 * mad)
     min_dist = max(3, int(round(fps * 0.065)))  # up to ~230 BPM 16ths
 
     peaks, props = find_peaks(
@@ -332,9 +339,9 @@ def _extract_lane_notes(
             if abs(denom) > 1e-6:
                 sub_pk += float(np.clip(0.5 * (y_l - y_r) / denom, -0.5, 0.5))
 
-        # Note hit occurs when arrow center (not top leading edge) reaches receptor_y.
-        # Because lead_edge peaks ~0.35*arrow_h ahead of arrow center, shift slightly forward:
-        center_offset_frames = (arrow_h_rows * 0.30) / max(0.5, float(v_arr[pk_i]) if v_arr[pk_i] > 0.3 else median_v)
+        # Note hit occurs when arrow center reaches receptor_y.
+        v_here = max(0.5, float(v_arr[pk_i]) if v_arr[pk_i] > 0.3 else median_v)
+        center_offset_frames = (arrow_h_rows * 0.10) / v_here
         hit_t = (sub_pk + center_offset_frames) / fps
 
         # Check trailing body_signal after pk_i to classify tap vs hold

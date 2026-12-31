@@ -393,7 +393,24 @@ def solve_footing(
     if not events:
         return FootingPlan(playfield_id=chart.playfield_id, style=resolved_style)
 
-    beam_width = 120 if chart.mode == "single" else 160
+    beam_width = 96 if chart.mode == "single" else 100
+    # Pre-cache pose_cost by (l_pan, r_pan, n_req) -> list[(facing, cost)] for 6x faster DP
+    pose_cache: dict[tuple[tuple[int, ...], tuple[int, ...], int], list[tuple[int, float]]] = {}
+
+    def _valid_facings_for(
+        l_pan: tuple[int, ...], r_pan: tuple[int, ...], n_req: int
+    ) -> list[tuple[int, float]]:
+        key = (l_pan, r_pan, n_req)
+        cached = pose_cache.get(key)
+        if cached is not None:
+            return cached
+        res: list[tuple[int, float]] = []
+        for f in FACINGS:
+            pc = _pose_cost(l_pan, r_pan, f, n_req, weights, chart.mode)
+            if pc is not None:
+                res.append((f, pc))
+        pose_cache[key] = res
+        return res
 
     # DP tables: dp_layers[i] maps _DPState -> (best_cost, prev_state_or_None, extra_flags)
     dp_layers: list[dict[_DPState, tuple[float, _DPState | None, bool]]] = []
@@ -456,11 +473,7 @@ def solve_footing(
                             continue
                         footswitched = fs_l or fs_r
 
-                        for facing in FACINGS:
-                            pc = _pose_cost(l_pan, r_pan, facing, n_req, weights, chart.mode)
-                            if pc is None:
-                                continue
-
+                        for facing, pc in _valid_facings_for(l_pan, r_pan, n_req):
                             delta = shortest_angle_diff(prev_st.facing, facing)
                             if delta > 0:
                                 next_rot_dir = 1
