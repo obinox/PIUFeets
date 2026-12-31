@@ -117,16 +117,22 @@ export class YouTubeController {
           modestbranding: 1,
           rel: 0,
           iv_load_policy: 3,
+          cc_load_policy: 0,
           fs: 0,
           playsinline: 1,
+          vq: "hd720",
           origin: window.location.origin,
         },
         events: {
-          onReady: () => resolve(),
+          onReady: () => {
+            this.forceCleanHighQuality();
+            resolve();
+          },
           onError: (ev) => reject(new Error(`유튜브 재생 오류 (코드 ${ev.data})`)),
           onStateChange: (ev) => {
             const state = ev.data;
             this.isPlaying = state === YT.PlayerState.PLAYING;
+            if (this.isPlaying) this.forceCleanHighQuality();
             this._syncClockAnchor();
             if (state === YT.PlayerState.CUED && this._readyCueResolve) {
               const fn = this._readyCueResolve;
@@ -219,5 +225,24 @@ export class YouTubeController {
 
   unMute() {
     if (this.player && typeof this.player.unMute === "function") this.player.unMute();
+  }
+
+  /** Disable captions/subtitles and hint 720p/1080p60 playback quality. */
+  forceCleanHighQuality() {
+    if (!this.player) return;
+    try {
+      if (typeof this.player.unloadModule === "function") {
+        this.player.unloadModule("captions");
+        this.player.unloadModule("cc");
+      }
+      if (typeof this.player.setPlaybackQualityRange === "function") {
+        this.player.setPlaybackQualityRange("hd720", "hd1080");
+      }
+      if (typeof this.player.setPlaybackQuality === "function") {
+        this.player.setPlaybackQuality("hd1080");
+      }
+    } catch {
+      // YouTube IFrame ignores quality hints on some browsers; safe no-op
+    }
   }
 }

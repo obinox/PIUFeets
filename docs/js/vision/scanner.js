@@ -60,6 +60,7 @@ export async function scanYouTubeViaTabCapture({
 
   try {
     yt.mute();
+    yt.forceCleanHighQuality();
     yt.setPlaybackRate(scanRate);
     yt.seekTo(0);
     yt.play();
@@ -76,11 +77,10 @@ export async function scanYouTubeViaTabCapture({
       throw new Error("유튜브 영상 길이를 읽지 못했습니다. 재생이 차단된 영상일 수 있습니다.");
     }
 
-    // Re-ensure clean start at 0s
-    if (yt.getSmoothTime() > 1.5) {
-      yt.seekTo(0);
-      await new Promise((r) => setTimeout(r, 150));
-    }
+    // Re-apply caption-off + HD quality hint and let stream stabilize cleanly at 0s
+    yt.forceCleanHighQuality();
+    yt.seekTo(0);
+    await new Promise((r) => setTimeout(r, 320));
 
     const grayInterval = Math.max(0.5, duration / MAX_GRAY_THUMBS);
     let nextGrayTime = 0.2;
