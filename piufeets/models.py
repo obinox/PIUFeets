@@ -107,6 +107,8 @@ class FootingStep(BaseModel):
     right_panels: list[int] = Field(default_factory=list)
     left_part: FootPart = "full"
     right_part: FootPart = "full"
+    left_pos: list[float] | None = None
+    right_pos: list[float] | None = None
     left_toe_lane: int | None = None
     left_heel_lane: int | None = None
     right_toe_lane: int | None = None

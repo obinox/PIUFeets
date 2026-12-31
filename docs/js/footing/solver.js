@@ -662,97 +662,154 @@ export function solveFooting(chart, style = null, overrides = null) {
   return { playfield_id: chart.playfield_id, style: resolvedStyle, steps, summary };
 }
 
-const HEEL_TOE_OFFSET = 0.42;
+const PANEL_SENSOR_RADIUS = 0.32;
+const SHOE_HALF_REACH = 0.30;
 
-function shoeCenterForPart(panels, part, facingDeg) {
-  if (!panels || panels.length === 0) return [0, 0];
-  if (panels.length >= 2 || part === "full" || part === "bracket") {
-    return footCentroid(panels);
-  }
-  const [px, py] = PANEL_COORDS[panels[0]];
+function projectToPanelMinkowski(tx, ty, px, py, facingDeg) {
   const rad = (facingDeg * Math.PI) / 180;
-  const fwdX = Math.sin(rad);
-  const fwdY = Math.cos(rad);
-  const sign = part === "toe" ? -1.0 : 1.0;
-  return [px + sign * HEEL_TOE_OFFSET * fwdX, py + sign * HEEL_TOE_OFFSET * fwdY];
+  const fx = Math.sin(rad);
+  const fy = Math.cos(rad);
+  const r = PANEL_SENSOR_RADIUS;
+  const d = SHOE_HALF_REACH;
+  let bestX = px;
+  let bestY = py;
+  let bestD2 = Infinity;
+  const samples = [-d, -d * 0.5, 0, d * 0.5, d];
+  for (let k = 0; k < samples.length; k++) {
+    const u = samples[k];
+    const cx = Math.max(px - r, Math.min(px + r, tx + u * fx));
+    const cy = Math.max(py - r, Math.min(py + r, ty + u * fy));
+    const sx = cx - u * fx;
+    const sy = cy - u * fy;
+    const d2 = (sx - tx) * (sx - tx) + (sy - ty) * (sy - ty);
+    if (d2 < bestD2) {
+      bestD2 = d2;
+      bestX = sx;
+      bestY = sy;
+    }
+  }
+  return [bestX, bestY];
+}
+
+function samePanelList(a, b) {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
 }
 
 function assignHeelToeMinMovement(steps) {
   const n = steps.length;
+  if (n === 0) return;
+
+  const segs = { L: [], R: [] };
+  const stepToSeg = { L: new Int32Array(n), R: new Int32Array(n) };
+  const segPos = { L: [], R: [] };
+
   for (const side of ["L", "R"]) {
-    const dp = [];
-    const back = [];
-    const candsPerStep = [];
+    let i = 0;
+    while (i < n) {
+      const panels = side === "L" ? steps[i].left_panels : steps[i].right_panels;
+      let j = i + 1;
+      while (j < n) {
+        const nxt = side === "L" ? steps[j].left_panels : steps[j].right_panels;
+        if (!samePanelList(nxt, panels)) break;
+        j++;
+      }
+      const sIdx = segs[side].length;
+      segs[side].push({ i0: i, i1: j, panels, facing: steps[i].facing_deg });
+      for (let k = i; k < j; k++) stepToSeg[side][k] = sIdx;
+      segPos[side].push(panels.length > 0 ? footCentroid(panels) : [0, 0]);
+      i = j;
+    }
+  }
 
-    for (let i = 0; i < n; i++) {
-      const st = steps[i];
-      const panels = side === "L" ? st.left_panels : st.right_panels;
-      const cands = panels.length === 1 ? ["toe", "heel"] : [panels.length >= 2 ? "bracket" : "full"];
-      candsPerStep.push(cands);
-
-      const rad = (st.facing_deg * Math.PI) / 180;
-      const fwdY = Math.cos(rad);
-      const py = panels.length === 1 ? PANEL_COORDS[panels[0]][1] : 1.0;
-      const localY = (py - 1.0) * fwdY;
-
-      const rowCost = [];
-      const rowBack = [];
-      for (let pIdx = 0; pIdx < cands.length; pIdx++) {
-        const part = cands[pIdx];
-        let staticC = 0;
-        if (panels.length === 1) {
-          if (localY > 0.3 && part === "heel") staticC += 1.4;
-          else if (localY < -0.3 && part === "toe") staticC += 1.4;
+  for (let iter = 0; iter < 24; iter++) {
+    for (const side of ["L", "R"]) {
+      const sList = segs[side];
+      const pList = segPos[side];
+      const m = sList.length;
+      for (let sIdx = 0; sIdx < m; sIdx++) {
+        const { i0, i1, panels, facing } = sList[sIdx];
+        if (panels.length !== 1) {
+          pList[sIdx] = panels.length > 0 ? footCentroid(panels) : [0, 0];
+          continue;
         }
+        const [px, py] = PANEL_COORDS[panels[0]];
+        let wx = 0.05 * px;
+        let wy = 0.05 * py;
+        let wSum = 0.05;
+        if (sIdx > 0) {
+          const dt = Math.max(0.06, steps[i0].time_sec - steps[i0 - 1].time_sec);
+          const w = Math.min(3.5, 0.35 / dt);
+          wx += w * pList[sIdx - 1][0];
+          wy += w * pList[sIdx - 1][1];
+          wSum += w;
+        }
+        if (sIdx + 1 < m) {
+          const dt = Math.max(0.06, steps[i1].time_sec - steps[i1 - 1].time_sec);
+          const w = Math.min(3.5, 0.35 / dt);
+          wx += w * pList[sIdx + 1][0];
+          wy += w * pList[sIdx + 1][1];
+          wSum += w;
+        }
+        pList[sIdx] = projectToPanelMinkowski(wx / wSum, wy / wSum, px, py, facing);
+      }
+    }
 
-        if (i === 0) {
-          rowCost.push(staticC);
-          rowBack.push(-1);
-        } else {
-          const prevSt = steps[i - 1];
-          const prevPanels = side === "L" ? prevSt.left_panels : prevSt.right_panels;
-          const samePanel =
-            panels.length === prevPanels.length && panels.every((v, k) => v === prevPanels[k]);
-          const curXY = shoeCenterForPart(panels, part, st.facing_deg);
-          let bestC = Infinity;
-          let bestP = 0;
-          const prevCands = candsPerStep[i - 1];
-          for (let prevIdx = 0; prevIdx < prevCands.length; prevIdx++) {
-            const prevPart = prevCands[prevIdx];
-            const prevXY = shoeCenterForPart(prevPanels, prevPart, prevSt.facing_deg);
-            let trans = Math.hypot(curXY[0] - prevXY[0], curXY[1] - prevXY[1]) * 1.25;
-            if (samePanel && prevPart !== part) trans += 2.0;
-            const total = dp[i - 1][prevIdx] + trans + staticC;
-            if (total < bestC) {
-              bestC = total;
-              bestP = prevIdx;
-            }
-          }
-          rowCost.push(bestC);
-          rowBack.push(bestP);
+    const minSep = 0.56;
+    for (let i = 0; i < n; i++) {
+      const ls = stepToSeg.L[i];
+      const rs = stepToSeg.R[i];
+      const [lx, ly] = segPos.L[ls];
+      const [rx, ry] = segPos.R[rs];
+      const dx = rx - lx;
+      const dy = ry - ly;
+      const dist = Math.hypot(dx, dy);
+      if (dist > 1e-4 && dist < minSep) {
+        const push = (minSep - dist) * 0.5;
+        const ux = dx / dist;
+        const uy = dy / dist;
+        const lSeg = segs.L[ls];
+        const rSeg = segs.R[rs];
+        if (lSeg.panels.length === 1) {
+          const [px, py] = PANEL_COORDS[lSeg.panels[0]];
+          segPos.L[ls] = projectToPanelMinkowski(lx - push * ux, ly - push * uy, px, py, lSeg.facing);
+        }
+        if (rSeg.panels.length === 1) {
+          const [px, py] = PANEL_COORDS[rSeg.panels[0]];
+          segPos.R[rs] = projectToPanelMinkowski(rx + push * ux, ry + push * uy, px, py, rSeg.facing);
         }
       }
-      dp.push(rowCost);
-      back.push(rowBack);
     }
+  }
 
-    const chosen = new Array(n);
-    let curIdx = 0;
-    for (let k = 1; k < dp[n - 1].length; k++) {
-      if (dp[n - 1][k] < dp[n - 1][curIdx]) curIdx = k;
-    }
-    for (let i = n - 1; i >= 0; i--) {
-      chosen[i] = candsPerStep[i][curIdx];
-      curIdx = i > 0 ? back[i][curIdx] : 0;
-    }
-
-    for (let i = 0; i < n; i++) {
-      const st = steps[i];
-      const part = chosen[i];
-      if (side === "L") st.left_part = part;
-      else st.right_part = part;
+  for (let i = 0; i < n; i++) {
+    const st = steps[i];
+    const rad = (st.facing_deg * Math.PI) / 180;
+    const fx = Math.sin(rad);
+    const fy = Math.cos(rad);
+    for (const side of ["L", "R"]) {
+      const panels = side === "L" ? st.left_panels : st.right_panels;
+      const [sx, sy] = segPos[side][stepToSeg[side][i]];
+      const posOut = [Number(sx.toFixed(3)), Number(sy.toFixed(3))];
+      let part = "full";
+      if (panels.length >= 2) {
+        part = "bracket";
+      } else if (panels.length === 1) {
+        const [px, py] = PANEL_COORDS[panels[0]];
+        const proj = (px - sx) * fx + (py - sy) * fy;
+        if (proj > 0.14) part = "toe";
+        else if (proj < -0.14) part = "heel";
+      }
+      if (side === "L") {
+        st.left_pos = posOut;
+        st.left_part = part;
+      } else {
+        st.right_pos = posOut;
+        st.right_part = part;
+      }
       for (const asn of Object.values(st.assignments)) {
-        if (asn.foot === side && (part === "toe" || part === "heel")) {
+        if (asn.foot === side && panels.length === 1) {
           asn.part = part;
         }
       }

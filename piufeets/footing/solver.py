@@ -750,95 +750,153 @@ def solve_footing(
     )
 
 
-_HEEL_TOE_OFFSET = 0.42
+_PANEL_SENSOR_RADIUS = 0.32
+_SHOE_HALF_REACH = 0.30
 
 
-def _shoe_center_for_part(panels: list[int], part: str, facing_deg: int) -> tuple[float, float]:
-    if not panels:
-        return (0.0, 0.0)
-    if len(panels) >= 2 or part in ("full", "bracket"):
-        return foot_centroid(tuple(panels))
-    px, py = PANEL_COORDS[panels[0]]
+def _project_to_panel_minkowski(
+    tx: float, ty: float, px: float, py: float, facing_deg: int
+) -> tuple[float, float]:
+    """
+    Project target shoe center (tx, ty) onto the continuous feasible region where
+    any contact point along the shoe [-d, +d]*fwd touches the panel's inner sensor
+    box [px-r, px+r] x [py-r, py+r].
+    """
     rad = math.radians(facing_deg)
-    fwd_x = math.sin(rad)
-    fwd_y = math.cos(rad)
-    sign = -1.0 if part == "toe" else 1.0
-    return (px + sign * _HEEL_TOE_OFFSET * fwd_x, py + sign * _HEEL_TOE_OFFSET * fwd_y)
+    fx = math.sin(rad)
+    fy = math.cos(rad)
+    r = _PANEL_SENSOR_RADIUS
+    d = _SHOE_HALF_REACH
+    best_x, best_y = px, py
+    best_d2 = math.inf
+    for u in (-d, -d * 0.5, 0.0, d * 0.5, d):
+        cx = max(px - r, min(px + r, tx + u * fx))
+        cy = max(py - r, min(py + r, ty + u * fy))
+        sx = cx - u * fx
+        sy = cy - u * fy
+        d2 = (sx - tx) ** 2 + (sy - ty) ** 2
+        if d2 < best_d2:
+            best_d2 = d2
+            best_x, best_y = sx, sy
+    return (best_x, best_y)
 
 
 def _assign_heel_toe_min_movement(steps: list[FootingStep]) -> None:
     """
-    Exact 2-state Viterbi DP per foot choosing Toe ('toe') vs Heel ('heel')
-    on every single-panel step to minimize actual shoe-center travel distance.
+    Continuous 2D minimum-movement trajectory optimizer (projected Gauss-Seidel).
+    Groups contiguous same-panel runs so planted/held feet stay rock-solid stationary,
+    freely places each shoe anywhere inside its panel+toe/heel Minkowski feasible region
+    to minimize dt-weighted travel distance, separates L/R overlaps, and derives T/H/F
+    contact labels directly from the resulting geometry.
     """
-    parts_pair = ("toe", "heel")
     n = len(steps)
+    if n == 0:
+        return
+
+    # Build contiguous same-panel runs per foot: (start_idx, end_idx_excl, panels, rep_facing)
+    segs: dict[str, list[tuple[int, int, list[int], int]]] = {"L": [], "R": []}
+    step_to_seg: dict[str, list[int]] = {"L": [0] * n, "R": [0] * n}
+    seg_pos: dict[str, list[tuple[float, float]]] = {"L": [], "R": []}
 
     for side in ("L", "R"):
-        dp: list[list[float]] = []
-        back: list[list[int]] = []
-        cands_per_step: list[list[str]] = []
+        i = 0
+        while i < n:
+            panels = steps[i].left_panels if side == "L" else steps[i].right_panels
+            j = i + 1
+            while j < n:
+                nxt = steps[j].left_panels if side == "L" else steps[j].right_panels
+                if nxt != panels:
+                    break
+                j += 1
+            s_idx = len(segs[side])
+            segs[side].append((i, j, panels, steps[i].facing_deg))
+            for k in range(i, j):
+                step_to_seg[side][k] = s_idx
+            seg_pos[side].append(foot_centroid(tuple(panels)) if panels else (0.0, 0.0))
+            i = j
 
-        for i, st in enumerate(steps):
+    # Projected Gauss-Seidel iterations minimizing dt-weighted squared path length
+    for _ in range(24):
+        for side in ("L", "R"):
+            s_list = segs[side]
+            p_list = seg_pos[side]
+            m = len(s_list)
+            for s_idx in range(m):
+                i0, i1, panels, f_deg = s_list[s_idx]
+                if len(panels) != 1:
+                    p_list[s_idx] = foot_centroid(tuple(panels)) if panels else (0.0, 0.0)
+                    continue
+                px, py = PANEL_COORDS[panels[0]]
+                wx = 0.05 * px
+                wy = 0.05 * py
+                w_sum = 0.05
+                if s_idx > 0:
+                    dt = max(0.06, steps[i0].time_sec - steps[i0 - 1].time_sec)
+                    w = min(3.5, 0.35 / dt)
+                    wx += w * p_list[s_idx - 1][0]
+                    wy += w * p_list[s_idx - 1][1]
+                    w_sum += w
+                if s_idx + 1 < m:
+                    dt = max(0.06, steps[i1].time_sec - steps[i1 - 1].time_sec)
+                    w = min(3.5, 0.35 / dt)
+                    wx += w * p_list[s_idx + 1][0]
+                    wy += w * p_list[s_idx + 1][1]
+                    w_sum += w
+                p_list[s_idx] = _project_to_panel_minkowski(wx / w_sum, wy / w_sum, px, py, f_deg)
+
+        # Gentle L/R collision separation on simultaneous steps
+        min_sep = 0.56
+        for i in range(n):
+            ls = step_to_seg["L"][i]
+            rs = step_to_seg["R"][i]
+            lx, ly = seg_pos["L"][ls]
+            rx, ry = seg_pos["R"][rs]
+            dx, dy = rx - lx, ry - ly
+            dist = math.hypot(dx, dy)
+            if 1e-4 < dist < min_sep:
+                push = (min_sep - dist) * 0.5
+                ux, uy = dx / dist, dy / dist
+                l_pan = segs["L"][ls][2]
+                r_pan = segs["R"][rs][2]
+                if len(l_pan) == 1:
+                    px, py = PANEL_COORDS[l_pan[0]]
+                    seg_pos["L"][ls] = _project_to_panel_minkowski(
+                        lx - push * ux, ly - push * uy, px, py, segs["L"][ls][3]
+                    )
+                if len(r_pan) == 1:
+                    px, py = PANEL_COORDS[r_pan[0]]
+                    seg_pos["R"][rs] = _project_to_panel_minkowski(
+                        rx + push * ux, ry + push * uy, px, py, segs["R"][rs][3]
+                    )
+
+    # Write optimized positions and geometry-derived Toe/Heel/Full labels onto steps
+    for i, st in enumerate(steps):
+        rad = math.radians(st.facing_deg)
+        fx, fy = math.sin(rad), math.cos(rad)
+        for side in ("L", "R"):
             panels = st.left_panels if side == "L" else st.right_panels
-            if len(panels) != 1:
-                cands = ["bracket" if len(panels) >= 2 else "full"]
-            else:
-                cands = list(parts_pair)
-            cands_per_step.append(cands)
-
-            rad = math.radians(st.facing_deg)
-            fwd_y = math.cos(rad)
-            py = PANEL_COORDS[panels[0]][1] if len(panels) == 1 else 1.0
-            local_y = (py - 1.0) * fwd_y
-
-            row_cost: list[float] = []
-            row_back: list[int] = []
-            for p_idx, part in enumerate(cands):
-                static_c = 0.0
-                if len(panels) == 1:
-                    if local_y > 0.3 and part == "heel":
-                        static_c += 1.4
-                    elif local_y < -0.3 and part == "toe":
-                        static_c += 1.4
-
-                if i == 0:
-                    row_cost.append(static_c)
-                    row_back.append(-1)
+            sx, sy = seg_pos[side][step_to_seg[side][i]]
+            pos_out = [round(sx, 3), round(sy, 3)]
+            if len(panels) >= 2:
+                part = "bracket"
+            elif len(panels) == 1:
+                px, py = PANEL_COORDS[panels[0]]
+                proj = (px - sx) * fx + (py - sy) * fy
+                if proj > 0.14:
+                    part = "toe"
+                elif proj < -0.14:
+                    part = "heel"
                 else:
-                    prev_st = steps[i - 1]
-                    prev_panels = prev_st.left_panels if side == "L" else prev_st.right_panels
-                    same_panel = panels == prev_panels
-                    cur_xy = _shoe_center_for_part(panels, part, st.facing_deg)
-                    best_c = math.inf
-                    best_p = 0
-                    for prev_idx, prev_part in enumerate(cands_per_step[i - 1]):
-                        prev_xy = _shoe_center_for_part(prev_panels, prev_part, prev_st.facing_deg)
-                        trans = math.hypot(cur_xy[0] - prev_xy[0], cur_xy[1] - prev_xy[1]) * 1.25
-                        if same_panel and prev_part != part:
-                            trans += 2.0
-                        total = dp[i - 1][prev_idx] + trans + static_c
-                        if total < best_c:
-                            best_c = total
-                            best_p = prev_idx
-                    row_cost.append(best_c)
-                    row_back.append(best_p)
-            dp.append(row_cost)
-            back.append(row_back)
+                    part = "full"
+            else:
+                part = "full"
 
-        # Backtrack optimal Toe/Heel sequence
-        chosen: list[str] = [""] * n
-        cur_idx = int(min(range(len(dp[-1])), key=lambda k: dp[-1][k]))
-        for i in range(n - 1, -1, -1):
-            chosen[i] = cands_per_step[i][cur_idx]
-            cur_idx = back[i][cur_idx] if i > 0 else 0
-
-        for i, st in enumerate(steps):
-            part = chosen[i]
             if side == "L":
+                st.left_pos = pos_out
                 st.left_part = part  # type: ignore[assignment]
             else:
+                st.right_pos = pos_out
                 st.right_part = part  # type: ignore[assignment]
             for asn in st.assignments.values():
-                if asn.foot == side and part in ("toe", "heel"):
+                if asn.foot == side and len(panels) == 1:
                     asn.part = part  # type: ignore[assignment]

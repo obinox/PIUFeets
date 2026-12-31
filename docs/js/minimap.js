@@ -48,9 +48,10 @@ export function findActiveStepIndex(steps, tNow) {
   return ans;
 }
 
-function getFootPosePx(step, side, panelCenter, cell) {
+function getFootPosePx(step, side, panelCenter, gridToPx) {
   const panels = side === "L" ? step.left_panels : step.right_panels;
   const part = side === "L" ? (step.left_part || "full") : (step.right_part || "full");
+  const freePos = side === "L" ? step.left_pos : step.right_pos;
   const toeLane = side === "L" ? step.left_toe_lane : step.right_toe_lane;
   const heelLane = side === "L" ? step.left_heel_lane : step.right_heel_lane;
   if (!panels || panels.length === 0) return null;
@@ -73,14 +74,10 @@ function getFootPosePx(step, side, panelCenter, cell) {
   const c = panelCenter(panels[0]);
   let cx = c.x;
   let cy = c.y;
-  if ((part === "toe" || part === "heel") && cell > 0) {
-    const rad = ((step.facing_deg || 0) * Math.PI) / 180;
-    const fwdX = Math.sin(rad);
-    const fwdY = -Math.cos(rad);
-    const off = cell * 0.34;
-    const sign = part === "toe" ? -1 : 1;
-    cx = c.x + sign * off * fwdX;
-    cy = c.y + sign * off * fwdY;
+  if (freePos && freePos.length === 2 && gridToPx) {
+    const pt = gridToPx(freePos[0], freePos[1]);
+    cx = pt.x;
+    cy = pt.y;
   }
   return {
     isBracket: false,
@@ -107,7 +104,7 @@ function samePanels(a, b) {
  * Compute continuous interpolated foot/torso pose at exact playback time tNow.
  * Feet stay planted on prevStep, then lift & glide smoothly onto nextStep right before nextStep.time_sec.
  */
-function sampleContinuousPose(steps, tNow, panelCenter, cell) {
+function sampleContinuousPose(steps, tNow, panelCenter, gridToPx) {
   if (!steps || steps.length === 0) return null;
 
   const idx = findActiveStepIndex(steps, tNow);
@@ -120,8 +117,8 @@ function sampleContinuousPose(steps, tNow, panelCenter, cell) {
       nextStep: s0,
       yawDeg: s0.cumulative_yaw_deg ?? s0.facing_deg,
       facingDeg: s0.facing_deg,
-      L: { pose: getFootPosePx(s0, "L", panelCenter, cell), fromPose: null, moveU: 0, landingPulse: 0, trail: [] },
-      R: { pose: getFootPosePx(s0, "R", panelCenter, cell), fromPose: null, moveU: 0, landingPulse: 0, trail: [] },
+      L: { pose: getFootPosePx(s0, "L", panelCenter, gridToPx), fromPose: null, moveU: 0, landingPulse: 0, trail: [] },
+      R: { pose: getFootPosePx(s0, "R", panelCenter, gridToPx), fromPose: null, moveU: 0, landingPulse: 0, trail: [] },
       pressedNow: new Set(),
       tags: [],
     };
@@ -154,7 +151,7 @@ function sampleContinuousPose(steps, tNow, panelCenter, cell) {
     let lastX = curPose ? curPose.cx : null;
     let lastY = curPose ? curPose.cy : null;
     for (let k = idx; k >= 0 && pts.length < 4; k--) {
-      const pk = getFootPosePx(steps[k], side, panelCenter, cell);
+      const pk = getFootPosePx(steps[k], side, panelCenter, gridToPx);
       if (!pk) continue;
       if (lastX !== null && Math.hypot(pk.cx - lastX, pk.cy - lastY) < 2.0) continue;
       pts.unshift({ x: pk.cx, y: pk.cy });
@@ -166,8 +163,8 @@ function sampleContinuousPose(steps, tNow, panelCenter, cell) {
   };
 
   const buildFoot = (side) => {
-    const p0 = getFootPosePx(prev, side, panelCenter, cell);
-    const p1 = next ? getFootPosePx(next, side, panelCenter, cell) : p0;
+    const p0 = getFootPosePx(prev, side, panelCenter, gridToPx);
+    const p1 = next ? getFootPosePx(next, side, panelCenter, gridToPx) : p0;
     if (!p0) return { pose: p1, fromPose: null, moveU: 0, landingPulse: 0, trail: [] };
     const nextPressesSide =
       next &&
@@ -177,7 +174,7 @@ function sampleContinuousPose(steps, tNow, panelCenter, cell) {
     if (!p1 || eased <= 0.001) {
       return { pose: p0, fromPose: null, toPose: p1, moveU: 0, landingPulse, trail: collectTrail(side, p0) };
     }
-    if (samePanels(p0.panels, p1.panels) && p0.part === p1.part) {
+    if (samePanels(p0.panels, p1.panels) && Math.hypot(p0.cx - p1.cx, p0.cy - p1.cy) < 1.5) {
       // Same-panel jack tap: subtle lift bounce before next hit
       return { pose: p0, fromPose: null, toPose: p1, moveU: nextPressesSide ? moveU : 0, landingPulse, trail: collectTrail(side, p0) };
     }
@@ -290,16 +287,17 @@ export class MinimapRenderer {
     const ox = Math.floor(box.x + (box.w - gridW) * 0.5);
     const oy = Math.floor(box.y + topPad + (availH - gridH) * 0.5);
 
+    const gridToPx = (gx, gy) => ({
+      x: ox + (gx + 0.5) * cell,
+      y: oy + (2 - gy + 0.5) * cell,
+    });
     const panelCenter = (p) => {
       const g = PANEL_GRID[p];
-      return {
-        x: ox + (g.x + 0.5) * cell,
-        y: oy + (2 - g.y + 0.5) * cell,
-      };
+      return gridToPx(g.x, g.y);
     };
 
     const sample =
-      footing && footing.steps ? sampleContinuousPose(footing.steps, tNow, panelCenter, cell) : null;
+      footing && footing.steps ? sampleContinuousPose(footing.steps, tNow, panelCenter, gridToPx) : null;
     const isHeelToeMode = Boolean(footing && footing.style && footing.style.heel_toe);
 
     // Stage frame
