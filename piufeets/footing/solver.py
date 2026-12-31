@@ -184,25 +184,31 @@ def _pose_cost(
         return None
 
     lateral, front_back = project_to_torso(l_pos, r_pos, facing)
+    # Front-facing bar-play stride (heel-back / toe-forward, legs not horizontally crossed)
+    is_front_inline = facing == 0 and lateral >= -0.05 and abs(front_back) <= 2.05
     if span > 0.25:
         lat_ratio = lateral / span
-        # Physically, torso facing cannot diverge more than ~60° from the hip line (R - L).
-        # If lat_ratio < 0.35 (hip-to-torso misalignment > ~70° or crossed legs), prune.
-        if lat_ratio < 0.35:
+        # Physically, torso facing cannot diverge more than ~60° from the hip line (R - L),
+        # except when facing forward (0°) in an uncrossed front-back bar stance.
+        if lat_ratio < 0.35 and not is_front_inline:
             return None
     elif lateral < -0.2:
         return None
 
     cost = 0.0
     if span > 0.25:
-        # Hip-to-torso alignment cost: strongly favor facing aligned with actual foot line
-        # so the solver reports realistic 90°/180° twists instead of pretending 0°/45°.
-        hip_angle_rad = math.atan2(abs(front_back), max(lateral, 1e-6))
-        hip_deg = math.degrees(hip_angle_rad)
-        if hip_deg > 20.0:
-            cost += ((hip_deg - 20.0) / 22.0) ** 2 * 1.9 * weights.front_back_cross
+        if is_front_inline:
+            # Natural front-facing bar stance (e.g. LH on P1↘ + RT on P1↗ or P2↖)
+            cost += (0.28 if lateral < 0.5 else 0.14) * abs(front_back) * weights.front_back_cross
         else:
-            cost += (hip_deg / 45.0) * 0.20 * weights.front_back_cross
+            # Hip-to-torso alignment cost: strongly favor facing aligned with actual foot line
+            # so the solver reports realistic 90°/180° twists instead of pretending 0°/45°.
+            hip_angle_rad = math.atan2(abs(front_back), max(lateral, 1e-6))
+            hip_deg = math.degrees(hip_angle_rad)
+            if hip_deg > 20.0:
+                cost += ((hip_deg - 20.0) / 22.0) ** 2 * 1.9 * weights.front_back_cross
+            else:
+                cost += (hip_deg / 45.0) * 0.20 * weights.front_back_cross
 
     # Torso facing twist cost
     abs_f = abs(facing)

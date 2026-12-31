@@ -138,20 +138,26 @@ function poseCost(leftPanels, rightPanels, facing, nRequired, weights, mode) {
   if (span > MAX_FOOT_SPAN) return null;
 
   const [lateral, frontBack] = projectToTorso(lPos, rPos, facing);
+  // Front-facing bar-play stride (heel-back / toe-forward, legs not horizontally crossed)
+  const isFrontInline = facing === 0 && lateral >= -0.05 && Math.abs(frontBack) <= 2.05;
   if (span > 0.25) {
-    if (lateral / span < 0.35) return null;
+    if (lateral / span < 0.35 && !isFrontInline) return null;
   } else if (lateral < -0.2) {
     return null;
   }
 
   let cost = 0;
   if (span > 0.25) {
-    const hipDeg = (Math.atan2(Math.abs(frontBack), Math.max(lateral, 1e-6)) * 180) / Math.PI;
-    if (hipDeg > 20.0) {
-      const k = (hipDeg - 20.0) / 22.0;
-      cost += k * k * 1.9 * weights.front_back_cross;
+    if (isFrontInline) {
+      cost += (lateral < 0.5 ? 0.28 : 0.14) * Math.abs(frontBack) * weights.front_back_cross;
     } else {
-      cost += (hipDeg / 45.0) * 0.2 * weights.front_back_cross;
+      const hipDeg = (Math.atan2(Math.abs(frontBack), Math.max(lateral, 1e-6)) * 180) / Math.PI;
+      if (hipDeg > 20.0) {
+        const k = (hipDeg - 20.0) / 22.0;
+        cost += k * k * 1.9 * weights.front_back_cross;
+      } else {
+        cost += (hipDeg / 45.0) * 0.2 * weights.front_back_cross;
+      }
     }
   }
 
