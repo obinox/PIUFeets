@@ -14,8 +14,8 @@ const PANEL_GRID = {
 };
 
 const FOOT_STYLE = {
-  L: { fill: "rgba(45, 212, 191, 0.24)", stroke: "#2dd4bf", text: "#ccfbf1" },
-  R: { fill: "rgba(251, 146, 60, 0.24)", stroke: "#fb923c", text: "#ffedd5" },
+  L: { fill: "rgba(244, 63, 94, 0.24)", stroke: "#f43f5e", text: "#ffe4e6" },
+  R: { fill: "rgba(56, 189, 248, 0.24)", stroke: "#38bdf8", text: "#e0f2fe" },
 };
 
 function clamp01(v) {

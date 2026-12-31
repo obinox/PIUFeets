@@ -1,6 +1,6 @@
 const FOOT_COLORS = {
-  L: { stroke: "#2dd4bf", bg: "rgba(11, 26, 23, 0.90)", hold: "rgba(45, 212, 191, 0.30)" },
-  R: { stroke: "#fb923c", bg: "rgba(31, 18, 10, 0.90)", hold: "rgba(251, 146, 60, 0.30)" },
+  L: { stroke: "#f43f5e", bg: "rgba(32, 10, 14, 0.90)", hold: "rgba(244, 63, 94, 0.30)" },
+  R: { stroke: "#38bdf8", bg: "rgba(10, 22, 34, 0.90)", hold: "rgba(56, 189, 248, 0.30)" },
 };
 
 /**
