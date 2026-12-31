@@ -247,6 +247,95 @@ function detectReceptorY(medianGray, activityMap, width, height, laneXNorm, lane
   return bestY / height;
 }
 
+function refinePlayWindowByReceptors(grayThumbnails, timestamps, medianGray, width, height, playfields) {
+  if (!grayThumbnails || grayThumbnails.length < 3 || !playfields.length) {
+    return {
+      playStart: timestamps.length ? timestamps[0] : 0,
+      playEnd: timestamps.length ? timestamps[timestamps.length - 1] : 0,
+    };
+  }
+  const recY = playfields.reduce((s, pf) => s + pf.receptor_y, 0) / playfields.length;
+  const minX = Math.min(...playfields.map((pf) => pf.lane_x[0] - pf.lane_width * 0.5));
+  const maxX = Math.max(...playfields.map((pf) => pf.lane_x[pf.lane_x.length - 1] + pf.lane_width * 0.5));
+
+  const y0 = Math.max(0, Math.round((recY - 0.045) * height));
+  const y1 = Math.min(height, Math.max(y0 + 4, Math.round((recY + 0.045) * height)));
+  const x0 = Math.max(0, Math.round(minX * width));
+  const x1 = Math.min(width, Math.max(x0 + 8, Math.round(maxX * width)));
+
+  const nPix = (y1 - y0) * (x1 - x0);
+  let tMean = 0;
+  for (let y = y0; y < y1; y++) {
+    const off = y * width;
+    for (let x = x0; x < x1; x++) tMean += medianGray[off + x];
+  }
+  tMean /= Math.max(1, nPix);
+
+  let tNormSq = 0;
+  for (let y = y0; y < y1; y++) {
+    const off = y * width;
+    for (let x = x0; x < x1; x++) {
+      const d = medianGray[off + x] - tMean;
+      tNormSq += d * d;
+    }
+  }
+  const tNorm = Math.sqrt(tNormSq);
+  if (tNorm < 1e-3) {
+    return {
+      playStart: timestamps.length ? timestamps[0] : 0,
+      playEnd: timestamps.length ? timestamps[timestamps.length - 1] : 0,
+    };
+  }
+
+  const nThumbs = grayThumbnails.length;
+  const corrs = new Float32Array(nThumbs);
+  for (let i = 0; i < nThumbs; i++) {
+    const g = grayThumbnails[i];
+    let gMean = 0;
+    for (let y = y0; y < y1; y++) {
+      const off = y * width;
+      for (let x = x0; x < x1; x++) gMean += g[off + x];
+    }
+    gMean /= Math.max(1, nPix);
+    let dot = 0;
+    let gNormSq = 0;
+    for (let y = y0; y < y1; y++) {
+      const off = y * width;
+      for (let x = x0; x < x1; x++) {
+        const dg = g[off + x] - gMean;
+        const dt = medianGray[off + x] - tMean;
+        dot += dg * dt;
+        gNormSq += dg * dg;
+      }
+    }
+    corrs[i] = dot / (Math.sqrt(gNormSq) * tNorm + 1e-6);
+  }
+
+  let startI = 0;
+  for (let i = 0; i < nThumbs; i++) {
+    if (corrs[i] >= 0.42 && (i + 1 >= nThumbs || corrs[i + 1] >= 0.42)) {
+      startI = i;
+      break;
+    }
+  }
+  let endI = nThumbs - 1;
+  for (let i = nThumbs - 1; i >= 0; i--) {
+    if (corrs[i] >= 0.42) {
+      endI = i;
+      break;
+    }
+  }
+  if (endI <= startI || timestamps.length === 0) {
+    return {
+      playStart: timestamps.length ? timestamps[0] : 0,
+      playEnd: timestamps.length ? timestamps[timestamps.length - 1] : 0,
+    };
+  }
+  const tStart = timestamps[Math.min(timestamps.length - 1, Math.floor((startI / Math.max(1, nThumbs - 1)) * (timestamps.length - 1)))];
+  const tEnd = timestamps[Math.min(timestamps.length - 1, Math.floor((endI / Math.max(1, nThumbs - 1)) * (timestamps.length - 1)))];
+  return { playStart: tStart, playEnd: tEnd };
+}
+
 /**
  * Pass 1 in browser/Worker: detect single_solo / dual_single / double layout from packed frames.
  */
@@ -449,14 +538,23 @@ export function detectLayoutFromPacked({
     });
   }
 
+  const refinedWin = refinePlayWindowByReceptors(
+    grayThumbnails,
+    timestamps,
+    medianGray,
+    width,
+    height,
+    playfields
+  );
+
   return {
     layout_type: layoutType,
     width: 1280,
     height: 720,
     fps: 50,
     duration_sec: Number(durationSec.toFixed(3)),
-    play_start_sec: Number(playStart.toFixed(3)),
-    play_end_sec: Number(playEnd.toFixed(3)),
+    play_start_sec: Number(refinedWin.playStart.toFixed(3)),
+    play_end_sec: Number(refinedWin.playEnd.toFixed(3)),
     playfields,
   };
 }

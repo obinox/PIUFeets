@@ -248,6 +248,62 @@ def _detect_receptor_y(
     return float(best_y) / h
 
 
+def _refine_play_window_by_receptors(
+    frames: list[np.ndarray],
+    times: list[float],
+    median_bgr: np.ndarray,
+    playfields: list[PlayfieldLayout],
+) -> tuple[float, float]:
+    """
+    Find exact [play_start_sec, play_end_sec] where the static PIU receptors are actually visible,
+    excluding song-jacket intro cards and post-song result screens.
+    """
+    if not frames or not playfields:
+        return (times[0] if times else 0.0), (times[-1] if times else 0.0)
+
+    h, w = median_bgr.shape[:2]
+    med_gray = cv2.cvtColor(median_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+
+    # Build receptor-band bounding box across all detected playfields
+    rec_y = float(np.mean([pf.receptor_y for pf in playfields]))
+    min_x = min(pf.lane_x[0] - pf.lane_width * 0.5 for pf in playfields)
+    max_x = max(pf.lane_x[-1] + pf.lane_width * 0.5 for pf in playfields)
+
+    y0 = max(0, int(round((rec_y - 0.045) * h)))
+    y1 = min(h, max(y0 + 6, int(round((rec_y + 0.045) * h))))
+    x0 = max(0, int(round(min_x * w)))
+    x1 = min(w, max(x0 + 10, int(round(max_x * w))))
+
+    tmpl = med_gray[y0:y1, x0:x1]
+    tmpl_c = tmpl - float(tmpl.mean())
+    tmpl_norm = float(np.linalg.norm(tmpl_c))
+    if tmpl_norm < 1e-3:
+        return times[0], times[-1]
+
+    corrs: list[float] = []
+    for fr in frames:
+        g = cv2.cvtColor(fr[y0:y1, x0:x1], cv2.COLOR_BGR2GRAY).astype(np.float32)
+        gc = g - float(g.mean())
+        denom = float(np.linalg.norm(gc)) * tmpl_norm + 1e-6
+        corrs.append(float(np.sum(gc * tmpl_c)) / denom)
+
+    # First & last frames where receptor band clearly matches gameplay median (corr >= 0.42)
+    start_idx = 0
+    for i in range(len(corrs)):
+        if corrs[i] >= 0.42 and (i + 1 >= len(corrs) or corrs[i + 1] >= 0.42):
+            start_idx = i
+            break
+    end_idx = len(corrs) - 1
+    for i in range(len(corrs) - 1, -1, -1):
+        if corrs[i] >= 0.42:
+            end_idx = i
+            break
+
+    if end_idx <= start_idx:
+        return times[0], times[-1]
+    return float(times[start_idx]), float(times[end_idx])
+
+
 def detect_layout(
     video_path: Path,
     difficulty_hints: list[str] | None = None,
@@ -437,6 +493,11 @@ def detect_layout(
                 confidence=_peak_conf(top1[0]),
             )
         )
+
+    # Refine play_start_sec / play_end_sec using actual receptor visibility (filters jacket intros!)
+    play_start_sec, play_end_sec = _refine_play_window_by_receptors(
+        frames, times, median_bgr, playfields
+    )
 
     if progress_cb:
         progress_cb(1.0, f"레이아웃 탐지 완료 ({layout_type})")

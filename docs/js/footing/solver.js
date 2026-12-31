@@ -205,19 +205,30 @@ function transitionCost(
   let cost = 0;
 
   if ((cur.lastMoved === "L" || cur.lastMoved === "R") && cur.lastMoved === prev.lastMoved) {
+    const isBracketRoll =
+      safeDt <= 0.135 &&
+      ((cur.lastMoved === "L" &&
+        cur.leftPanels.length === 2 &&
+        prev.leftPanels.every((p) => cur.leftPanels.includes(p))) ||
+        (cur.lastMoved === "R" &&
+          cur.rightPanels.length === 2 &&
+          prev.rightPanels.every((p) => cur.rightPanels.includes(p))));
     const isSamePanelJack =
       (cur.lastMoved === "L" && cur.leftPanels.join(",") === prev.leftPanels.join(",")) ||
       (cur.lastMoved === "R" && cur.rightPanels.join(",") === prev.rightPanels.join(","));
-    let dsMult;
-    if (isSamePanelJack) {
-      dsMult = safeDt <= 0.15 ? Math.min(2.4, 0.28 / safeDt) : 0.35 * Math.pow(0.18 / safeDt, 2.4);
+
+    if (isBracketRoll) {
+      cost += 0.65;
+    } else if (isSamePanelJack) {
+      const dsMult = safeDt <= 0.15 ? Math.min(2.4, 0.28 / safeDt) : 0.35 * Math.pow(0.18 / safeDt, 2.4);
+      cost += weights.double_step * dsMult;
     } else {
-      dsMult = safeDt <= 0.22 ? Math.min(2.4, 0.30 / safeDt) : Math.pow(0.215 / safeDt, 2.6);
+      let dsMult = safeDt <= 0.22 ? Math.min(2.4, 0.30 / safeDt) : Math.pow(0.215 / safeDt, 2.6);
       const dtOther = cur.lastMoved === "L" ? dtAvailR : dtAvailL;
       if (dtOther <= 0.045) dsMult *= 0.12;
       else if (dtOther < 0.15 && safeDt >= 0.16) dsMult *= 0.30;
+      cost += weights.double_step * dsMult;
     }
-    cost += weights.double_step * dsMult;
   }
 
   const prevL = footCentroid(prev.leftPanels);
@@ -404,6 +415,23 @@ export function solveFooting(chart, style = null, overrides = null) {
         const lOpts = lReq.length ? [[lReq, false]] : idleOptions(prevSt.leftPanels, rReq, chart.mode);
         const rOpts = rReq.length ? [[rReq, false]] : idleOptions(prevSt.rightPanels, lReq, chart.mode);
 
+        if (dt <= 0.135) {
+          if (lReq.length === 1 && prevSt.leftPanels.length === 1) {
+            const pPrev = prevSt.leftPanels[0];
+            const pCur = lReq[0];
+            if (pPrev !== pCur && isValidBracket(pPrev, pCur)) {
+              lOpts.push([[pPrev, pCur].sort((a, b) => a - b), false]);
+            }
+          }
+          if (rReq.length === 1 && prevSt.rightPanels.length === 1) {
+            const pPrev = prevSt.rightPanels[0];
+            const pCur = rReq[0];
+            if (pPrev !== pCur && isValidBracket(pPrev, pCur)) {
+              rOpts.push([[pPrev, pCur].sort((a, b) => a - b), false]);
+            }
+          }
+        }
+
         for (const [lPan, fsL] of lOpts) {
           for (const [rPan, fsR] of rOpts) {
             if (!panelsDisjoint(lPan, rPan)) continue;
@@ -438,7 +466,19 @@ export function solveFooting(chart, style = null, overrides = null) {
                 holdSw,
                 footswitched
               );
-              const total = prevEntry.cost + pc + holdBackPen + holdBracketPen + tc;
+              let rollRefund = 0;
+              if (dt <= 0.135 && nReq <= 2) {
+                const lRoll =
+                  lPan.length === 2 &&
+                  prevSt.leftPanels.length === 1 &&
+                  lPan.includes(prevSt.leftPanels[0]);
+                const rRoll =
+                  rPan.length === 2 &&
+                  prevSt.rightPanels.length === 1 &&
+                  rPan.includes(prevSt.rightPanels[0]);
+                if (lRoll || rRoll) rollRefund = weights.bracket;
+              }
+              const total = prevEntry.cost + pc - rollRefund + holdBackPen + holdBracketPen + tc;
               const k = stateKey(curSt);
               const ex = nextLayer.get(k);
               if (!ex || total < ex.cost) {

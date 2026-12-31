@@ -600,13 +600,19 @@ export function extractChartsFromPacked({
       );
     }
 
+    const minNoteT = (layout.play_start_sec || 0) + 0.40;
+    const maxNoteT = (layout.play_end_sec || Infinity) + 0.15;
+    const aligned = alignChordsAndNumber(allNotes)
+      .filter((n) => n.time_sec >= minNoteT && n.time_sec <= maxNoteT)
+      .map((n, idx) => ({ ...n, id: `n_${String(idx + 1).padStart(4, "0")}` }));
+
     charts[pf.id] = {
       video_id: videoId,
       playfield_id: pf.id,
       label: pf.label,
       mode: pf.mode,
       scroll_segments: segments,
-      notes: alignChordsAndNumber(allNotes),
+      notes: aligned,
     };
   }
 

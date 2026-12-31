@@ -470,12 +470,19 @@ def extract_all_charts(
                 0.68 + 0.30 * (i / n_pfs),
                 f"{pf.label} 채보 궤적 추적 및 롱노트 분석 중...",
             )
-        charts[pf.id] = extract_chart_for_playfield(
+        chart = extract_chart_for_playfield(
             video_id=video_id,
             pf=pf,
             raw_strips=strips_by_pf[pf.id],
             fps=fps,
         )
+        # Drop any false detections from jacket intro or result screen outside gameplay window
+        min_note_t = layout.play_start_sec + 0.40
+        max_note_t = layout.play_end_sec + 0.15
+        filtered = [n for n in chart.notes if min_note_t <= n.time_sec <= max_note_t]
+        # Re-number cleanly after filtering
+        renumbered = [n.model_copy(update={"id": f"n_{idx:04d}"}) for idx, n in enumerate(filtered, 1)]
+        charts[pf.id] = chart.model_copy(update={"notes": renumbered})
     if progress_cb:
         progress_cb(1.0, "노트 추출 완료")
     return charts
