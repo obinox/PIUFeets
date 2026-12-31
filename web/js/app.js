@@ -39,6 +39,7 @@ const els = {
   facingReadout: $("facing-readout"),
   stepTags: $("step-tags"),
   presetGroup: $("preset-group"),
+  optHeelToe: $("opt-heel-toe"),
   diffStrip: $("diff-strip"),
   diffText: $("diff-text"),
   jumpDiffBtn: $("jump-diff-btn"),
@@ -82,7 +83,7 @@ const state = {
   presets: {},
   activeView: "p1", // playfield_id or "both" (for dual_single)
   inspectorPfId: "p1",
-  style: { preset: "standard", weights: null },
+  style: { preset: "standard", weights: null, heel_toe: false },
   syncOffsetMs: 0,
   loopA: null,
   loopB: null,
@@ -268,12 +269,17 @@ async function loadVideo(videoId) {
   state.inspectorPfId = firstPf ? firstPf.id : "p1";
   // Default dual_single to P1 solo so 2 charts are viewed cleanly one at a time (user can switch to P2 or 양쪽)
   state.activeView = state.inspectorPfId;
+  const heelToe = Boolean(els.optHeelToe.checked);
   state.style = {
     preset: "standard",
     weights: state.presets.standard ? { ...state.presets.standard } : null,
+    heel_toe: heelToe,
   };
   setActivePresetButton("standard");
   syncSlidersToWeights(state.style.weights);
+  if (heelToe) {
+    scheduleStyleRecalc();
+  }
 
   els.emptyState.classList.add("hidden");
   els.player.src = `/api/videos/${encodeURIComponent(videoId)}/media?t=${Date.now()}`;
@@ -532,12 +538,19 @@ els.presetGroup.addEventListener("click", (e) => {
   if (!btn || !state.videoId) return;
   const preset = btn.dataset.preset;
   setActivePresetButton(preset);
+  const heelToe = Boolean(state.style.heel_toe);
   if (preset !== "custom" && state.presets[preset]) {
-    state.style = { preset, weights: { ...state.presets[preset] } };
+    state.style = { preset, weights: { ...state.presets[preset] }, heel_toe: heelToe };
     syncSlidersToWeights(state.style.weights);
   } else {
     state.style.preset = "custom";
   }
+  scheduleStyleRecalc();
+});
+
+els.optHeelToe.addEventListener("change", () => {
+  state.style.heel_toe = Boolean(els.optHeelToe.checked);
+  if (!state.videoId) return;
   scheduleStyleRecalc();
 });
 

@@ -640,6 +640,8 @@ export function solveFooting(chart, style = null, overrides = null) {
       assignments,
       left_panels: [...st.leftPanels],
       right_panels: [...st.rightPanels],
+      left_part: st.leftPanels.length === 2 ? "bracket" : "full",
+      right_part: st.rightPanels.length === 2 ? "bracket" : "full",
       left_toe_lane: lToe,
       left_heel_lane: lHeel,
       right_toe_lane: rToe,
@@ -653,5 +655,107 @@ export function solveFooting(chart, style = null, overrides = null) {
     prevValidTime = event.time_sec;
   }
 
+  if (resolvedStyle.heel_toe && steps.length > 0) {
+    assignHeelToeMinMovement(steps);
+  }
+
   return { playfield_id: chart.playfield_id, style: resolvedStyle, steps, summary };
+}
+
+const HEEL_TOE_OFFSET = 0.42;
+
+function shoeCenterForPart(panels, part, facingDeg) {
+  if (!panels || panels.length === 0) return [0, 0];
+  if (panels.length >= 2 || part === "full" || part === "bracket") {
+    return footCentroid(panels);
+  }
+  const [px, py] = PANEL_COORDS[panels[0]];
+  const rad = (facingDeg * Math.PI) / 180;
+  const fwdX = Math.sin(rad);
+  const fwdY = Math.cos(rad);
+  const sign = part === "toe" ? -1.0 : 1.0;
+  return [px + sign * HEEL_TOE_OFFSET * fwdX, py + sign * HEEL_TOE_OFFSET * fwdY];
+}
+
+function assignHeelToeMinMovement(steps) {
+  const n = steps.length;
+  for (const side of ["L", "R"]) {
+    const dp = [];
+    const back = [];
+    const candsPerStep = [];
+
+    for (let i = 0; i < n; i++) {
+      const st = steps[i];
+      const panels = side === "L" ? st.left_panels : st.right_panels;
+      const cands = panels.length === 1 ? ["toe", "heel"] : [panels.length >= 2 ? "bracket" : "full"];
+      candsPerStep.push(cands);
+
+      const rad = (st.facing_deg * Math.PI) / 180;
+      const fwdY = Math.cos(rad);
+      const py = panels.length === 1 ? PANEL_COORDS[panels[0]][1] : 1.0;
+      const localY = (py - 1.0) * fwdY;
+
+      const rowCost = [];
+      const rowBack = [];
+      for (let pIdx = 0; pIdx < cands.length; pIdx++) {
+        const part = cands[pIdx];
+        let staticC = 0;
+        if (panels.length === 1) {
+          if (localY > 0.3 && part === "heel") staticC += 1.4;
+          else if (localY < -0.3 && part === "toe") staticC += 1.4;
+        }
+
+        if (i === 0) {
+          rowCost.push(staticC);
+          rowBack.push(-1);
+        } else {
+          const prevSt = steps[i - 1];
+          const prevPanels = side === "L" ? prevSt.left_panels : prevSt.right_panels;
+          const samePanel =
+            panels.length === prevPanels.length && panels.every((v, k) => v === prevPanels[k]);
+          const curXY = shoeCenterForPart(panels, part, st.facing_deg);
+          let bestC = Infinity;
+          let bestP = 0;
+          const prevCands = candsPerStep[i - 1];
+          for (let prevIdx = 0; prevIdx < prevCands.length; prevIdx++) {
+            const prevPart = prevCands[prevIdx];
+            const prevXY = shoeCenterForPart(prevPanels, prevPart, prevSt.facing_deg);
+            let trans = Math.hypot(curXY[0] - prevXY[0], curXY[1] - prevXY[1]) * 1.25;
+            if (samePanel && prevPart !== part) trans += 2.0;
+            const total = dp[i - 1][prevIdx] + trans + staticC;
+            if (total < bestC) {
+              bestC = total;
+              bestP = prevIdx;
+            }
+          }
+          rowCost.push(bestC);
+          rowBack.push(bestP);
+        }
+      }
+      dp.push(rowCost);
+      back.push(rowBack);
+    }
+
+    const chosen = new Array(n);
+    let curIdx = 0;
+    for (let k = 1; k < dp[n - 1].length; k++) {
+      if (dp[n - 1][k] < dp[n - 1][curIdx]) curIdx = k;
+    }
+    for (let i = n - 1; i >= 0; i--) {
+      chosen[i] = candsPerStep[i][curIdx];
+      curIdx = i > 0 ? back[i][curIdx] : 0;
+    }
+
+    for (let i = 0; i < n; i++) {
+      const st = steps[i];
+      const part = chosen[i];
+      if (side === "L") st.left_part = part;
+      else st.right_part = part;
+      for (const asn of Object.values(st.assignments)) {
+        if (asn.foot === side && (part === "toe" || part === "heel")) {
+          asn.part = part;
+        }
+      }
+    }
+  }
 }

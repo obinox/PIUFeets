@@ -725,6 +725,8 @@ def solve_footing(
                 assignments=assignments,
                 left_panels=list(st.left_panels),
                 right_panels=list(st.right_panels),
+                left_part="bracket" if len(st.left_panels) == 2 else "full",
+                right_part="bracket" if len(st.right_panels) == 2 else "full",
                 left_toe_lane=l_toe,
                 left_heel_lane=l_heel,
                 right_toe_lane=r_toe,
@@ -737,9 +739,106 @@ def solve_footing(
         prev_valid_st = st
         prev_valid_time = event.time_sec
 
+    if resolved_style.heel_toe and steps:
+        _assign_heel_toe_min_movement(steps)
+
     return FootingPlan(
         playfield_id=chart.playfield_id,
         style=resolved_style,
         steps=steps,
         summary=summary,
     )
+
+
+_HEEL_TOE_OFFSET = 0.42
+
+
+def _shoe_center_for_part(panels: list[int], part: str, facing_deg: int) -> tuple[float, float]:
+    if not panels:
+        return (0.0, 0.0)
+    if len(panels) >= 2 or part in ("full", "bracket"):
+        return foot_centroid(tuple(panels))
+    px, py = PANEL_COORDS[panels[0]]
+    rad = math.radians(facing_deg)
+    fwd_x = math.sin(rad)
+    fwd_y = math.cos(rad)
+    sign = -1.0 if part == "toe" else 1.0
+    return (px + sign * _HEEL_TOE_OFFSET * fwd_x, py + sign * _HEEL_TOE_OFFSET * fwd_y)
+
+
+def _assign_heel_toe_min_movement(steps: list[FootingStep]) -> None:
+    """
+    Exact 2-state Viterbi DP per foot choosing Toe ('toe') vs Heel ('heel')
+    on every single-panel step to minimize actual shoe-center travel distance.
+    """
+    parts_pair = ("toe", "heel")
+    n = len(steps)
+
+    for side in ("L", "R"):
+        dp: list[list[float]] = []
+        back: list[list[int]] = []
+        cands_per_step: list[list[str]] = []
+
+        for i, st in enumerate(steps):
+            panels = st.left_panels if side == "L" else st.right_panels
+            if len(panels) != 1:
+                cands = ["bracket" if len(panels) >= 2 else "full"]
+            else:
+                cands = list(parts_pair)
+            cands_per_step.append(cands)
+
+            rad = math.radians(st.facing_deg)
+            fwd_y = math.cos(rad)
+            py = PANEL_COORDS[panels[0]][1] if len(panels) == 1 else 1.0
+            local_y = (py - 1.0) * fwd_y
+
+            row_cost: list[float] = []
+            row_back: list[int] = []
+            for p_idx, part in enumerate(cands):
+                static_c = 0.0
+                if len(panels) == 1:
+                    if local_y > 0.3 and part == "heel":
+                        static_c += 1.4
+                    elif local_y < -0.3 and part == "toe":
+                        static_c += 1.4
+
+                if i == 0:
+                    row_cost.append(static_c)
+                    row_back.append(-1)
+                else:
+                    prev_st = steps[i - 1]
+                    prev_panels = prev_st.left_panels if side == "L" else prev_st.right_panels
+                    same_panel = panels == prev_panels
+                    cur_xy = _shoe_center_for_part(panels, part, st.facing_deg)
+                    best_c = math.inf
+                    best_p = 0
+                    for prev_idx, prev_part in enumerate(cands_per_step[i - 1]):
+                        prev_xy = _shoe_center_for_part(prev_panels, prev_part, prev_st.facing_deg)
+                        trans = math.hypot(cur_xy[0] - prev_xy[0], cur_xy[1] - prev_xy[1]) * 1.25
+                        if same_panel and prev_part != part:
+                            trans += 2.0
+                        total = dp[i - 1][prev_idx] + trans + static_c
+                        if total < best_c:
+                            best_c = total
+                            best_p = prev_idx
+                    row_cost.append(best_c)
+                    row_back.append(best_p)
+            dp.append(row_cost)
+            back.append(row_back)
+
+        # Backtrack optimal Toe/Heel sequence
+        chosen: list[str] = [""] * n
+        cur_idx = int(min(range(len(dp[-1])), key=lambda k: dp[-1][k]))
+        for i in range(n - 1, -1, -1):
+            chosen[i] = cands_per_step[i][cur_idx]
+            cur_idx = back[i][cur_idx] if i > 0 else 0
+
+        for i, st in enumerate(steps):
+            part = chosen[i]
+            if side == "L":
+                st.left_part = part  # type: ignore[assignment]
+            else:
+                st.right_part = part  # type: ignore[assignment]
+            for asn in st.assignments.values():
+                if asn.foot == side and part in ("toe", "heel"):
+                    asn.part = part  # type: ignore[assignment]

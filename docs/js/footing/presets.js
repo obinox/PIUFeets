@@ -44,10 +44,11 @@ export const PRESET_WEIGHTS = {
 export function resolveStyleConfig(style) {
   if (!style) {
     const w = { ...PRESET_WEIGHTS.standard };
-    return { style: { preset: "standard", weights: w }, weights: w };
+    return { style: { preset: "standard", weights: w, heel_toe: false }, weights: w };
   }
   const preset = style.preset || "standard";
   const base = PRESET_WEIGHTS[preset] || PRESET_WEIGHTS.standard;
   const w = style.weights ? { ...base, ...style.weights } : { ...base };
-  return { style: { preset, weights: w }, weights: w };
+  const heel_toe = Boolean(style.heel_toe);
+  return { style: { preset, weights: w, heel_toe }, weights: w };
 }

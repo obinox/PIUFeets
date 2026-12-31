@@ -1,4 +1,5 @@
 // Physical panel layout in grid units (+x right, +y up toward screen).
+// Screen canvas draws +y downward, so panel y is inverted when mapping to pixels.
 const PANEL_GRID = {
   0: { x: 0, y: 0, sym: "↙", tint: "rgba(56, 189, 248, 0.28)", border: "#38bdf8" },
   1: { x: 0, y: 2, sym: "↖", tint: "rgba(248, 113, 113, 0.28)", border: "#f87171" },
@@ -47,8 +48,9 @@ export function findActiveStepIndex(steps, tNow) {
   return ans;
 }
 
-function getFootPosePx(step, side, panelCenter) {
+function getFootPosePx(step, side, panelCenter, cell) {
   const panels = side === "L" ? step.left_panels : step.right_panels;
+  const part = side === "L" ? (step.left_part || "full") : (step.right_part || "full");
   const toeLane = side === "L" ? step.left_toe_lane : step.right_toe_lane;
   const heelLane = side === "L" ? step.left_heel_lane : step.right_heel_lane;
   if (!panels || panels.length === 0) return null;
@@ -58,6 +60,7 @@ function getFootPosePx(step, side, panelCenter) {
     const pH = panelCenter(heelLane);
     return {
       isBracket: true,
+      part: "bracket",
       panels,
       cx: (pT.x + pH.x) * 0.5,
       cy: (pT.y + pH.y) * 0.5,
@@ -68,11 +71,23 @@ function getFootPosePx(step, side, panelCenter) {
     };
   }
   const c = panelCenter(panels[0]);
+  let cx = c.x;
+  let cy = c.y;
+  if ((part === "toe" || part === "heel") && cell > 0) {
+    const rad = ((step.facing_deg || 0) * Math.PI) / 180;
+    const fwdX = Math.sin(rad);
+    const fwdY = -Math.cos(rad);
+    const off = cell * 0.34;
+    const sign = part === "toe" ? -1 : 1;
+    cx = c.x + sign * off * fwdX;
+    cy = c.y + sign * off * fwdY;
+  }
   return {
     isBracket: false,
+    part,
     panels,
-    cx: c.x,
-    cy: c.y,
+    cx,
+    cy,
     tx: c.x,
     ty: c.y,
     hx: c.x,
@@ -82,15 +97,22 @@ function getFootPosePx(step, side, panelCenter) {
 
 function samePanels(a, b) {
   if (!a || !b || a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
   return true;
 }
 
-function sampleContinuousPose(steps, tNow, panelCenter) {
+/**
+ * Compute continuous interpolated foot/torso pose at exact playback time tNow.
+ * Feet stay planted on prevStep, then lift & glide smoothly onto nextStep right before nextStep.time_sec.
+ */
+function sampleContinuousPose(steps, tNow, panelCenter, cell) {
   if (!steps || steps.length === 0) return null;
 
   const idx = findActiveStepIndex(steps, tNow);
   if (idx < 0) {
+    // Before first step: gently move into step[0] during the 0.25s lead-in
     const s0 = steps[0];
     return {
       stepIdx: -1,
@@ -98,8 +120,8 @@ function sampleContinuousPose(steps, tNow, panelCenter) {
       nextStep: s0,
       yawDeg: s0.cumulative_yaw_deg ?? s0.facing_deg,
       facingDeg: s0.facing_deg,
-      L: { pose: getFootPosePx(s0, "L", panelCenter), fromPose: null, moveU: 0, landingPulse: 0 },
-      R: { pose: getFootPosePx(s0, "R", panelCenter), fromPose: null, moveU: 0, landingPulse: 0 },
+      L: { pose: getFootPosePx(s0, "L", panelCenter, cell), fromPose: null, moveU: 0, landingPulse: 0, trail: [] },
+      R: { pose: getFootPosePx(s0, "R", panelCenter, cell), fromPose: null, moveU: 0, landingPulse: 0, trail: [] },
       pressedNow: new Set(),
       tags: [],
     };
@@ -114,7 +136,8 @@ function sampleContinuousPose(steps, tNow, panelCenter) {
   let eased = 0;
   if (next) {
     const gap = Math.max(0.03, next.time_sec - prev.time_sec);
-    const travelDur = Math.min(0.2, Math.max(0.045, gap * 0.75));
+    // Glide window: up to 0.20s before next hit, or 75% of the inter-step interval on fast streams
+    const travelDur = Math.min(0.20, Math.max(0.045, gap * 0.75));
     const travelStart = next.time_sec - travelDur;
     if (tNow > travelStart) {
       moveU = clamp01((tNow - travelStart) / travelDur);
@@ -126,24 +149,43 @@ function sampleContinuousPose(steps, tNow, panelCenter) {
   const nextYaw = next ? next.cumulative_yaw_deg ?? next.facing_deg : prevYaw;
   const interpYaw = lerp(prevYaw, nextYaw, eased);
 
+  const collectTrail = (side, curPose) => {
+    const pts = [];
+    let lastX = curPose ? curPose.cx : null;
+    let lastY = curPose ? curPose.cy : null;
+    for (let k = idx; k >= 0 && pts.length < 4; k--) {
+      const pk = getFootPosePx(steps[k], side, panelCenter, cell);
+      if (!pk) continue;
+      if (lastX !== null && Math.hypot(pk.cx - lastX, pk.cy - lastY) < 2.0) continue;
+      pts.unshift({ x: pk.cx, y: pk.cy });
+      lastX = pk.cx;
+      lastY = pk.cy;
+    }
+    if (curPose) pts.push({ x: curPose.cx, y: curPose.cy });
+    return pts;
+  };
+
   const buildFoot = (side) => {
-    const p0 = getFootPosePx(prev, side, panelCenter);
-    const p1 = next ? getFootPosePx(next, side, panelCenter) : p0;
-    if (!p0) return { pose: p1, fromPose: null, moveU: 0, landingPulse: 0 };
+    const p0 = getFootPosePx(prev, side, panelCenter, cell);
+    const p1 = next ? getFootPosePx(next, side, panelCenter, cell) : p0;
+    if (!p0) return { pose: p1, fromPose: null, moveU: 0, landingPulse: 0, trail: [] };
     const nextPressesSide =
       next &&
       Object.values(next.assignments || {}).some(
         (a) => a.foot === side && !a.is_hold_continuation
       );
     if (!p1 || eased <= 0.001) {
-      return { pose: p0, fromPose: null, moveU: 0, landingPulse };
+      return { pose: p0, fromPose: null, toPose: p1, moveU: 0, landingPulse, trail: collectTrail(side, p0) };
     }
-    if (samePanels(p0.panels, p1.panels)) {
-      return { pose: p0, fromPose: null, moveU: nextPressesSide ? moveU : 0, landingPulse };
+    if (samePanels(p0.panels, p1.panels) && p0.part === p1.part) {
+      // Same-panel jack tap: subtle lift bounce before next hit
+      return { pose: p0, fromPose: null, toPose: p1, moveU: nextPressesSide ? moveU : 0, landingPulse, trail: collectTrail(side, p0) };
     }
+    // Interpolate smoothly from p0 -> p1
     const interpPose = {
       isBracket: eased < 0.5 ? p0.isBracket : p1.isBracket,
       morphBracket: p0.isBracket || p1.isBracket,
+      part: eased < 0.5 ? p0.part : p1.part,
       panels: eased < 0.5 ? p0.panels : p1.panels,
       cx: lerp(p0.cx, p1.cx, eased),
       cy: lerp(p0.cy, p1.cy, eased),
@@ -152,12 +194,21 @@ function sampleContinuousPose(steps, tNow, panelCenter) {
       hx: lerp(p0.hx, p1.hx, eased),
       hy: lerp(p0.hy, p1.hy, eased),
     };
-    return { pose: interpPose, fromPose: p0, toPose: p1, moveU, landingPulse: 0 };
+    return {
+      pose: interpPose,
+      fromPose: p0,
+      toPose: p1,
+      moveU,
+      landingPulse: 0,
+      trail: collectTrail(side, interpPose),
+    };
   };
 
   const pressedNow = new Set();
   for (const asn of Object.values(prev.assignments)) {
-    if (asn.is_hold_continuation || dtSincePrev < 0.14) pressedNow.add(asn.lane);
+    if (asn.is_hold_continuation || dtSincePrev < 0.14) {
+      pressedNow.add(asn.lane);
+    }
   }
 
   return {
@@ -190,6 +241,10 @@ export class MinimapRenderer {
     this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   }
 
+  /**
+   * Render 1 playfield (Single or Double) or 2 playfields side-by-side (Dual Single "양쪽" mode).
+   * entries: [{ label, mode, footing }]
+   */
   renderPlayfields(entries, tNow) {
     this.resize();
     const ctx = this.ctx;
@@ -201,11 +256,14 @@ export class MinimapRenderer {
       this._renderSingleSlot(ctx, { x: 0, y: 0, w: cw, h: ch }, null, "single", null, tNow, false);
       return;
     }
+
     if (entries.length === 1) {
       const e = entries[0];
       this._renderSingleSlot(ctx, { x: 0, y: 0, w: cw, h: ch }, e.label, e.mode, e.footing, tNow, false);
       return;
     }
+
+    // Dual-Single side-by-side split (P1 left | P2 right)
     const halfW = Math.floor(cw * 0.5);
     this._renderSingleSlot(ctx, { x: 0, y: 0, w: halfW, h: ch }, entries[0].label, entries[0].mode, entries[0].footing, tNow, true);
     ctx.strokeStyle = "#2b2b30";
@@ -234,12 +292,17 @@ export class MinimapRenderer {
 
     const panelCenter = (p) => {
       const g = PANEL_GRID[p];
-      return { x: ox + (g.x + 0.5) * cell, y: oy + (2 - g.y + 0.5) * cell };
+      return {
+        x: ox + (g.x + 0.5) * cell,
+        y: oy + (2 - g.y + 0.5) * cell,
+      };
     };
 
     const sample =
-      footing && footing.steps ? sampleContinuousPose(footing.steps, tNow, panelCenter) : null;
+      footing && footing.steps ? sampleContinuousPose(footing.steps, tNow, panelCenter, cell) : null;
+    const isHeelToeMode = Boolean(footing && footing.style && footing.style.heel_toe);
 
+    // Stage frame
     ctx.strokeStyle = "#2b2b30";
     ctx.lineWidth = 1;
     ctx.strokeRect(ox - 2, oy - 2, gridW + 4, gridH + 4);
@@ -250,6 +313,7 @@ export class MinimapRenderer {
       ctx.stroke();
     }
 
+    // Draw panels
     const panelCount = isDouble ? 10 : 5;
     for (let p = 0; p < panelCount; p++) {
       const g = PANEL_GRID[p];
@@ -275,6 +339,7 @@ export class MinimapRenderer {
       return;
     }
 
+    // Next-step ghost markers (only for the foot that is about to change panel)
     if (sample.nextStep) {
       if (!samePanels(sample.displayStep.left_panels, sample.nextStep.left_panels)) {
         this._drawGhostFoot(ctx, sample.nextStep.left_panels, panelCenter, cell, FOOT_STYLE.L.stroke, "L");
@@ -284,24 +349,76 @@ export class MinimapRenderer {
       }
     }
 
+    // Draw minimum-movement trajectory trails (in heel-toe mode) + active glide trails
+    if (isHeelToeMode) {
+      this._drawMinMovementTrail(ctx, sample.L, FOOT_STYLE.L.stroke);
+      this._drawMinMovementTrail(ctx, sample.R, FOOT_STYLE.R.stroke);
+    }
     this._drawTravelTrail(ctx, sample.L, FOOT_STYLE.L.stroke);
     this._drawTravelTrail(ctx, sample.R, FOOT_STYLE.R.stroke);
 
+    // Draw compass + smoothly rotated & gliding feet
     this._drawTorsoCompass(ctx, box, label, sample.yawDeg, sample.facingDeg, sample.tags, compact);
     this._drawContinuousFoot(ctx, "L", sample.L, sample.yawDeg, cell);
     this._drawContinuousFoot(ctx, "R", sample.R, sample.yawDeg, cell);
   }
 
+  _drawMinMovementTrail(ctx, footSample, color) {
+    if (!footSample) return;
+    const pts = footSample.trail || [];
+    ctx.save();
+    if (pts.length >= 2) {
+      for (let i = 1; i < pts.length; i++) {
+        const a = pts[i - 1];
+        const b = pts[i];
+        const frac = i / (pts.length - 1);
+        ctx.strokeStyle = color;
+        ctx.globalAlpha = 0.14 + 0.34 * frac;
+        ctx.lineWidth = 1.6;
+        ctx.setLineDash([]);
+        ctx.beginPath();
+        ctx.moveTo(a.x, a.y);
+        ctx.lineTo(b.x, b.y);
+        ctx.stroke();
+
+        ctx.fillStyle = color;
+        ctx.globalAlpha = 0.18 + 0.32 * frac;
+        ctx.beginPath();
+        ctx.arc(a.x, a.y, 2.2, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+    // Faint dashed lookahead to next minimum-movement anchor
+    if (footSample.pose && footSample.toPose) {
+      const dx = footSample.toPose.cx - footSample.pose.cx;
+      const dy = footSample.toPose.cy - footSample.pose.cy;
+      if (Math.hypot(dx, dy) > 3) {
+        ctx.strokeStyle = color;
+        ctx.globalAlpha = 0.24;
+        ctx.lineWidth = 1.2;
+        ctx.setLineDash([2, 3]);
+        ctx.beginPath();
+        ctx.moveTo(footSample.pose.cx, footSample.pose.cy);
+        ctx.lineTo(footSample.toPose.cx, footSample.toPose.cy);
+        ctx.stroke();
+      }
+    }
+    ctx.restore();
+  }
+
   _drawTravelTrail(ctx, footSample, color) {
-    if (!footSample || !footSample.fromPose || !footSample.toPose || footSample.moveU <= 0.01) return;
+    if (!footSample || !footSample.fromPose || !footSample.toPose || footSample.moveU <= 0.01) {
+      return;
+    }
+    const { fromPose, pose } = footSample;
     ctx.save();
     ctx.strokeStyle = color;
     ctx.globalAlpha = 0.55;
     ctx.lineWidth = 2;
     ctx.setLineDash([3, 3]);
     ctx.beginPath();
-    ctx.moveTo(footSample.fromPose.cx, footSample.fromPose.cy);
-    ctx.lineTo(footSample.pose.cx, footSample.pose.cy);
+    ctx.moveTo(fromPose.cx, fromPose.cy);
+    ctx.lineTo(pose.cx, pose.cy);
     ctx.stroke();
     ctx.restore();
   }
@@ -371,9 +488,13 @@ export class MinimapRenderer {
     if (!footSample || !footSample.pose) return;
     const { pose, moveU, landingPulse } = footSample;
     const st = FOOT_STYLE[side];
+
+    // Lift scale while stepping between panels (0 -> peak 1.15 -> 1.0 on landing)
     const liftScale = moveU > 0 ? 1.0 + 0.16 * Math.sin(Math.PI * moveU) : 1.0;
 
     ctx.save();
+
+    // Landing impact ring
     if (landingPulse > 0.05) {
       ctx.beginPath();
       ctx.arc(pose.cx, pose.cy, cell * (0.28 + (1 - landingPulse) * 0.18), 0, Math.PI * 2);
@@ -386,10 +507,12 @@ export class MinimapRenderer {
 
     const spanDist = Math.hypot(pose.tx - pose.hx, pose.ty - pose.hy);
     if (pose.morphBracket && spanDist > cell * 0.25) {
+      // Keep natural foot proportions and place centered right on the boundary between the 2 panels
       const footLen = Math.max(18, cell * 0.66) * liftScale;
       const footW = Math.max(11, cell * 0.34) * liftScale;
       const ang = Math.atan2(pose.ty - pose.hy, pose.tx - pose.hx);
 
+      // Subtle corner-to-corner bridge indicator between the two bracketed panels
       ctx.strokeStyle = st.stroke;
       ctx.globalAlpha = 0.35;
       ctx.lineWidth = 1.5;
@@ -403,6 +526,7 @@ export class MinimapRenderer {
       ctx.rotate(ang);
       this._footCapsule(ctx, footLen, footW, st, moveU > 0);
 
+      // Center L/R label on the foot + tiny T/H markers toward each panel
       ctx.rotate(-ang);
       ctx.fillStyle = st.text;
       ctx.font = `700 ${Math.max(10, Math.round(cell * 0.24))}px "JetBrains Mono", monospace`;
@@ -418,22 +542,24 @@ export class MinimapRenderer {
       const footLen = Math.max(16, cell * 0.56) * liftScale;
       const footW = Math.max(10, cell * 0.32) * liftScale;
       const ang = ((yawDeg - 90) * Math.PI) / 180;
+      const part = pose.part === "toe" || pose.part === "heel" ? pose.part : "full";
 
       ctx.translate(pose.cx, pose.cy);
       ctx.rotate(ang);
-      this._footCapsule(ctx, footLen, footW, st, moveU > 0);
+      this._footCapsule(ctx, footLen, footW, st, moveU > 0, part);
 
       ctx.rotate(-ang);
+      const label = part === "toe" ? `${side}T` : part === "heel" ? `${side}H` : side;
       ctx.fillStyle = st.text;
-      ctx.font = `700 ${Math.max(10, Math.round(cell * 0.24))}px "JetBrains Mono", monospace`;
+      ctx.font = `700 ${Math.max(9, Math.round(cell * (part === "full" ? 0.24 : 0.20)))}px "JetBrains Mono", monospace`;
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
-      ctx.fillText(side, 0, 0.5);
+      ctx.fillText(label, 0, 0.5);
     }
     ctx.restore();
   }
 
-  _footCapsule(ctx, length, width, style, isLifted) {
+  _footCapsule(ctx, length, width, style, isLifted, part = "full") {
     const hl = length * 0.5;
     const hw = width * 0.5;
     ctx.beginPath();
@@ -452,9 +578,28 @@ export class MinimapRenderer {
     ctx.lineWidth = isLifted ? 2.2 : 1.8;
     ctx.stroke();
 
-    ctx.fillStyle = style.stroke;
-    ctx.beginPath();
-    ctx.arc(hl - hw * 0.45, 0, Math.max(2, width * 0.14), 0, Math.PI * 2);
-    ctx.fill();
+    if (part === "toe") {
+      // Highlight front toe contact pad (+x)
+      ctx.fillStyle = style.stroke;
+      ctx.globalAlpha = 0.65;
+      ctx.beginPath();
+      ctx.ellipse(hl - hw * 0.55, 0, hw * 0.55, hw * 0.72, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.globalAlpha = 1.0;
+    } else if (part === "heel") {
+      // Highlight back heel contact pad (-x)
+      ctx.fillStyle = style.stroke;
+      ctx.globalAlpha = 0.65;
+      ctx.beginPath();
+      ctx.ellipse(-hl + hw * 0.52, 0, hw * 0.48, hw * 0.56, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.globalAlpha = 1.0;
+    } else {
+      // Toe directional dot at front tip (+x)
+      ctx.fillStyle = style.stroke;
+      ctx.beginPath();
+      ctx.arc(hl - hw * 0.45, 0, Math.max(2, width * 0.14), 0, Math.PI * 2);
+      ctx.fill();
+    }
   }
 }

@@ -8,7 +8,7 @@ from pydantic import BaseModel, Field
 ModeType = Literal["single", "double"]
 LayoutType = Literal["single_solo", "dual_single", "double"]
 FootSide = Literal["L", "R"]
-FootPart = Literal["full", "toe", "heel"]
+FootPart = Literal["full", "toe", "heel", "bracket"]
 NoteKind = Literal["tap", "hold"]
 PresetName = Literal["standard", "bracket", "low_twist", "custom"]
 
@@ -89,6 +89,7 @@ class StyleWeights(BaseModel):
 class StyleConfig(BaseModel):
     preset: PresetName = "standard"
     weights: StyleWeights | None = None
+    heel_toe: bool = False
 
 
 class FootAssignment(BaseModel):
@@ -104,6 +105,8 @@ class FootingStep(BaseModel):
     assignments: dict[str, FootAssignment] = Field(default_factory=dict)
     left_panels: list[int] = Field(default_factory=list)
     right_panels: list[int] = Field(default_factory=list)
+    left_part: FootPart = "full"
+    right_part: FootPart = "full"
     left_toe_lane: int | None = None
     left_heel_lane: int | None = None
     right_toe_lane: int | None = None

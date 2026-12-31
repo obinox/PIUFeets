@@ -47,11 +47,12 @@ def get_style_weights(preset: PresetName) -> StyleWeights:
 def resolve_style_config(style: StyleConfig | None) -> tuple[StyleConfig, StyleWeights]:
     if style is None:
         default_w = get_style_weights("standard")
-        return StyleConfig(preset="standard", weights=default_w), default_w
+        return StyleConfig(preset="standard", weights=default_w, heel_toe=False), default_w
+    heel_toe = bool(style.heel_toe)
     if style.weights is not None:
         return (
-            StyleConfig(preset=style.preset, weights=style.weights.model_copy()),
+            StyleConfig(preset=style.preset, weights=style.weights.model_copy(), heel_toe=heel_toe),
             style.weights.model_copy(),
         )
     resolved_w = get_style_weights(style.preset)
-    return StyleConfig(preset=style.preset, weights=resolved_w), resolved_w
+    return StyleConfig(preset=style.preset, weights=resolved_w, heel_toe=heel_toe), resolved_w

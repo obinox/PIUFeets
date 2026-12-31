@@ -39,6 +39,7 @@ const els = {
   facingReadout: $("facing-readout"),
   stepTags: $("step-tags"),
   presetGroup: $("preset-group"),
+  optHeelToe: $("opt-heel-toe"),
   diffStrip: $("diff-strip"),
   diffText: $("diff-text"),
   jumpDiffBtn: $("jump-diff-btn"),
@@ -114,7 +115,7 @@ const state = {
   overrides: {},
   activeView: "p1",
   inspectorPfId: "p1",
-  style: { preset: "standard", weights: { ...PRESET_WEIGHTS.standard } },
+  style: { preset: "standard", weights: { ...PRESET_WEIGHTS.standard }, heel_toe: false },
   syncOffsetMs: 0,
   loopA: null,
   loopB: null,
@@ -717,13 +718,20 @@ els.presetGroup.addEventListener("click", (e) => {
   if (!btn || !state.layout) return;
   const preset = btn.dataset.preset;
   setActivePresetButton(preset);
+  const heelToe = Boolean(state.style.heel_toe);
   if (preset !== "custom" && PRESET_WEIGHTS[preset]) {
-    state.style = { preset, weights: { ...PRESET_WEIGHTS[preset] } };
+    state.style = { preset, weights: { ...PRESET_WEIGHTS[preset] }, heel_toe: heelToe };
     syncSlidersToWeights(state.style.weights);
   } else {
     state.style.preset = "custom";
   }
   scheduleStyleRecalc();
+});
+
+els.optHeelToe.addEventListener("change", () => {
+  state.style.heel_toe = Boolean(els.optHeelToe.checked);
+  if (!state.layout) return;
+  recomputeAllPlayfields({ trackDiff: false }).catch((err) => setStatus(err.message, null, true));
 });
 
 for (const [input, out, key, digits] of [
