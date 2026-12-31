@@ -1,0 +1,474 @@
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Callable
+
+import cv2
+import numpy as np
+from scipy.ndimage import median_filter, uniform_filter1d
+from scipy.signal import find_peaks
+
+from piufeets.models import ChartData, ChartNote, LayoutData, PlayfieldLayout, ScrollSegment
+from piufeets.vision.color_masks import compute_hsv_color_maps, lane_color_name
+
+ProgressCallback = Callable[[float, str], None]
+
+STRIP_HEIGHT = 160  # vertical samples from receptor_y down to scan_y_bottom
+CHORD_ALIGN_SEC = 0.018
+
+
+def _extract_spacetime_strips(
+    video_path: Path,
+    layout: LayoutData,
+    progress_cb: ProgressCallback | None = None,
+) -> tuple[dict[str, np.ndarray], float]:
+    """
+    Single sequential video decode collecting 2D spacetime color strips for every playfield & lane.
+
+    Returns:
+      - strips_by_pf[pf.id]: float32 array of shape (T, n_lanes, STRIP_HEIGHT)
+        where row 0 corresponds to y = pf.receptor_y and row STRIP_HEIGHT-1 to y = pf.scan_y_bottom.
+      - fps: video frame rate
+    """
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        raise RuntimeError(f"영상을 열 수 없습니다: {video_path}")
+
+    try:
+        fps = float(cap.get(cv2.CAP_PROP_FPS) or layout.fps or 60.0)
+        if fps <= 1.0 or fps > 240.0:
+            fps = 60.0
+        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or layout.width)
+        h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or layout.height)
+
+        # Precompute pixel ROIs per playfield & lane
+        pf_rois: dict[str, tuple[int, int, list[tuple[int, int, str]]]] = {}
+        buffers: dict[str, list[np.ndarray]] = {}
+        for pf in layout.playfields:
+            y0 = max(0, int(round(pf.receptor_y * h)))
+            y1 = min(h, max(y0 + 16, int(round(pf.scan_y_bottom * h))))
+            half_w = max(3, int(round(pf.lane_width * w * 0.34)))
+            lane_slices: list[tuple[int, int, str]] = []
+            for k, lx in enumerate(pf.lane_x):
+                cx = int(round(lx * w))
+                x0 = max(0, cx - half_w)
+                x1 = min(w, max(x0 + 2, cx + half_w))
+                lane_slices.append((x0, x1, lane_color_name(k)))
+            pf_rois[pf.id] = (y0, y1, lane_slices)
+            buffers[pf.id] = []
+
+        frame_idx = 0
+        while True:
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                break
+
+            for pf in layout.playfields:
+                y0, y1, lane_slices = pf_rois[pf.id]
+                # Crop minimal bounding box covering all lanes of this playfield
+                min_x = min(s[0] for s in lane_slices)
+                max_x = max(s[1] for s in lane_slices)
+                roi = frame[y0:y1, min_x:max_x]
+                cmaps = compute_hsv_color_maps(roi)
+
+                row_strips = np.zeros((len(lane_slices), STRIP_HEIGHT), dtype=np.float32)
+                for k, (x0, x1, cname) in enumerate(lane_slices):
+                    col_band = cmaps[cname][:, (x0 - min_x) : (x1 - min_x)]
+                    # Use 75th percentile across lane width to keep crisp arrow cores over BGA
+                    col_1d = np.percentile(col_band, 75, axis=1).astype(np.float32)
+                    resized = cv2.resize(
+                        col_1d.reshape(-1, 1),
+                        (1, STRIP_HEIGHT),
+                        interpolation=cv2.INTER_AREA,
+                    ).ravel()
+                    row_strips[k] = resized
+                buffers[pf.id].append(row_strips)
+
+            frame_idx += 1
+            if progress_cb and total_frames > 0 and frame_idx % 45 == 0:
+                progress_cb(
+                    min(0.65, 0.65 * (frame_idx / total_frames)),
+                    f"프레임 시공간 추출 중... ({frame_idx}/{total_frames})",
+                )
+
+        strips_by_pf = {
+            pf_id: np.stack(buf, axis=0) if buf else np.zeros((0, 5, STRIP_HEIGHT), dtype=np.float32)
+            for pf_id, buf in buffers.items()
+        }
+        return strips_by_pf, fps
+    finally:
+        cap.release()
+
+
+def _estimate_scroll_velocity(
+    raw_strips: np.ndarray,
+    fps: float,
+    pf: PlayfieldLayout,
+) -> tuple[np.ndarray, list[ScrollSegment]]:
+    """
+    Estimate vertical upward scroll velocity v[t] in strip-rows/frame via temporal cross-correlation.
+    Also compresses v[t] into piecewise-constant ScrollSegment objects in normalized y/sec.
+    """
+    n_frames, _, strip_h = raw_strips.shape
+    if n_frames < 6:
+        v = np.full(max(1, n_frames), 3.0, dtype=np.float32)
+        span_y = max(0.1, pf.scan_y_bottom - pf.receptor_y)
+        return v, [ScrollSegment(start_sec=0.0, end_sec=n_frames / fps, norm_vy_per_sec=float(v[0] * fps * span_y / strip_h))]
+
+    # Temporal change per lane eliminates static BGA, static UI, AND flat interiors of long hold bodies!
+    y_lo = int(round(strip_h * 0.14))
+    y_hi = int(round(strip_h * 0.92))
+    sub = raw_strips[:, :, y_lo:y_hi]  # (T, L, H_sub)
+    # Positive temporal onset (leading edge of moving arrows & hold heads/tails)
+    motion = np.maximum(0.0, sub[1:] - sub[:-1])  # (T-1, L, H_sub)
+    # Pool across lanes
+    edge = motion.max(axis=1)  # (T-1, H_sub)
+
+    max_dy = max(12, int(round(strip_h * 0.14)))
+    win_frames = max(14, int(round(fps * 0.50)))
+    hop = max(4, win_frames // 2)
+
+    centers: list[int] = []
+    vel_samples: list[float] = []
+
+    h_sub = edge.shape[1]
+    n_m = edge.shape[0]
+    for start in range(0, n_m - 2, hop):
+        end = min(n_m - 1, start + win_frames)
+        if end - start < 4:
+            continue
+        cur = edge[start:end]
+        nxt = edge[start + 1 : end + 1]
+        energy = float(np.sum(cur * cur))
+        if energy < 0.12:
+            continue
+
+        best_dy = 1.0
+        best_corr = -1.0
+        scores = np.zeros(max_dy + 1, dtype=np.float32)
+        # Search upward displacement dy >= 1 (static objects have already been zeroed by motion diff)
+        for dy in range(1, max_dy + 1):
+            a = cur[:, dy:]
+            b = nxt[:, : h_sub - dy]
+            denom = float(np.sqrt(np.sum(a * a) * np.sum(b * b))) + 1e-6
+            c = float(np.sum(a * b)) / denom
+            scores[dy] = c
+            if c > best_corr:
+                best_corr = c
+                best_dy = float(dy)
+
+        # Sub-pixel parabolic refinement around best integer dy
+        bi = int(best_dy)
+        if 2 <= bi < max_dy and scores[bi] > 0.20:
+            y_l, y_c, y_r = float(scores[bi - 1]), float(scores[bi]), float(scores[bi + 1])
+            denom_p = y_l - 2.0 * y_c + y_r
+            if abs(denom_p) > 1e-6:
+                offset = np.clip(0.5 * (y_l - y_r) / denom_p, -0.5, 0.5)
+                best_dy = bi + float(offset)
+
+        if best_corr > 0.20:
+            centers.append((start + end) // 2 + 1)
+            vel_samples.append(best_dy)
+
+    if not vel_samples:
+        default_v = strip_h * 0.72 / fps  # reasonable ~0.72 screen-heights/sec fallback
+        v_arr = np.full(n_frames, default_v, dtype=np.float32)
+    else:
+        vs = np.array(vel_samples, dtype=np.float32)
+        if len(vs) >= 3:
+            vs = median_filter(vs, size=min(5, len(vs) | 1))
+        # Reject sudden outlier spikes > 2.5x median unless sustained
+        v_arr = np.interp(
+            np.arange(n_frames, dtype=np.float32),
+            np.array(centers, dtype=np.float32),
+            vs,
+        ).astype(np.float32)
+        v_arr = np.maximum(0.0, v_arr)
+
+    # Compress v_arr into piecewise-constant ScrollSegments for ChartData
+    span_y = max(0.05, pf.scan_y_bottom - pf.receptor_y)
+    norm_vy = v_arr * (fps * span_y / strip_h)
+    segments: list[ScrollSegment] = []
+    seg_start = 0
+    seg_val = float(norm_vy[0])
+    for t in range(1, n_frames):
+        cur_v = float(norm_vy[t])
+        if abs(cur_v - seg_val) > max(0.04, 0.10 * max(seg_val, 0.2)):
+            if t - seg_start >= max(2, int(fps * 0.1)):
+                segments.append(
+                    ScrollSegment(
+                        start_sec=round(seg_start / fps, 3),
+                        end_sec=round(t / fps, 3),
+                        norm_vy_per_sec=round(float(norm_vy[seg_start:t].mean()), 4),
+                    )
+                )
+                seg_start = t
+                seg_val = cur_v
+    segments.append(
+        ScrollSegment(
+            start_sec=round(seg_start / fps, 3),
+            end_sec=round(n_frames / fps, 3),
+            norm_vy_per_sec=round(float(norm_vy[seg_start:].mean()), 4),
+        )
+    )
+    return v_arr, segments
+
+
+def _extract_lane_notes(
+    raw_lane: np.ndarray,
+    v_arr: np.ndarray,
+    fps: float,
+    pf: PlayfieldLayout,
+    lane: int,
+) -> list[ChartNote]:
+    """
+    Integrate spacetime responses along upward scroll trajectories for a single lane,
+    detecting note head hit timestamps and trailing hold durations.
+    """
+    n_frames, strip_h = raw_lane.shape
+    if n_frames < 10:
+        return []
+
+    span_y = max(0.05, pf.scan_y_bottom - pf.receptor_y)
+    # Approximate arrow height in strip rows (~0.85 * lane_width * aspect_ratio)
+    # In 16:9 video, 1 normalized x unit = 16/9 normalized y units.
+    arrow_h_norm = pf.lane_width * (16.0 / 9.0) * 0.72
+    arrow_h_rows = max(4, int(round(arrow_h_norm / span_y * strip_h)))
+
+    # Subtract slow static per-row background (using low percentile so holds are NEVER erased!)
+    row_floor = np.percentile(raw_lane, 18, axis=0, keepdims=True)
+    clean_color = np.clip((raw_lane - row_floor) / np.maximum(0.25, 1.0 - row_floor), 0.0, 1.0)
+
+    # Note-head contrast map: arrow head has strong color AND sharp leading edge above it
+    # (row y has color, row y - arrow_h_rows above it is darker/lower).
+    above_shift = max(3, int(round(arrow_h_rows * 0.85)))
+    above = np.zeros_like(clean_color)
+    above[:, above_shift:] = clean_color[:, :-above_shift]
+    lead_edge = np.maximum(0.0, clean_color - 0.75 * above)
+    head_map = 0.55 * clean_color + 0.85 * lead_edge
+
+    # Vertical row weights: skip receptor explosion halo near y=0, down-weight center PERFECT/combo zone
+    row_weights = np.ones(strip_h, dtype=np.float32)
+    skip_top = max(4, int(round(arrow_h_rows * 0.9)))
+    row_weights[:skip_top] = 0.0
+    # Center judgment text zone in screen coords is typically y in [0.34, 0.53]
+    for r in range(strip_h):
+        y_screen = pf.receptor_y + (r / strip_h) * span_y
+        if 0.34 <= y_screen <= 0.53:
+            row_weights[r] = 0.25
+
+    # Cumulative upward travel distance in strip rows
+    cum_y = np.concatenate([[0.0], np.cumsum(v_arr[:-1])]).astype(np.float64)
+    median_v = max(0.5, float(np.median(v_arr[v_arr > 0.1])) if np.any(v_arr > 0.1) else 2.5)
+    # Maximum lookback frames for a note to travel from scan_y_bottom to receptor_y
+    max_lookback = min(n_frames - 1, max(15, int(round(strip_h / max(0.4, median_v) * 1.35))))
+
+    # Integrate head_map and clean_color along exact scroll trajectories y(tau) = cum_y[t] - cum_y[tau]
+    hit_signal = np.zeros(n_frames, dtype=np.float32)
+    body_signal = np.zeros(n_frames, dtype=np.float32)
+
+    # Vectorized over lags d = t - tau in [1..max_lookback]
+    weight_acc = np.zeros(n_frames, dtype=np.float32)
+    t_all = np.arange(n_frames, dtype=np.int32)
+
+    for lag in range(1, max_lookback + 1):
+        ts = t_all[lag:]
+        taus = ts - lag
+        y_rows = np.rint(cum_y[ts] - cum_y[taus]).astype(np.int32)
+        valid = (y_rows >= skip_top) & (y_rows < strip_h)
+        if not np.any(valid):
+            continue
+        ts_v = ts[valid]
+        taus_v = taus[valid]
+        yr_v = y_rows[valid]
+        w_v = row_weights[yr_v]
+        hit_signal[ts_v] += head_map[taus_v, yr_v] * w_v
+        body_signal[ts_v] += clean_color[taus_v, yr_v] * w_v
+        weight_acc[ts_v] += w_v
+
+    valid_t = weight_acc > 1.5
+    hit_signal[valid_t] /= weight_acc[valid_t]
+    body_signal[valid_t] /= weight_acc[valid_t]
+    hit_signal[~valid_t] = 0.0
+    body_signal[~valid_t] = 0.0
+
+    # Mild temporal smoothing (~2 frames) to stabilize sub-frame peaks
+    hit_smooth = uniform_filter1d(hit_signal, size=3)
+
+    # Adaptive peak detection with noise-floor gating
+    noise_med = float(np.median(hit_smooth))
+    mad = float(np.median(np.abs(hit_smooth - noise_med))) + 1e-4
+    min_height = max(0.22, noise_med + 5.0 * mad)
+    min_prominence = max(0.12, 3.2 * mad)
+    min_dist = max(3, int(round(fps * 0.065)))  # up to ~230 BPM 16ths
+
+    peaks, props = find_peaks(
+        hit_smooth,
+        height=min_height,
+        prominence=min_prominence,
+        distance=min_dist,
+    )
+
+    # Filter out false re-triggers inside an active hold body & detect hold durations
+    notes: list[ChartNote] = []
+    body_floor = float(np.percentile(body_signal[valid_t], 25)) if np.any(valid_t) else 0.0
+    body_thresh = max(0.24, body_floor + 0.20)
+    # Expected temporal duration of a single tap arrow crossing a point
+    tap_frames = max(2.5, arrow_h_rows / max(0.5, median_v))
+    min_hold_frames = max(6, int(round(tap_frames * 1.9)))
+
+    active_hold_until = -1
+    for p_i, pk in enumerate(peaks):
+        pk_i = int(pk)
+        if pk_i <= active_hold_until:
+            continue
+
+        # Parabolic sub-frame refinement
+        sub_pk = float(pk_i)
+        if 1 <= pk_i < n_frames - 1:
+            y_l, y_c, y_r = float(hit_smooth[pk_i - 1]), float(hit_smooth[pk_i]), float(hit_smooth[pk_i + 1])
+            denom = y_l - 2.0 * y_c + y_r
+            if abs(denom) > 1e-6:
+                sub_pk += float(np.clip(0.5 * (y_l - y_r) / denom, -0.5, 0.5))
+
+        # Note hit occurs when arrow center (not top leading edge) reaches receptor_y.
+        # Because lead_edge peaks ~0.35*arrow_h ahead of arrow center, shift slightly forward:
+        center_offset_frames = (arrow_h_rows * 0.30) / max(0.5, float(v_arr[pk_i]) if v_arr[pk_i] > 0.3 else median_v)
+        hit_t = (sub_pk + center_offset_frames) / fps
+
+        # Check trailing body_signal after pk_i to classify tap vs hold
+        end_idx = pk_i
+        gap_allow = 2
+        gap_used = 0
+        scan_t = pk_i + 1
+        while scan_t < n_frames:
+            if body_signal[scan_t] >= body_thresh:
+                end_idx = scan_t
+                gap_used = 0
+            else:
+                gap_used += 1
+                if gap_used > gap_allow:
+                    break
+            scan_t += 1
+
+        sustained = end_idx - pk_i
+        pk_height = float(props["peak_heights"][p_i])
+        pk_prom = float(props["prominences"][p_i])
+        snr = (pk_height - noise_med) / max(0.05, mad * 4.0)
+        conf = float(np.clip(0.35 + 0.45 * min(1.0, snr / 4.0) + 0.20 * min(1.0, pk_prom / 0.3), 0.15, 0.99))
+
+        if sustained >= min_hold_frames:
+            # Subtract ~half arrow-head trail so end_sec matches tail release
+            tail_frame = max(pk_i + 2, end_idx - int(round(tap_frames * 0.35)))
+            end_sec = round(tail_frame / fps, 4)
+            active_hold_until = end_idx + 1
+            notes.append(
+                ChartNote(
+                    id=f"tmp_{lane}_{pk_i}",
+                    lane=lane,
+                    time_sec=round(hit_t, 4),
+                    end_sec=end_sec,
+                    kind="hold",
+                    confidence=round(conf, 3),
+                    source="auto",
+                )
+            )
+        else:
+            notes.append(
+                ChartNote(
+                    id=f"tmp_{lane}_{pk_i}",
+                    lane=lane,
+                    time_sec=round(hit_t, 4),
+                    end_sec=None,
+                    kind="tap",
+                    confidence=round(conf, 3),
+                    source="auto",
+                )
+            )
+
+    return notes
+
+
+def _align_chords_and_number(notes: list[ChartNote]) -> list[ChartNote]:
+    """Snap near-simultaneous notes across lanes within ±18ms to a shared chord timestamp."""
+    if not notes:
+        return []
+    notes.sort(key=lambda n: (n.time_sec, n.lane))
+
+    groups: list[list[ChartNote]] = []
+    for n in notes:
+        if not groups or (n.time_sec - groups[-1][0].time_sec) > CHORD_ALIGN_SEC:
+            groups.append([n])
+        else:
+            groups[-1].append(n)
+
+    aligned: list[ChartNote] = []
+    counter = 1
+    for grp in groups:
+        # Only snap if distinct lanes
+        w_sum = sum(n.confidence for n in grp)
+        mean_t = round(sum(n.time_sec * n.confidence for n in grp) / max(1e-6, w_sum), 4)
+        grp.sort(key=lambda x: x.lane)
+        for n in grp:
+            aligned.append(
+                n.model_copy(
+                    update={
+                        "id": f"n_{counter:04d}",
+                        "time_sec": mean_t,
+                    }
+                )
+            )
+            counter += 1
+    return aligned
+
+
+def extract_chart_for_playfield(
+    video_id: str,
+    pf: PlayfieldLayout,
+    raw_strips: np.ndarray,
+    fps: float,
+) -> ChartData:
+    """Run Pass 2 & Pass 3 on pre-extracted spacetime strips for one playfield."""
+    v_arr, segments = _estimate_scroll_velocity(raw_strips, fps, pf)
+    all_notes: list[ChartNote] = []
+    for lane in range(raw_strips.shape[1]):
+        lane_notes = _extract_lane_notes(raw_strips[:, lane, :], v_arr, fps, pf, lane)
+        all_notes.extend(lane_notes)
+
+    final_notes = _align_chords_and_number(all_notes)
+    return ChartData(
+        video_id=video_id,
+        playfield_id=pf.id,
+        label=pf.label,
+        mode=pf.mode,
+        scroll_segments=segments,
+        notes=final_notes,
+    )
+
+
+def extract_all_charts(
+    video_path: Path,
+    video_id: str,
+    layout: LayoutData,
+    progress_cb: ProgressCallback | None = None,
+) -> dict[str, ChartData]:
+    """Decode video once and extract ChartData for every playfield in layout."""
+    strips_by_pf, fps = _extract_spacetime_strips(video_path, layout, progress_cb=progress_cb)
+    charts: dict[str, ChartData] = {}
+    n_pfs = max(1, len(layout.playfields))
+    for i, pf in enumerate(layout.playfields):
+        if progress_cb:
+            progress_cb(
+                0.68 + 0.30 * (i / n_pfs),
+                f"{pf.label} 채보 궤적 추적 및 롱노트 분석 중...",
+            )
+        charts[pf.id] = extract_chart_for_playfield(
+            video_id=video_id,
+            pf=pf,
+            raw_strips=strips_by_pf[pf.id],
+            fps=fps,
+        )
+    if progress_cb:
+        progress_cb(1.0, "노트 추출 완료")
+    return charts

@@ -1,0 +1,219 @@
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+from typing import Iterator
+
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from piufeets.footing.presets import PRESET_WEIGHTS
+from piufeets.footing.solver import solve_footing
+from piufeets.models import ChartNote, FootSide, LayoutData, StyleConfig
+from piufeets.server.jobs import JobManager
+from piufeets.storage import CacheStorage
+
+DEFAULT_WEB_DIR = Path(__file__).resolve().parent.parent.parent / "web"
+
+
+class AnalyzeRequest(BaseModel):
+    url: str
+
+
+class FootingRequest(BaseModel):
+    playfield_id: str
+    style: StyleConfig = Field(default_factory=lambda: StyleConfig(preset="standard"))
+    overrides: dict[str, FootSide] | None = None
+    notes: list[ChartNote] | None = None
+
+
+def _file_chunk_iterator(path: Path, start: int, end: int, chunk_size: int = 1024 * 256) -> Iterator[bytes]:
+    with path.open("rb") as fh:
+        fh.seek(start)
+        remaining = end - start + 1
+        while remaining > 0:
+            data = fh.read(min(chunk_size, remaining))
+            if not data:
+                break
+            remaining -= len(data)
+            yield data
+
+
+def create_app(
+    storage: CacheStorage | None = None,
+    web_dir: Path | None = None,
+) -> FastAPI:
+    app = FastAPI(title="PIUFeets", version="0.1.0")
+    cache = storage or CacheStorage()
+    jobs = JobManager(cache)
+    static_root = Path(web_dir) if web_dir is not None else DEFAULT_WEB_DIR
+
+    @app.get("/api/presets")
+    def get_presets() -> dict:
+        return {name: w.model_dump() for name, w in PRESET_WEIGHTS.items()}
+
+    @app.get("/api/videos")
+    def list_videos() -> list[dict]:
+        return [m.model_dump() for m in cache.list_videos()]
+
+    @app.post("/api/analyze")
+    def start_analyze(req: AnalyzeRequest) -> dict:
+        if not req.url.strip():
+            raise HTTPException(status_code=400, detail="유튜브 URL을 입력해 주세요.")
+        job = jobs.start_youtube_job(req.url.strip())
+        return job.model_dump()
+
+    @app.post("/api/upload")
+    async def upload_video(file: UploadFile = File(...)) -> dict:
+        data = await file.read()
+        if not data:
+            raise HTTPException(status_code=400, detail="업로드된 파일이 비어 있습니다.")
+        job = jobs.start_local_upload_job(data, file.filename or "upload.mp4")
+        return job.model_dump()
+
+    @app.get("/api/jobs/{job_id}")
+    def get_job(job_id: str) -> dict:
+        job = jobs.get(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="분석 작업을 찾을 수 없습니다.")
+        return job.model_dump()
+
+    @app.get("/api/jobs/{job_id}/events")
+    async def stream_job_events(job_id: str) -> StreamingResponse:
+        if jobs.get(job_id) is None:
+            raise HTTPException(status_code=404, detail="분석 작업을 찾을 수 없습니다.")
+
+        async def _gen():
+            last_ver = -1
+            while True:
+                job, ver = jobs.get_with_version(job_id)
+                if job is None:
+                    break
+                if ver != last_ver:
+                    last_ver = ver
+                    yield f"data: {json.dumps(job.model_dump(), ensure_ascii=False)}\n\n"
+                    if job.status in ("completed", "failed"):
+                        break
+                await asyncio.sleep(0.15)
+
+        return StreamingResponse(
+            _gen(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "Connection": "keep-alive"},
+        )
+
+    @app.get("/api/videos/{video_id}")
+    def get_video_bundle(video_id: str) -> dict:
+        meta = cache.load_meta(video_id)
+        layout = cache.load_layout(video_id)
+        if meta is None or layout is None:
+            raise HTTPException(status_code=404, detail="분석된 영상 데이터를 찾을 수 없습니다.")
+        charts = cache.load_all_charts(video_id)
+        overrides = cache.load_overrides(video_id)
+
+        footings: dict[str, dict] = {}
+        for pf_id, chart in charts.items():
+            plan = solve_footing(
+                chart,
+                style=StyleConfig(preset="standard"),
+                overrides=overrides.get(pf_id, {}),
+            )
+            footings[pf_id] = plan.model_dump()
+
+        return {
+            "meta": meta.model_dump(),
+            "layout": layout.model_dump(),
+            "charts": {k: v.model_dump() for k, v in charts.items()},
+            "footings": footings,
+            "overrides": overrides,
+            "presets": {name: w.model_dump() for name, w in PRESET_WEIGHTS.items()},
+        }
+
+    @app.get("/api/videos/{video_id}/media")
+    def stream_video_media(video_id: str, request: Request):
+        path = cache.video_path(video_id)
+        if not path.exists():
+            raise HTTPException(status_code=404, detail="영상 파일을 찾을 수 없습니다.")
+
+        file_size = path.stat().st_size
+        range_header = request.headers.get("range")
+        if not range_header:
+            return FileResponse(
+                path,
+                media_type="video/mp4",
+                headers={"Accept-Ranges": "bytes"},
+            )
+
+        # Parse single byte range: bytes=start-end
+        try:
+            unit, rng = range_header.split("=", 1)
+            if unit.strip().lower() != "bytes":
+                raise ValueError
+            start_s, end_s = rng.split("-", 1)
+            start = int(start_s) if start_s.strip() else 0
+            end = int(end_s) if end_s.strip() else file_size - 1
+            start = max(0, start)
+            end = min(file_size - 1, end)
+            if start > end:
+                raise ValueError
+        except ValueError:
+            raise HTTPException(status_code=416, detail="유효하지 않은 Range 헤더입니다.")
+
+        content_length = end - start + 1
+        return StreamingResponse(
+            _file_chunk_iterator(path, start, end),
+            status_code=206,
+            media_type="video/mp4",
+            headers={
+                "Content-Range": f"bytes {start}-{end}/{file_size}",
+                "Accept-Ranges": "bytes",
+                "Content-Length": str(content_length),
+            },
+        )
+
+    @app.post("/api/videos/{video_id}/layout")
+    def update_layout_and_reextract(video_id: str, layout: LayoutData) -> dict:
+        if not cache.has_video(video_id):
+            raise HTTPException(status_code=404, detail="캐시된 영상을 찾을 수 없습니다.")
+        job = jobs.start_reextract_job(video_id, layout)
+        return job.model_dump()
+
+    @app.post("/api/videos/{video_id}/footing")
+    def recompute_footing(video_id: str, req: FootingRequest) -> dict:
+        chart = cache.load_chart(video_id, req.playfield_id)
+        if chart is None:
+            raise HTTPException(status_code=404, detail="해당 플레이필드 채보를 찾을 수 없습니다.")
+
+        if req.notes is not None:
+            sorted_notes = sorted(req.notes, key=lambda n: (n.time_sec, n.lane, n.id))
+            chart = chart.model_copy(update={"notes": sorted_notes})
+            cache.save_chart(chart)
+
+        all_overrides = cache.load_overrides(video_id)
+        if req.overrides is not None:
+            all_overrides[req.playfield_id] = req.overrides
+            cache.save_overrides(video_id, all_overrides)
+
+        pf_overrides = all_overrides.get(req.playfield_id, {})
+        plan = solve_footing(chart, style=req.style, overrides=pf_overrides)
+        return {
+            "chart": chart.model_dump(),
+            "footing": plan.model_dump(),
+            "overrides": pf_overrides,
+        }
+
+    # Serve static Vanilla HTML/CSS/JS frontend
+    if static_root.exists():
+        @app.get("/")
+        def index_page() -> FileResponse:
+            return FileResponse(
+                static_root / "index.html",
+                headers={"Cache-Control": "no-cache"},
+            )
+
+        app.mount("/", StaticFiles(directory=str(static_root)), name="web")
+
+    return app
