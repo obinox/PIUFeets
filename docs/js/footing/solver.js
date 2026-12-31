@@ -1,0 +1,579 @@
+import {
+  FACINGS,
+  MAX_FOOT_SPAN,
+  PANEL_COORDS,
+  classifyBracketToeHeel,
+  footCentroid,
+  isValidBracket,
+  laneCountForMode,
+  projectToTorso,
+  shortestAngleDiff,
+} from "./geometry.js";
+import { resolveStyleConfig } from "./presets.js";
+
+const CHORD_WINDOW_SEC = 0.025;
+const HOLD_RELEASE_EPS = 0.015;
+const LOW_CONFIDENCE_THRESHOLD = 0.55;
+
+function buildEvents(chart) {
+  if (!chart || !chart.notes || chart.notes.length === 0) return [];
+  const nLanes = laneCountForMode(chart.mode);
+  const validNotes = chart.notes
+    .filter((n) => n.lane >= 0 && n.lane < nLanes)
+    .slice()
+    .sort((a, b) => a.time_sec - b.time_sec || a.lane - b.lane || a.id.localeCompare(b.id));
+
+  const groups = [];
+  for (const note of validNotes) {
+    if (groups.length === 0 || note.time_sec - groups[groups.length - 1][0].time_sec > CHORD_WINDOW_SEC) {
+      groups.push([note]);
+    } else {
+      groups[groups.length - 1].push(note);
+    }
+  }
+
+  const holds = validNotes.filter((n) => n.kind === "hold" && n.end_sec != null);
+  const events = [];
+
+  for (const grp of groups) {
+    const byLane = new Map();
+    for (const n of grp) {
+      const ex = byLane.get(n.lane);
+      if (!ex || n.confidence > ex.confidence) byLane.set(n.lane, n);
+    }
+    const pressed = Array.from(byLane.values()).sort((a, b) => a.lane - b.lane);
+    const tMean = Number(
+      (pressed.reduce((s, n) => s + n.time_sec, 0) / pressed.length).toFixed(4)
+    );
+    const pressedIds = new Set(pressed.map((n) => n.id));
+    const pressedLanes = new Set(pressed.map((n) => n.lane));
+
+    const activeHolds = [];
+    for (const h of holds) {
+      if (pressedIds.has(h.id) || pressedLanes.has(h.lane)) continue;
+      if (h.time_sec < tMean - CHORD_WINDOW_SEC && h.end_sec > tMean + HOLD_RELEASE_EPS) {
+        activeHolds.push(h);
+      }
+    }
+    activeHolds.sort((a, b) => a.lane - b.lane);
+    events.push({ time_sec: tMean, pressedNotes: pressed, activeHoldNotes: activeHolds });
+  }
+  return events;
+}
+
+function validFootSubsets(lanes) {
+  const out = [[]];
+  for (const p of lanes) out.push([p]);
+  for (let i = 0; i < lanes.length; i++) {
+    for (let j = i + 1; j < lanes.length; j++) {
+      if (isValidBracket(lanes[i], lanes[j])) out.push([lanes[i], lanes[j]]);
+    }
+  }
+  return out;
+}
+
+function generateFootSplits(event, overrides) {
+  const reqSet = new Set();
+  for (const n of event.pressedNotes) reqSet.add(n.lane);
+  for (const n of event.activeHoldNotes) reqSet.add(n.lane);
+  const reqLanes = Array.from(reqSet).sort((a, b) => a - b);
+  if (reqLanes.length === 0 || reqLanes.length > 4) return [];
+
+  const pinnedL = new Set();
+  const pinnedR = new Set();
+  for (const n of event.pressedNotes) {
+    const ov = overrides[n.id];
+    if (ov === "L") pinnedL.add(n.lane);
+    else if (ov === "R") pinnedR.add(n.lane);
+  }
+  for (const p of pinnedL) {
+    if (pinnedR.has(p)) return [];
+  }
+
+  const splits = [];
+  for (const leftSub of validFootSubsets(reqLanes)) {
+    const leftSet = new Set(leftSub);
+    let ok = true;
+    for (const p of pinnedL) if (!leftSet.has(p)) { ok = false; break; }
+    if (!ok) continue;
+    for (const p of pinnedR) if (leftSet.has(p)) { ok = false; break; }
+    if (!ok) continue;
+
+    const rightSub = reqLanes.filter((p) => !leftSet.has(p));
+    if (rightSub.length > 2) continue;
+    if (rightSub.length === 2 && !isValidBracket(rightSub[0], rightSub[1])) continue;
+    splits.push([leftSub, rightSub]);
+  }
+  return splits;
+}
+
+function nearbyRestPanels(anchorPanels, mode) {
+  const nLanes = laneCountForMode(mode);
+  const [ax, ay] = footCentroid(anchorPanels);
+  const anchorSet = new Set(anchorPanels);
+  const scored = [];
+  for (let p = 0; p < nLanes; p++) {
+    if (anchorSet.has(p)) continue;
+    const [px, py] = PANEL_COORDS[p];
+    const d = Math.hypot(px - ax, py - ay);
+    if (d <= 2.6) scored.push([d, p]);
+  }
+  scored.sort((a, b) => a[0] - b[0]);
+  return scored.slice(0, 5).map((item) => [item[1]]);
+}
+
+function panelsDisjoint(a, b) {
+  for (let i = 0; i < a.length; i++) {
+    for (let j = 0; j < b.length; j++) {
+      if (a[i] === b[j]) return false;
+    }
+  }
+  return true;
+}
+
+function poseCost(leftPanels, rightPanels, facing, nRequired, weights, mode) {
+  const lPos = footCentroid(leftPanels);
+  const rPos = footCentroid(rightPanels);
+  const span = Math.hypot(rPos[0] - lPos[0], rPos[1] - lPos[1]);
+  if (span > MAX_FOOT_SPAN) return null;
+
+  const [lateral, frontBack] = projectToTorso(lPos, rPos, facing);
+  if (span > 0.25) {
+    if (lateral / span < 0.35) return null;
+  } else if (lateral < -0.2) {
+    return null;
+  }
+
+  let cost = 0;
+  if (span > 0.25) {
+    const hipDeg = (Math.atan2(Math.abs(frontBack), Math.max(lateral, 1e-6)) * 180) / Math.PI;
+    if (hipDeg > 20.0) {
+      const k = (hipDeg - 20.0) / 22.0;
+      cost += k * k * 1.9 * weights.front_back_cross;
+    } else {
+      cost += (hipDeg / 45.0) * 0.2 * weights.front_back_cross;
+    }
+  }
+
+  const absF = Math.abs(facing);
+  if (absF === 45) cost += 0.35 * weights.twist;
+  else if (absF === 90) cost += 1.0 * weights.twist;
+  else if (absF === 135) cost += 0.72 * weights.back_twist;
+  else if (absF === 180) cost += 1.0 * weights.back_twist;
+
+  let nBrackets = 0;
+  if (leftPanels.length === 2) {
+    nBrackets++;
+    const { alignCos } = classifyBracketToeHeel(leftPanels[0], leftPanels[1], facing, "L");
+    cost += (1.0 - alignCos) * 2.6;
+    if (alignCos < 0.25) cost += 1.2;
+  }
+  if (rightPanels.length === 2) {
+    nBrackets++;
+    const { alignCos } = classifyBracketToeHeel(rightPanels[0], rightPanels[1], facing, "R");
+    cost += (1.0 - alignCos) * 2.6;
+    if (alignCos < 0.25) cost += 1.2;
+  }
+
+  if (nBrackets > 0 && nRequired <= 2) {
+    cost += nBrackets * weights.bracket;
+  }
+
+  const midX = mode === "single" ? 1.0 : 2.5;
+  if (facing === 0) {
+    if (lPos[0] > midX) cost += weights.side_bias * (lPos[0] - midX);
+    if (rPos[0] < midX) cost += weights.side_bias * (midX - rPos[0]);
+  }
+  if (span > 2.6) cost += (span - 2.6) * 0.9;
+  return cost;
+}
+
+function transitionCost(prev, cur, pressedL, pressedR, dt, weights, holdSwitched, footswitched) {
+  const safeDt = Math.max(0.05, dt);
+  const speedFactor = Math.min(2.2, 0.32 / safeDt);
+  let cost = 0;
+
+  if ((cur.lastMoved === "L" || cur.lastMoved === "R") && cur.lastMoved === prev.lastMoved) {
+    cost += weights.double_step * speedFactor;
+  }
+
+  const prevL = footCentroid(prev.leftPanels);
+  const prevR = footCentroid(prev.rightPanels);
+  const curL = footCentroid(cur.leftPanels);
+  const curR = footCentroid(cur.rightPanels);
+
+  if (pressedL.length > 0) {
+    cost += Math.hypot(curL[0] - prevL[0], curL[1] - prevL[1]) * weights.move_speed * (0.45 + 0.55 * speedFactor);
+  }
+  if (pressedR.length > 0) {
+    cost += Math.hypot(curR[0] - prevR[0], curR[1] - prevR[1]) * weights.move_speed * (0.45 + 0.55 * speedFactor);
+  }
+
+  if (pressedL.length > 0 && pressedR.length === 0) {
+    const [, prevFb] = projectToTorso(prevL, prevR, prev.facing);
+    const [, curFb] = projectToTorso(curL, curR, cur.facing);
+    if (curFb > 0.8 && curFb > prevFb + 0.5) cost += 0.3 * weights.front_back_cross;
+  } else if (pressedR.length > 0 && pressedL.length === 0) {
+    const [, prevFb] = projectToTorso(prevL, prevR, prev.facing);
+    const [, curFb] = projectToTorso(curL, curR, cur.facing);
+    if (curFb < -0.8 && curFb < prevFb - 0.5) cost += 0.3 * weights.front_back_cross;
+  }
+
+  const delta = shortestAngleDiff(prev.facing, cur.facing);
+  const absD = Math.abs(delta);
+  if (absD > 135) {
+    cost += 14.0 * speedFactor;
+  } else if (absD > 0) {
+    let rotCost = (absD / 90.0) * weights.spin_bonus * (0.5 + 0.5 * speedFactor);
+    const curDir = delta > 0 ? 1 : -1;
+    if (prev.rotDir === curDir && Math.abs(prev.facing) >= 90) {
+      rotCost *= 0.65;
+    } else if (prev.rotDir === -curDir && absD >= 90 && safeDt < 0.35) {
+      rotCost += 1.25 * weights.spin_bonus;
+    }
+    cost += rotCost;
+  }
+
+  if (footswitched) cost += 1.4 * (0.5 + 0.5 * speedFactor);
+  if (holdSwitched) cost += 35.0;
+  return cost;
+}
+
+function idleOptions(prevPanels, otherReq, mode) {
+  if (panelsDisjoint(prevPanels, otherReq)) {
+    if (prevPanels.length === 1) return [[prevPanels, false]];
+    const opts = [[prevPanels, false]];
+    for (const p of prevPanels) opts.push([[p], false]);
+    return opts;
+  }
+  return nearbyRestPanels(otherReq, mode).map((rest) => [rest, true]);
+}
+
+function stateKey(st) {
+  return `${st.leftPanels.join(",")}|${st.rightPanels.join(",")}|${st.facing}|${st.lastMoved}|${st.rotDir}`;
+}
+
+export function solveFooting(chart, style = null, overrides = null) {
+  const { style: resolvedStyle, weights } = resolveStyleConfig(style);
+  const overrideMap = overrides || {};
+  const events = buildEvents(chart);
+  const emptySummary = {
+    total_steps: 0,
+    twist_count: 0,
+    spin_count: 0,
+    back_180_count: 0,
+    bracket_count: 0,
+    double_step_count: 0,
+    low_confidence_count: 0,
+    unresolved_count: 0,
+  };
+  if (events.length === 0) {
+    return { playfield_id: chart.playfield_id, style: resolvedStyle, steps: [], summary: emptySummary };
+  }
+
+  const beamWidth = chart.mode === "single" ? 96 : 100;
+  const poseCache = new Map();
+  const validFacingsFor = (lPan, rPan, nReq) => {
+    const key = `${lPan.join(",")}|${rPan.join(",")}|${nReq}`;
+    let cached = poseCache.get(key);
+    if (cached) return cached;
+    cached = [];
+    for (const f of FACINGS) {
+      const pc = poseCost(lPan, rPan, f, nReq, weights, chart.mode);
+      if (pc !== null) cached.push([f, pc]);
+    }
+    poseCache.set(key, cached);
+    return cached;
+  };
+
+  const dpLayers = [];
+  const unresolvedIndices = new Set();
+  let lastValidLayerIdx = null;
+
+  for (let idx = 0; idx < events.length; idx++) {
+    const event = events[idx];
+    const splits = generateFootSplits(event, overrideMap);
+    if (splits.length === 0) {
+      unresolvedIndices.add(idx);
+      dpLayers.push(new Map());
+      continue;
+    }
+
+    const pressedLanes = new Set(event.pressedNotes.map((n) => n.lane));
+    const holdLanes = new Set(event.activeHoldNotes.map((n) => n.lane));
+    const nReq = new Set([...pressedLanes, ...holdLanes]).size;
+
+    if (lastValidLayerIdx === null) {
+      const init = new Map();
+      for (const [lReq, rReq] of splits) {
+        const lCands = lReq.length ? [lReq] : nearbyRestPanels(rReq, chart.mode);
+        const rCands = rReq.length ? [rReq] : nearbyRestPanels(lReq, chart.mode);
+        const pL = lReq.filter((p) => pressedLanes.has(p));
+        const pR = rReq.filter((p) => pressedLanes.has(p));
+        const moved = pL.length && pR.length ? "BOTH" : pL.length ? "L" : pR.length ? "R" : "NONE";
+
+        for (const lPan of lCands) {
+          for (const rPan of rCands) {
+            if (!panelsDisjoint(lPan, rPan)) continue;
+            for (const [facing, pc] of validFacingsFor(lPan, rPan, nReq)) {
+              const initBias = facing === 0 ? 0 : (Math.abs(facing) / 90.0) * 1.2;
+              const st = { leftPanels: lPan, rightPanels: rPan, facing, lastMoved: moved, rotDir: 0 };
+              const k = stateKey(st);
+              const total = pc + initBias;
+              const ex = init.get(k);
+              if (!ex || total < ex.cost) {
+                init.set(k, { st, cost: total, prevKey: null, holdSw: false });
+              }
+            }
+          }
+        }
+      }
+      if (init.size === 0) {
+        unresolvedIndices.add(idx);
+        dpLayers.push(new Map());
+        continue;
+      }
+      const trimmed = new Map(
+        Array.from(init.entries())
+          .sort((a, b) => a[1].cost - b[1].cost)
+          .slice(0, beamWidth)
+      );
+      dpLayers.push(trimmed);
+      lastValidLayerIdx = idx;
+      continue;
+    }
+
+    const prevLayer = dpLayers[lastValidLayerIdx];
+    const dt = event.time_sec - events[lastValidLayerIdx].time_sec;
+    const nextLayer = new Map();
+
+    for (const [prevKey, prevEntry] of prevLayer.entries()) {
+      const prevSt = prevEntry.st;
+      const prevLSet = new Set(prevSt.leftPanels);
+      const prevRSet = new Set(prevSt.rightPanels);
+
+      for (const [lReq, rReq] of splits) {
+        let holdSw = false;
+        for (const h of holdLanes) {
+          if (prevLSet.has(h) && !lReq.includes(h)) { holdSw = true; break; }
+          if (prevRSet.has(h) && !rReq.includes(h)) { holdSw = true; break; }
+        }
+        const pL = lReq.filter((p) => pressedLanes.has(p));
+        const pR = rReq.filter((p) => pressedLanes.has(p));
+        const moved = pL.length && pR.length ? "BOTH" : pL.length ? "L" : pR.length ? "R" : "NONE";
+
+        const lOpts = lReq.length ? [[lReq, false]] : idleOptions(prevSt.leftPanels, rReq, chart.mode);
+        const rOpts = rReq.length ? [[rReq, false]] : idleOptions(prevSt.rightPanels, lReq, chart.mode);
+
+        for (const [lPan, fsL] of lOpts) {
+          for (const [rPan, fsR] of rOpts) {
+            if (!panelsDisjoint(lPan, rPan)) continue;
+            const footswitched = fsL || fsR;
+            for (const [facing, pc] of validFacingsFor(lPan, rPan, nReq)) {
+              const delta = shortestAngleDiff(prevSt.facing, facing);
+              const nextRotDir = delta > 0 ? 1 : delta < 0 ? -1 : Math.abs(facing) >= 90 ? prevSt.rotDir : 0;
+              const curSt = { leftPanels: lPan, rightPanels: rPan, facing, lastMoved: moved, rotDir: nextRotDir };
+              const tc = transitionCost(prevSt, curSt, pL, pR, dt, weights, holdSw, footswitched);
+              const total = prevEntry.cost + pc + tc;
+              const k = stateKey(curSt);
+              const ex = nextLayer.get(k);
+              if (!ex || total < ex.cost) {
+                nextLayer.set(k, { st: curSt, cost: total, prevKey, holdSw });
+              }
+            }
+          }
+        }
+      }
+    }
+
+    if (nextLayer.size === 0) {
+      unresolvedIndices.add(idx);
+      dpLayers.push(new Map());
+      continue;
+    }
+
+    if (nextLayer.size > beamWidth) {
+      const trimmed = new Map(
+        Array.from(nextLayer.entries())
+          .sort((a, b) => a[1].cost - b[1].cost)
+          .slice(0, beamWidth)
+      );
+      dpLayers.push(trimmed);
+    } else {
+      dpLayers.push(nextLayer);
+    }
+    lastValidLayerIdx = idx;
+  }
+
+  // Backtrack optimal path
+  const chosenStates = new Map();
+  if (lastValidLayerIdx !== null) {
+    const finalLayer = dpLayers[lastValidLayerIdx];
+    let bestKey = null;
+    let bestCost = Infinity;
+    for (const [k, entry] of finalLayer.entries()) {
+      if (entry.cost < bestCost) {
+        bestCost = entry.cost;
+        bestKey = k;
+      }
+    }
+    const validIndices = [];
+    for (let i = 0; i < events.length; i++) {
+      if (!unresolvedIndices.has(i)) validIndices.push(i);
+    }
+    let pos = validIndices.length - 1;
+    let curKey = bestKey;
+    while (pos >= 0 && curKey !== null) {
+      const layerI = validIndices[pos];
+      const entry = dpLayers[layerI].get(curKey);
+      chosenStates.set(layerI, { st: entry.st, holdSw: entry.holdSw });
+      curKey = entry.prevKey;
+      pos--;
+    }
+  }
+
+  // Build steps + summary
+  const steps = [];
+  const summary = {
+    total_steps: events.length,
+    twist_count: 0,
+    spin_count: 0,
+    back_180_count: 0,
+    bracket_count: 0,
+    double_step_count: 0,
+    low_confidence_count: chart.notes.filter((n) => n.confidence < LOW_CONFIDENCE_THRESHOLD).length,
+    unresolved_count: 0,
+  };
+
+  let prevValidSt = null;
+  let prevValidTime = null;
+  let cumYaw = 0;
+  let spinAccum = 0;
+
+  for (let idx = 0; idx < events.length; idx++) {
+    const event = events[idx];
+    const chosen = chosenStates.get(idx);
+    if (!chosen) {
+      summary.unresolved_count++;
+      steps.push({
+        step_index: idx,
+        time_sec: event.time_sec,
+        assignments: {},
+        left_panels: prevValidSt ? [...prevValidSt.leftPanels] : [0],
+        right_panels: prevValidSt ? [...prevValidSt.rightPanels] : [4],
+        left_toe_lane: null,
+        left_heel_lane: null,
+        right_toe_lane: null,
+        right_heel_lane: null,
+        facing_deg: prevValidSt ? prevValidSt.facing : 0,
+        cumulative_yaw_deg: Number(cumYaw.toFixed(1)),
+        tags: ["UNRESOLVED"],
+      });
+      continue;
+    }
+
+    const { st, holdSw } = chosen;
+    const tags = [];
+
+    if (prevValidSt) {
+      const delta = shortestAngleDiff(prevValidSt.facing, st.facing);
+      cumYaw += delta;
+      if (delta !== 0) {
+        if (spinAccum === 0 || (spinAccum > 0 && delta > 0) || (spinAccum < 0 && delta < 0)) {
+          spinAccum += delta;
+        } else {
+          spinAccum = delta;
+        }
+        if (Math.abs(spinAccum) >= 315) {
+          tags.push("SPIN_360");
+          summary.spin_count++;
+          spinAccum = 0;
+        }
+      } else if (st.facing === 0) {
+        spinAccum = 0;
+      }
+
+      const dt = event.time_sec - prevValidTime;
+      if ((st.lastMoved === "L" || st.lastMoved === "R") && st.lastMoved === prevValidSt.lastMoved && dt < 0.65) {
+        tags.push("DOUBLE_STEP");
+        summary.double_step_count++;
+      }
+    }
+
+    if (Math.abs(st.facing) === 180) {
+      tags.push("BACK_180");
+      summary.back_180_count++;
+    } else if (Math.abs(st.facing) === 90 || Math.abs(st.facing) === 135) {
+      tags.push("TWIST");
+      summary.twist_count++;
+    }
+    if (holdSw) tags.push("HOLD_SWITCH");
+
+    let lToe = null;
+    let lHeel = null;
+    let rToe = null;
+    let rHeel = null;
+
+    if (st.leftPanels.length === 2) {
+      const res = classifyBracketToeHeel(st.leftPanels[0], st.leftPanels[1], st.facing, "L");
+      lToe = res.toe;
+      lHeel = res.heel;
+    }
+    if (st.rightPanels.length === 2) {
+      const res = classifyBracketToeHeel(st.rightPanels[0], st.rightPanels[1], st.facing, "R");
+      rToe = res.toe;
+      rHeel = res.heel;
+    }
+    if (st.leftPanels.length === 2 || st.rightPanels.length === 2) {
+      tags.push("BRACKET");
+      summary.bracket_count++;
+    }
+
+    const assignments = {};
+    const lSet = new Set(st.leftPanels);
+    const partFor = (foot, lane) => {
+      if (foot === "L" && st.leftPanels.length === 2) return lane === lToe ? "toe" : "heel";
+      if (foot === "R" && st.rightPanels.length === 2) return lane === rToe ? "toe" : "heel";
+      return "full";
+    };
+
+    for (const note of event.pressedNotes) {
+      const foot = lSet.has(note.lane) ? "L" : "R";
+      assignments[note.id] = {
+        foot,
+        part: partFor(foot, note.lane),
+        lane: note.lane,
+        is_hold_continuation: false,
+      };
+    }
+    for (const note of event.activeHoldNotes) {
+      const foot = lSet.has(note.lane) ? "L" : "R";
+      assignments[note.id] = {
+        foot,
+        part: partFor(foot, note.lane),
+        lane: note.lane,
+        is_hold_continuation: true,
+      };
+    }
+
+    steps.push({
+      step_index: idx,
+      time_sec: event.time_sec,
+      assignments,
+      left_panels: [...st.leftPanels],
+      right_panels: [...st.rightPanels],
+      left_toe_lane: lToe,
+      left_heel_lane: lHeel,
+      right_toe_lane: rToe,
+      right_heel_lane: rHeel,
+      facing_deg: st.facing,
+      cumulative_yaw_deg: Number(cumYaw.toFixed(1)),
+      tags,
+    });
+
+    prevValidSt = st;
+    prevValidTime = event.time_sec;
+  }
+
+  return { playfield_id: chart.playfield_id, style: resolvedStyle, steps, summary };
+}
