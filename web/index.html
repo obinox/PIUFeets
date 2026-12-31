@@ -38,25 +38,27 @@
         </div>
       </header>
 
-      <div id="status-strip" class="status-strip hidden">
-        <span id="status-text"></span>
-        <span id="status-pct" class="mono"></span>
-      </div>
+      <div class="top-overlays">
+        <div id="status-strip" class="status-strip hidden">
+          <span id="status-text"></span>
+          <span id="status-pct" class="mono"></span>
+        </div>
 
-      <div id="calibration-bar" class="calibration-bar hidden">
-        <span class="cal-title">레이아웃 보정</span>
-        <label class="cal-field">
-          모드
-          <select id="cal-layout-type" class="select compact">
-            <option value="single_solo">싱글 (단일 5패널)</option>
-            <option value="dual_single">듀얼 싱글 (P1+P2)</option>
-            <option value="double">더블 (10패널)</option>
-          </select>
-        </label>
-        <span class="cal-help">영상 위 주황색 리셉터 선과 좌/우 경계 핸들을 드래그해 맞춘 뒤 재추출하세요.</span>
-        <div class="cal-actions">
-          <button id="cal-apply-btn" type="button" class="btn primary">노트 재추출</button>
-          <button id="cal-cancel-btn" type="button" class="btn">닫기</button>
+        <div id="calibration-bar" class="calibration-bar hidden">
+          <span class="cal-title">레이아웃 보정</span>
+          <label class="cal-field">
+            모드
+            <select id="cal-layout-type" class="select compact">
+              <option value="single_solo">싱글 (단일 5패널)</option>
+              <option value="dual_single">듀얼 싱글 (P1+P2)</option>
+              <option value="double">더블 (10패널)</option>
+            </select>
+          </label>
+          <span class="cal-help">영상 위 주황색 리셉터 선과 좌/우 경계 핸들을 드래그해 맞춘 뒤 재추출하세요.</span>
+          <div class="cal-actions">
+            <button id="cal-apply-btn" type="button" class="btn primary">노트 재추출</button>
+            <button id="cal-cancel-btn" type="button" class="btn">닫기</button>
+          </div>
         </div>
       </div>
 
