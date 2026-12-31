@@ -151,7 +151,7 @@ export async function scanYouTubeViaTabCapture({
             const frac = Math.min(0.99, tNow / duration);
             onProgress(
               frac,
-              `유튜브 ${scanRate}x 스캔 중... (${Math.floor(tNow)}s / ${Math.floor(duration)}s · ${packedFrames.length}프레임)`
+              `유튜브 스캔 중... (${Math.floor(tNow)}s / ${Math.floor(duration)}s · ${packedFrames.length}프레임)`
             );
           }
         } else if (!yt.isPlaying && packedFrames.length > 0) {
@@ -269,7 +269,7 @@ export async function scanLocalMp4InBrowser({
             const frac = Math.min(0.99, tNow / duration);
             onProgress(
               frac,
-              `로컬 MP4 ${scanRate}x 스캔 중... (${Math.floor(tNow)}s / ${Math.floor(duration)}s · ${packedFrames.length}프레임)`
+              `로컬 MP4 스캔 중... (${Math.floor(tNow)}s / ${Math.floor(duration)}s · ${packedFrames.length}프레임)`
             );
           }
         }

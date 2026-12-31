@@ -409,7 +409,7 @@ els.urlForm.addEventListener("submit", async (e) => {
     state.durationSec = yt.getDuration();
     els.scanBtn.disabled = false;
     enablePlaybackControls(true);
-    setStatus("영상 준비 완료 — 상단 '2x 스캔' 버튼을 눌러 현재 탭 공유를 허용하면 자동 분석이 시작됩니다.", null, false);
+    setStatus("영상 준비 완료 — 상단 '스캔' 버튼을 눌러 현재 탭 공유를 허용하면 분석이 시작됩니다.", null, false);
   } catch (err) {
     setStatus(err.message, null, true);
   }
