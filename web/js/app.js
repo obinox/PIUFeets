@@ -266,7 +266,8 @@ async function loadVideo(videoId) {
 
   const firstPf = state.layout.playfields[0];
   state.inspectorPfId = firstPf ? firstPf.id : "p1";
-  state.activeView = state.layout.layout_type === "dual_single" ? "both" : state.inspectorPfId;
+  // Default dual_single to P1 solo so 2 charts are viewed cleanly one at a time (user can switch to P2 or 양쪽)
+  state.activeView = state.inspectorPfId;
   state.style = {
     preset: "standard",
     weights: state.presets.standard ? { ...state.presets.standard } : null,
@@ -804,12 +805,17 @@ function tick() {
 
     overlay.render(state, tNow);
 
-    const inspPf = state.layout?.playfields.find((pf) => pf.id === state.inspectorPfId);
+    const visiblePfs = state.getVisiblePlayfields();
+    const minimapEntries = visiblePfs.map((pf) => ({
+      label: pf.label || pf.id.toUpperCase(),
+      mode: pf.mode,
+      footing: state.footings[pf.id],
+    }));
+    minimap.renderPlayfields(minimapEntries, tNow);
+
     const inspFooting = state.footings[state.inspectorPfId];
     const inspChart = state.charts[state.inspectorPfId];
     const stepIdx = inspFooting ? findActiveStepIndex(inspFooting.steps, tNow) : -1;
-
-    minimap.render(inspPf ? inspPf.mode : "single", inspFooting, stepIdx);
     if (stepIdx !== state.lastStepIdx) {
       state.lastStepIdx = stepIdx;
       updateStepTagsUI(inspFooting && stepIdx >= 0 ? inspFooting.steps[stepIdx] : null);
@@ -824,7 +830,7 @@ function tick() {
       loopB: state.loopB,
     });
   } else {
-    minimap.render("single", null, -1);
+    minimap.renderPlayfields([], 0);
   }
   requestAnimationFrame(tick);
 }

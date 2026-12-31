@@ -97,6 +97,20 @@ export class OverlayRenderer {
     }
 
     const activePlayfields = state.getVisiblePlayfields();
+
+    // In dual_single single-chart view, gently dim the inactive side so only the chosen chart stands out
+    if (state.layout.layout_type === "dual_single" && state.activeView !== "both") {
+      const inactive = state.layout.playfields.filter((pf) => pf.id !== state.activeView);
+      ctx.save();
+      ctx.fillStyle = "rgba(8, 8, 10, 0.72)";
+      for (const pf of inactive) {
+        const x0 = rect.x + Math.max(0, pf.lane_x[0] - pf.lane_width * 0.9) * rect.w;
+        const x1 = rect.x + Math.min(1, pf.lane_x[pf.lane_x.length - 1] + pf.lane_width * 0.9) * rect.w;
+        ctx.fillRect(x0, rect.y, x1 - x0, rect.h);
+      }
+      ctx.restore();
+    }
+
     for (const pf of activePlayfields) {
       const chart = state.charts[pf.id];
       const footing = state.footings[pf.id];
