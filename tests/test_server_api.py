@@ -86,3 +86,20 @@ def test_upload_analyze_stream_and_recompute_footing(tmp_path: Path) -> None:
     assert re_res.status_code == 200
     re_job = _wait_job(client, re_res.json()["job_id"])
     assert re_job["status"] == "completed", re_job
+
+
+def test_static_vanilla_web_assets_served(tmp_path: Path) -> None:
+    app = create_app(storage=CacheStorage(tmp_path / "cache"))
+    client = TestClient(app)
+    for path in (
+        "/",
+        "/styles.css",
+        "/js/app.js",
+        "/js/api.js",
+        "/js/overlay.js",
+        "/js/minimap.js",
+        "/js/timeline.js",
+    ):
+        res = client.get(path)
+        assert res.status_code == 200, f"Failed to serve {path}: {res.status_code}"
+

@@ -1,0 +1,833 @@
+import {
+  fetchVideoBundle,
+  listVideos,
+  recomputeFooting,
+  saveLayoutAndReextract,
+  startAnalyzeUrl,
+  subscribeJob,
+  uploadLocalVideo,
+} from "./api.js";
+import { MinimapRenderer, findActiveStepIndex } from "./minimap.js";
+import {
+  OverlayRenderer,
+  getVideoContentRect,
+  invertScrollTime,
+} from "./overlay.js";
+import { TimelineRenderer } from "./timeline.js";
+
+const $ = (id) => document.getElementById(id);
+
+const els = {
+  analyzeForm: $("analyze-form"),
+  urlInput: $("url-input"),
+  analyzeBtn: $("analyze-btn"),
+  uploadBtn: $("upload-btn"),
+  fileInput: $("file-input"),
+  historySelect: $("history-select"),
+  pfSwitcher: $("pf-switcher"),
+  calibrateBtn: $("calibrate-btn"),
+  jobBar: $("job-bar"),
+  jobFill: $("job-fill"),
+  statusStrip: $("status-strip"),
+  statusText: $("status-text"),
+  statusPct: $("status-pct"),
+  calBar: $("calibration-bar"),
+  calLayoutType: $("cal-layout-type"),
+  calApplyBtn: $("cal-apply-btn"),
+  calCancelBtn: $("cal-cancel-btn"),
+  player: $("player"),
+  overlayCanvas: $("overlay-canvas"),
+  emptyState: $("empty-state"),
+  editHint: $("edit-hint"),
+  minimapCanvas: $("minimap-canvas"),
+  facingReadout: $("facing-readout"),
+  stepTags: $("step-tags"),
+  presetGroup: $("preset-group"),
+  resetOverridesBtn: $("reset-overrides-btn"),
+  wTwist: $("w-twist"),
+  wSpin: $("w-spin"),
+  wDouble: $("w-double"),
+  wBracket: $("w-bracket"),
+  valTwist: $("val-twist"),
+  valSpin: $("val-spin"),
+  valDouble: $("val-double"),
+  valBracket: $("val-bracket"),
+  stepCountReadout: $("step-count-readout"),
+  cntTwist: $("cnt-twist"),
+  cntBack: $("cnt-back"),
+  cntSpin: $("cnt-spin"),
+  cntBracket: $("cnt-bracket"),
+  cntDouble: $("cnt-double"),
+  cntLowconf: $("cnt-lowconf"),
+  playBtn: $("play-btn"),
+  prevStepBtn: $("prev-step-btn"),
+  nextStepBtn: $("next-step-btn"),
+  timeReadout: $("time-readout"),
+  speedGroup: $("speed-group"),
+  loopABtn: $("loop-a-btn"),
+  loopBBtn: $("loop-b-btn"),
+  loopClearBtn: $("loop-clear-btn"),
+  syncMinusBtn: $("sync-minus-btn"),
+  syncReadout: $("sync-readout"),
+  syncPlusBtn: $("sync-plus-btn"),
+  timelineCanvas: $("timeline-canvas"),
+};
+
+const state = {
+  videoId: null,
+  meta: null,
+  layout: null,
+  charts: {},
+  footings: {},
+  overrides: {},
+  presets: {},
+  activeView: "p1", // playfield_id or "both" (for dual_single)
+  inspectorPfId: "p1",
+  style: { preset: "standard", weights: null },
+  syncOffsetMs: 0,
+  loopA: null,
+  loopB: null,
+  calibrationMode: false,
+  calDraftLayout: null,
+  calDrag: null,
+  unsubJob: null,
+  lastStepIdx: -999,
+  getVisiblePlayfields() {
+    if (!this.layout) return [];
+    if (this.activeView === "both") return this.layout.playfields;
+    return this.layout.playfields.filter((pf) => pf.id === this.activeView);
+  },
+};
+
+const overlay = new OverlayRenderer(els.overlayCanvas, els.player);
+const minimap = new MinimapRenderer(els.minimapCanvas);
+const timeline = new TimelineRenderer(els.timelineCanvas, (sec) => {
+  if (!state.videoId) return;
+  els.player.currentTime = sec;
+});
+
+function formatTime(sec) {
+  if (!Number.isFinite(sec) || sec < 0) return "00:00.000";
+  const m = Math.floor(sec / 60);
+  const s = sec - m * 60;
+  return `${String(m).padStart(2, "0")}:${s.toFixed(3).padStart(6, "0")}`;
+}
+
+function setStatus(message, progress = null, isError = false) {
+  if (!message) {
+    els.statusStrip.classList.add("hidden");
+    els.jobBar.classList.add("hidden");
+    return;
+  }
+  els.statusStrip.classList.remove("hidden");
+  els.statusStrip.classList.toggle("error", isError);
+  els.statusText.textContent = message;
+  if (progress !== null) {
+    els.jobBar.classList.remove("hidden");
+    const pct = Math.round(progress * 100);
+    els.jobFill.style.width = `${pct}%`;
+    els.statusPct.textContent = `${pct}%`;
+  } else {
+    els.jobBar.classList.add("hidden");
+    els.statusPct.textContent = "";
+  }
+}
+
+async function refreshHistory() {
+  try {
+    const videos = await listVideos();
+    els.historySelect.innerHTML = "";
+    if (!videos.length) {
+      const opt = document.createElement("option");
+      opt.value = "";
+      opt.textContent = "캐시된 영상 없음";
+      els.historySelect.appendChild(opt);
+      return;
+    }
+    const placeholder = document.createElement("option");
+    placeholder.value = "";
+    placeholder.textContent = `캐시된 영상 (${videos.length})`;
+    els.historySelect.appendChild(placeholder);
+    for (const v of videos) {
+      const opt = document.createElement("option");
+      opt.value = v.video_id;
+      opt.textContent = v.title.slice(0, 42);
+      if (v.video_id === state.videoId) opt.selected = true;
+      els.historySelect.appendChild(opt);
+    }
+  } catch {
+    // ignore transient load error
+  }
+}
+
+function enablePlaybackControls(enabled) {
+  for (const btn of [
+    els.calibrateBtn,
+    els.playBtn,
+    els.prevStepBtn,
+    els.nextStepBtn,
+    els.loopABtn,
+    els.loopBBtn,
+    els.loopClearBtn,
+    els.syncMinusBtn,
+    els.syncPlusBtn,
+  ]) {
+    btn.disabled = !enabled;
+  }
+}
+
+function buildPlayfieldSwitcher() {
+  els.pfSwitcher.innerHTML = "";
+  if (!state.layout || state.layout.playfields.length === 0) {
+    els.pfSwitcher.classList.add("hidden");
+    return;
+  }
+  els.pfSwitcher.classList.remove("hidden");
+
+  const options = state.layout.playfields.map((pf) => ({
+    key: pf.id,
+    label: pf.label || pf.id.toUpperCase(),
+  }));
+  if (state.layout.layout_type === "dual_single") {
+    options.push({ key: "both", label: "양쪽" });
+  }
+
+  for (const opt of options) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.textContent = opt.label;
+    btn.classList.toggle("active", state.activeView === opt.key);
+    btn.addEventListener("click", () => {
+      state.activeView = opt.key;
+      if (opt.key !== "both") {
+        state.inspectorPfId = opt.key;
+      }
+      state.lastStepIdx = -999;
+      buildPlayfieldSwitcher();
+      updateSummaryPanel();
+      updateOverrideResetVisibility();
+    });
+    els.pfSwitcher.appendChild(btn);
+  }
+}
+
+function syncSlidersToWeights(weights) {
+  if (!weights) return;
+  els.wTwist.value = weights.twist;
+  els.wSpin.value = weights.spin_bonus;
+  els.wDouble.value = weights.double_step;
+  els.wBracket.value = weights.bracket;
+  els.valTwist.textContent = Number(weights.twist).toFixed(1);
+  els.valSpin.textContent = Number(weights.spin_bonus).toFixed(2);
+  els.valDouble.textContent = Number(weights.double_step).toFixed(1);
+  els.valBracket.textContent = Number(weights.bracket).toFixed(1);
+}
+
+function setActivePresetButton(presetName) {
+  for (const btn of els.presetGroup.querySelectorAll("button")) {
+    btn.classList.toggle("active", btn.dataset.preset === presetName);
+  }
+}
+
+function updateOverrideResetVisibility() {
+  const ov = state.overrides[state.inspectorPfId] || {};
+  els.resetOverridesBtn.classList.toggle("hidden", Object.keys(ov).length === 0);
+}
+
+function updateSummaryPanel() {
+  const footing = state.footings[state.inspectorPfId];
+  if (!footing) return;
+  const s = footing.summary;
+  els.stepCountReadout.textContent = `${s.total_steps} steps`;
+  els.cntTwist.textContent = s.twist_count;
+  els.cntBack.textContent = s.back_180_count;
+  els.cntSpin.textContent = s.spin_count;
+  els.cntBracket.textContent = s.bracket_count;
+  els.cntDouble.textContent = s.double_step_count;
+  els.cntLowconf.textContent = s.low_confidence_count;
+}
+
+async function loadVideo(videoId) {
+  setStatus("분석 데이터 불러오는 중...", null, false);
+  const bundle = await fetchVideoBundle(videoId);
+  state.videoId = videoId;
+  state.meta = bundle.meta;
+  state.layout = bundle.layout;
+  state.charts = bundle.charts;
+  state.footings = bundle.footings;
+  state.overrides = bundle.overrides || {};
+  state.presets = bundle.presets || {};
+  state.loopA = null;
+  state.loopB = null;
+  state.calibrationMode = false;
+  state.calDraftLayout = null;
+  els.calBar.classList.add("hidden");
+  els.calibrateBtn.classList.remove("active-toggle");
+
+  const firstPf = state.layout.playfields[0];
+  state.inspectorPfId = firstPf ? firstPf.id : "p1";
+  state.activeView = state.layout.layout_type === "dual_single" ? "both" : state.inspectorPfId;
+  state.style = {
+    preset: "standard",
+    weights: state.presets.standard ? { ...state.presets.standard } : null,
+  };
+  setActivePresetButton("standard");
+  syncSlidersToWeights(state.style.weights);
+
+  els.emptyState.classList.add("hidden");
+  els.player.src = `/api/videos/${encodeURIComponent(videoId)}/media?t=${Date.now()}`;
+  els.player.load();
+  enablePlaybackControls(true);
+  buildPlayfieldSwitcher();
+  updateSummaryPanel();
+  updateOverrideResetVisibility();
+  await refreshHistory();
+
+  // Auto-prompt calibration if layout confidence is low
+  const minConf = Math.min(...state.layout.playfields.map((pf) => pf.confidence ?? 1));
+  if (minConf < 0.55) {
+    setStatus("레이아웃 자동 탐지 신뢰도가 낮습니다. 상단 '보정'으로 리셉터 위치를 맞춰주세요.", null, false);
+    toggleCalibration(true);
+  } else {
+    setStatus("");
+  }
+}
+
+function trackJob(job) {
+  if (state.unsubJob) state.unsubJob();
+  setStatus(job.message || "분석 시작...", job.progress || 0.02, false);
+  els.analyzeBtn.disabled = true;
+
+  state.unsubJob = subscribeJob(job.job_id, async (update) => {
+    if (update.status === "failed") {
+      els.analyzeBtn.disabled = false;
+      setStatus(update.error || update.message || "분석에 실패했습니다.", null, true);
+      return;
+    }
+    setStatus(update.message, update.progress, false);
+    if (update.status === "completed" && update.video_id) {
+      els.analyzeBtn.disabled = false;
+      try {
+        await loadVideo(update.video_id);
+      } catch (err) {
+        setStatus(err.message, null, true);
+      }
+    }
+  });
+}
+
+let recalcTimer = null;
+async function requestFootingUpdate(pfId, { notes = null, overrides = null } = {}) {
+  if (!state.videoId || !pfId) return;
+  const payload = {
+    playfield_id: pfId,
+    style: state.style,
+  };
+  if (overrides !== null) payload.overrides = overrides;
+  if (notes !== null) payload.notes = notes;
+
+  const res = await recomputeFooting(state.videoId, payload);
+  state.charts[pfId] = res.chart;
+  state.footings[pfId] = res.footing;
+  state.overrides[pfId] = res.overrides;
+  state.lastStepIdx = -999;
+  updateSummaryPanel();
+  updateOverrideResetVisibility();
+}
+
+async function applyStyleToAllPlayfields() {
+  if (!state.layout) return;
+  for (const pf of state.layout.playfields) {
+    await requestFootingUpdate(pf.id);
+  }
+}
+
+function scheduleStyleRecalc() {
+  clearTimeout(recalcTimer);
+  recalcTimer = setTimeout(() => {
+    applyStyleToAllPlayfields().catch((err) => setStatus(err.message, null, true));
+  }, 60);
+}
+
+// --- Calibration Mode ---
+function buildDefaultLayoutForType(type) {
+  const base = state.layout;
+  const mkLanes = (cx, dx, count) => {
+    const out = [];
+    const mid = (count - 1) * 0.5;
+    for (let i = 0; i < count; i++) out.push(Number((cx + (i - mid) * dx).toFixed(4)));
+    return out;
+  };
+  if (type === "single_solo") {
+    return {
+      ...base,
+      layout_type: "single_solo",
+      playfields: [
+        {
+          id: "p1",
+          label: "P1",
+          mode: "single",
+          receptor_y: 0.14,
+          lane_x: mkLanes(0.5, 0.058, 5),
+          lane_width: 0.058,
+          scan_y_top: 0.18,
+          scan_y_bottom: 0.92,
+          confidence: 1.0,
+        },
+      ],
+    };
+  }
+  if (type === "dual_single") {
+    return {
+      ...base,
+      layout_type: "dual_single",
+      playfields: [
+        {
+          id: "p1",
+          label: "P1",
+          mode: "single",
+          receptor_y: 0.14,
+          lane_x: mkLanes(0.25, 0.056, 5),
+          lane_width: 0.056,
+          scan_y_top: 0.18,
+          scan_y_bottom: 0.92,
+          confidence: 1.0,
+        },
+        {
+          id: "p2",
+          label: "P2",
+          mode: "single",
+          receptor_y: 0.14,
+          lane_x: mkLanes(0.75, 0.056, 5),
+          lane_width: 0.056,
+          scan_y_top: 0.18,
+          scan_y_bottom: 0.92,
+          confidence: 1.0,
+        },
+      ],
+    };
+  }
+  return {
+    ...base,
+    layout_type: "double",
+    playfields: [
+      {
+        id: "double",
+        label: "DOUBLE",
+        mode: "double",
+        receptor_y: 0.14,
+        lane_x: mkLanes(0.5, 0.058, 10),
+        lane_width: 0.058,
+        scan_y_top: 0.18,
+        scan_y_bottom: 0.92,
+        confidence: 1.0,
+      },
+    ],
+  };
+}
+
+function toggleCalibration(forceOn = null) {
+  if (!state.layout) return;
+  const next = forceOn !== null ? forceOn : !state.calibrationMode;
+  state.calibrationMode = next;
+  els.calBar.classList.toggle("hidden", !next);
+  els.calibrateBtn.classList.toggle("active-toggle", next);
+  if (next) {
+    els.player.pause();
+    state.calDraftLayout = structuredClone(state.layout);
+    els.calLayoutType.value = state.calDraftLayout.layout_type;
+  } else {
+    state.calDraftLayout = null;
+    state.calDrag = null;
+  }
+}
+
+// --- Event Listeners ---
+els.analyzeForm.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const url = els.urlInput.value.trim();
+  if (!url) return;
+  try {
+    const job = await startAnalyzeUrl(url);
+    trackJob(job);
+  } catch (err) {
+    setStatus(err.message, null, true);
+  }
+});
+
+els.uploadBtn.addEventListener("click", () => els.fileInput.click());
+els.fileInput.addEventListener("change", async () => {
+  const file = els.fileInput.files?.[0];
+  if (!file) return;
+  els.fileInput.value = "";
+  try {
+    const job = await uploadLocalVideo(file);
+    trackJob(job);
+  } catch (err) {
+    setStatus(err.message, null, true);
+  }
+});
+
+els.historySelect.addEventListener("change", () => {
+  const vid = els.historySelect.value;
+  if (vid) loadVideo(vid).catch((err) => setStatus(err.message, null, true));
+});
+
+els.calibrateBtn.addEventListener("click", () => toggleCalibration());
+els.calCancelBtn.addEventListener("click", () => toggleCalibration(false));
+els.calLayoutType.addEventListener("change", () => {
+  state.calDraftLayout = buildDefaultLayoutForType(els.calLayoutType.value);
+});
+els.calApplyBtn.addEventListener("click", async () => {
+  if (!state.videoId || !state.calDraftLayout) return;
+  try {
+    const job = await saveLayoutAndReextract(state.videoId, state.calDraftLayout);
+    toggleCalibration(false);
+    trackJob(job);
+  } catch (err) {
+    setStatus(err.message, null, true);
+  }
+});
+
+// Preset & slider events
+els.presetGroup.addEventListener("click", (e) => {
+  const btn = e.target.closest("button[data-preset]");
+  if (!btn || !state.videoId) return;
+  const preset = btn.dataset.preset;
+  setActivePresetButton(preset);
+  if (preset !== "custom" && state.presets[preset]) {
+    state.style = { preset, weights: { ...state.presets[preset] } };
+    syncSlidersToWeights(state.style.weights);
+  } else {
+    state.style.preset = "custom";
+  }
+  scheduleStyleRecalc();
+});
+
+for (const [input, out, key, digits] of [
+  [els.wTwist, els.valTwist, "twist", 1],
+  [els.wSpin, els.valSpin, "spin_bonus", 2],
+  [els.wDouble, els.valDouble, "double_step", 1],
+  [els.wBracket, els.valBracket, "bracket", 1],
+]) {
+  input.addEventListener("input", () => {
+    const val = Number(input.value);
+    out.textContent = val.toFixed(digits);
+    if (!state.style.weights) {
+      state.style.weights = { ...(state.presets.standard || {}) };
+    }
+    state.style.preset = "custom";
+    state.style.weights[key] = val;
+    setActivePresetButton("custom");
+    scheduleStyleRecalc();
+  });
+}
+
+els.resetOverridesBtn.addEventListener("click", () => {
+  requestFootingUpdate(state.inspectorPfId, { overrides: {} }).catch((err) =>
+    setStatus(err.message, null, true)
+  );
+});
+
+// Pattern jump buttons
+document.querySelectorAll(".metric-cell[data-jump-tag]").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    const tag = btn.dataset.jumpTag;
+    const footing = state.footings[state.inspectorPfId];
+    const chart = state.charts[state.inspectorPfId];
+    if (!footing || !chart) return;
+    const now = els.player.currentTime + state.syncOffsetMs / 1000;
+
+    let targetSec = null;
+    if (tag === "LOW_CONF") {
+      const lows = chart.notes.filter((n) => n.confidence < 0.55);
+      if (!lows.length) return;
+      const next = lows.find((n) => n.time_sec > now + 0.05) || lows[0];
+      targetSec = next.time_sec;
+    } else {
+      const matches = footing.steps.filter((s) => s.tags.includes(tag));
+      if (!matches.length) return;
+      const next = matches.find((s) => s.time_sec > now + 0.05) || matches[0];
+      targetSec = next.time_sec;
+    }
+    if (targetSec != null) {
+      els.player.currentTime = Math.max(0, targetSec - state.syncOffsetMs / 1000);
+    }
+  });
+});
+
+// Transport controls
+function togglePlay() {
+  if (!state.videoId) return;
+  if (els.player.paused) els.player.play();
+  else els.player.pause();
+}
+
+function jumpStep(delta) {
+  const footing = state.footings[state.inspectorPfId];
+  if (!footing || !footing.steps.length) return;
+  const tNow = els.player.currentTime + state.syncOffsetMs / 1000;
+  let idx = findActiveStepIndex(footing.steps, tNow);
+  idx = Math.max(0, Math.min(footing.steps.length - 1, idx + delta));
+  els.player.pause();
+  els.player.currentTime = Math.max(0, footing.steps[idx].time_sec - state.syncOffsetMs / 1000);
+}
+
+els.playBtn.addEventListener("click", togglePlay);
+els.prevStepBtn.addEventListener("click", () => jumpStep(-1));
+els.nextStepBtn.addEventListener("click", () => jumpStep(1));
+
+els.player.addEventListener("play", () => {
+  els.playBtn.textContent = "정지";
+  els.editHint.classList.add("hidden");
+});
+els.player.addEventListener("pause", () => {
+  els.playBtn.textContent = "재생";
+  if (state.videoId && !state.calibrationMode) els.editHint.classList.remove("hidden");
+});
+
+els.speedGroup.addEventListener("click", (e) => {
+  const btn = e.target.closest("button[data-rate]");
+  if (!btn) return;
+  els.player.playbackRate = Number(btn.dataset.rate);
+  for (const b of els.speedGroup.querySelectorAll("button")) {
+    b.classList.toggle("active", b === btn);
+  }
+});
+
+els.loopABtn.addEventListener("click", () => {
+  state.loopA = els.player.currentTime;
+  if (state.loopB != null && state.loopB <= state.loopA) state.loopB = null;
+  els.loopABtn.classList.add("active-toggle");
+});
+els.loopBBtn.addEventListener("click", () => {
+  state.loopB = els.player.currentTime;
+  if (state.loopA == null || state.loopB <= state.loopA) {
+    state.loopA = Math.max(0, state.loopB - 3);
+    els.loopABtn.classList.add("active-toggle");
+  }
+  els.loopBBtn.classList.add("active-toggle");
+});
+els.loopClearBtn.addEventListener("click", () => {
+  state.loopA = null;
+  state.loopB = null;
+  els.loopABtn.classList.remove("active-toggle");
+  els.loopBBtn.classList.remove("active-toggle");
+});
+
+function adjustSync(deltaMs) {
+  state.syncOffsetMs = Math.max(-500, Math.min(500, state.syncOffsetMs + deltaMs));
+  els.syncReadout.textContent = `${state.syncOffsetMs >= 0 ? "+" : ""}${state.syncOffsetMs}ms`;
+}
+els.syncMinusBtn.addEventListener("click", () => adjustSync(-10));
+els.syncPlusBtn.addEventListener("click", () => adjustSync(10));
+
+// Canvas direct editing & calibration dragging
+els.overlayCanvas.addEventListener("pointerdown", async (e) => {
+  if (!state.layout) return;
+  const bounds = els.overlayCanvas.getBoundingClientRect();
+  const px = e.clientX - bounds.left;
+  const py = e.clientY - bounds.top;
+
+  if (state.calibrationMode) {
+    const h = overlay.pickCalHandleAt(px, py);
+    if (h) {
+      state.calDrag = h;
+      els.overlayCanvas.setPointerCapture(e.pointerId);
+    }
+    return;
+  }
+
+  // Only edit notes when paused (clicking while playing toggles play/pause)
+  if (!els.player.paused) {
+    togglePlay();
+    return;
+  }
+
+  const hit = overlay.pickNoteAt(px, py);
+  if (hit) {
+    state.inspectorPfId = hit.pfId;
+    if (e.shiftKey) {
+      // Delete false-positive note
+      const chart = state.charts[hit.pfId];
+      const nextNotes = chart.notes.filter((n) => n.id !== hit.note.id);
+      const nextOv = { ...(state.overrides[hit.pfId] || {}) };
+      delete nextOv[hit.note.id];
+      await requestFootingUpdate(hit.pfId, { notes: nextNotes, overrides: nextOv });
+      return;
+    }
+    const nextOv = { ...(state.overrides[hit.pfId] || {}) };
+    if (e.altKey) {
+      delete nextOv[hit.note.id];
+    } else {
+      const currentFoot = nextOv[hit.note.id] || hit.foot || "L";
+      nextOv[hit.note.id] = currentFoot === "L" ? "R" : "L";
+    }
+    await requestFootingUpdate(hit.pfId, { overrides: nextOv });
+    return;
+  }
+
+  // Ctrl+Click on empty lane adds a manual tap note at that exact scroll timestamp
+  if (e.ctrlKey) {
+    const rect = getVideoContentRect(els.player, els.overlayCanvas);
+    const xNorm = (px - rect.x) / Math.max(1, rect.w);
+    const yNorm = (py - rect.y) / Math.max(1, rect.h);
+    const tNow = els.player.currentTime + state.syncOffsetMs / 1000;
+
+    for (const pf of state.getVisiblePlayfields()) {
+      let bestLane = -1;
+      let bestDist = pf.lane_width * 0.65;
+      pf.lane_x.forEach((lx, idx) => {
+        const d = Math.abs(xNorm - lx);
+        if (d < bestDist) {
+          bestDist = d;
+          bestLane = idx;
+        }
+      });
+      if (bestLane >= 0) {
+        const chart = state.charts[pf.id];
+        const hitTime = Number(
+          invertScrollTime(chart.scroll_segments, tNow, yNorm - pf.receptor_y).toFixed(4)
+        );
+        const newNote = {
+          id: `m_${Date.now().toString(36)}`,
+          lane: bestLane,
+          time_sec: Math.max(0, hitTime),
+          end_sec: null,
+          kind: "tap",
+          confidence: 1.0,
+          source: "manual",
+        };
+        await requestFootingUpdate(pf.id, { notes: [...chart.notes, newNote] });
+        return;
+      }
+    }
+  }
+});
+
+els.overlayCanvas.addEventListener("pointermove", (e) => {
+  if (!state.calibrationMode || !state.calDrag || !state.calDraftLayout) return;
+  const bounds = els.overlayCanvas.getBoundingClientRect();
+  const px = e.clientX - bounds.left;
+  const py = e.clientY - bounds.top;
+  const rect = getVideoContentRect(els.player, els.overlayCanvas);
+  const pf = state.calDraftLayout.playfields[state.calDrag.pfIdx];
+  const xNorm = Math.max(0.02, Math.min(0.98, (px - rect.x) / Math.max(1, rect.w)));
+  const yNorm = Math.max(0.04, Math.min(0.45, (py - rect.y) / Math.max(1, rect.h)));
+  const n = pf.lane_x.length;
+
+  if (state.calDrag.kind === "receptor_y") {
+    pf.receptor_y = Number(yNorm.toFixed(4));
+    pf.scan_y_top = Number(Math.min(0.88, yNorm + pf.lane_width * 0.45).toFixed(4));
+  } else {
+    let leftEdge = pf.lane_x[0] - pf.lane_width * 0.5;
+    let rightEdge = pf.lane_x[n - 1] + pf.lane_width * 0.5;
+    if (state.calDrag.kind === "left") leftEdge = Math.min(rightEdge - 0.12, xNorm);
+    if (state.calDrag.kind === "right") rightEdge = Math.max(leftEdge + 0.12, xNorm);
+    const lw = (rightEdge - leftEdge) / n;
+    pf.lane_width = Number(lw.toFixed(4));
+    pf.lane_x = Array.from({ length: n }, (_, i) => Number((leftEdge + (i + 0.5) * lw).toFixed(4)));
+  }
+});
+
+els.overlayCanvas.addEventListener("pointerup", () => {
+  state.calDrag = null;
+});
+
+// Keyboard shortcuts
+window.addEventListener("keydown", (e) => {
+  if (e.target.tagName === "INPUT" || e.target.tagName === "SELECT") return;
+  if (e.code === "Space") {
+    e.preventDefault();
+    togglePlay();
+  } else if (e.code === "ArrowLeft") {
+    e.preventDefault();
+    jumpStep(-1);
+  } else if (e.code === "ArrowRight") {
+    e.preventDefault();
+    jumpStep(1);
+  } else if (e.key === "[") {
+    els.loopABtn.click();
+  } else if (e.key === "]") {
+    els.loopBBtn.click();
+  }
+});
+
+function updateStepTagsUI(step) {
+  if (!step) {
+    els.facingReadout.textContent = "0° · 정면";
+    els.stepTags.innerHTML = "";
+    return;
+  }
+  const f = step.facing_deg;
+  const dirLabel =
+    f === 0 ? "정면" : f === 180 ? "뒤돌기" : f > 0 ? "우측 틀기" : "좌측 틀기";
+  els.facingReadout.textContent = `${f >= 0 ? "+" : ""}${f}° · ${dirLabel}`;
+
+  const labels = {
+    TWIST: ["틀기", ""],
+    BACK_180: ["180° 등지기", "warn"],
+    SPIN_360: ["360° 회전", "spin"],
+    BRACKET: ["브라켓", ""],
+    DOUBLE_STEP: ["더블스텝", "danger"],
+    HOLD_SWITCH: ["홀드 전환", "warn"],
+    UNRESOLVED: ["해석 불가", "danger"],
+  };
+  els.stepTags.innerHTML = "";
+  for (const t of step.tags) {
+    const [txt, cls] = labels[t] || [t, ""];
+    const span = document.createElement("span");
+    span.className = `step-tag ${cls}`;
+    span.textContent = txt;
+    els.stepTags.appendChild(span);
+  }
+}
+
+// 60fps synchronization loop
+function tick() {
+  if (state.videoId) {
+    const rawT = els.player.currentTime || 0;
+    const dur = els.player.duration || state.meta?.duration_sec || 0;
+
+    // A-B loop enforcement
+    if (
+      state.loopA != null &&
+      state.loopB != null &&
+      state.loopB > state.loopA &&
+      rawT >= state.loopB
+    ) {
+      els.player.currentTime = state.loopA;
+    }
+
+    const tNow = rawT + state.syncOffsetMs / 1000;
+    els.timeReadout.textContent = `${formatTime(rawT)} / ${formatTime(dur)}`;
+
+    overlay.render(state, tNow);
+
+    const inspPf = state.layout?.playfields.find((pf) => pf.id === state.inspectorPfId);
+    const inspFooting = state.footings[state.inspectorPfId];
+    const inspChart = state.charts[state.inspectorPfId];
+    const stepIdx = inspFooting ? findActiveStepIndex(inspFooting.steps, tNow) : -1;
+
+    minimap.render(inspPf ? inspPf.mode : "single", inspFooting, stepIdx);
+    if (stepIdx !== state.lastStepIdx) {
+      state.lastStepIdx = stepIdx;
+      updateStepTagsUI(inspFooting && stepIdx >= 0 ? inspFooting.steps[stepIdx] : null);
+    }
+
+    timeline.render({
+      duration: dur,
+      currentTime: rawT,
+      chart: inspChart,
+      footing: inspFooting,
+      loopA: state.loopA,
+      loopB: state.loopB,
+    });
+  } else {
+    minimap.render("single", null, -1);
+  }
+  requestAnimationFrame(tick);
+}
+
+refreshHistory();
+requestAnimationFrame(tick);

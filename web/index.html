@@ -1,0 +1,208 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>PIUFeets — Pump It Up 발 배치 분석기</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <header class="topbar">
+        <div class="brand">PIUFEETS</div>
+
+        <form id="analyze-form" class="url-form" autocomplete="off">
+          <input
+            id="url-input"
+            type="text"
+            placeholder="공식 PIU 유튜브 URL 입력 (예: https://www.youtube.com/watch?v=...)"
+            spellcheck="false"
+          />
+          <button id="analyze-btn" type="submit" class="btn primary">분석</button>
+          <button id="upload-btn" type="button" class="btn" title="로컬 MP4 파일 분석">MP4</button>
+          <input id="file-input" type="file" accept="video/mp4,video/*" hidden />
+        </form>
+
+        <div class="topbar-right">
+          <select id="history-select" class="select" title="분석 완료된 로컬 캐시 영상">
+            <option value="">캐시된 영상 없음</option>
+          </select>
+
+          <div id="pf-switcher" class="segmented hidden" role="group" aria-label="플레이필드 선택"></div>
+
+          <button id="calibrate-btn" type="button" class="btn" disabled>보정</button>
+        </div>
+
+        <div id="job-bar" class="job-bar hidden">
+          <div id="job-fill" class="job-fill"></div>
+        </div>
+      </header>
+
+      <div id="status-strip" class="status-strip hidden">
+        <span id="status-text"></span>
+        <span id="status-pct" class="mono"></span>
+      </div>
+
+      <div id="calibration-bar" class="calibration-bar hidden">
+        <span class="cal-title">레이아웃 보정</span>
+        <label class="cal-field">
+          모드
+          <select id="cal-layout-type" class="select compact">
+            <option value="single_solo">싱글 (단일 5패널)</option>
+            <option value="dual_single">듀얼 싱글 (P1+P2)</option>
+            <option value="double">더블 (10패널)</option>
+          </select>
+        </label>
+        <span class="cal-help">영상 위 주황색 리셉터 선과 좌/우 경계 핸들을 드래그해 맞춘 뒤 재추출하세요.</span>
+        <div class="cal-actions">
+          <button id="cal-apply-btn" type="button" class="btn primary">노트 재추출</button>
+          <button id="cal-cancel-btn" type="button" class="btn">닫기</button>
+        </div>
+      </div>
+
+      <main class="workspace">
+        <section class="stage-pane">
+          <div id="stage-wrap" class="stage-wrap">
+            <video id="player" playsinline preload="auto"></video>
+            <canvas id="overlay-canvas"></canvas>
+
+            <div id="empty-state" class="empty-state">
+              <div class="empty-title">채보 영상을 불러오세요</div>
+              <p class="empty-desc">
+                상단에 공식 Pump It Up 유튜브 URL을 입력하거나 로컬 MP4 파일을 열면<br />
+                싱글 · 듀얼 싱글(P1/P2) · 더블을 자동 판별해 발 배치를 계산합니다.
+              </p>
+              <div class="empty-keys mono">
+                Space 재생/정지 · ←/→ 스텝 이동 · [ / ] 구간반복 A/B · 일시정지 클릭 L/R 고정
+              </div>
+            </div>
+
+            <div id="edit-hint" class="edit-hint hidden">
+              클릭: L/R 고정 · Alt+클릭: 고정 해제 · Shift+클릭: 노트 삭제 · Ctrl+클릭: 노트 추가
+            </div>
+          </div>
+        </section>
+
+        <aside class="inspector-pane">
+          <div class="panel minimap-panel">
+            <div class="panel-head">
+              <span>발판 · 회전</span>
+              <span id="facing-readout" class="mono muted">0° · 정면</span>
+            </div>
+            <div class="minimap-wrap">
+              <canvas id="minimap-canvas"></canvas>
+            </div>
+            <div id="step-tags" class="step-tags mono"></div>
+          </div>
+
+          <div class="panel style-panel">
+            <div class="panel-head">
+              <span>발 배치 옵션</span>
+              <button id="reset-overrides-btn" type="button" class="link-btn hidden">고정 초기화</button>
+            </div>
+
+            <div id="preset-group" class="segmented full" role="group">
+              <button type="button" data-preset="standard" class="active">정석 틀기</button>
+              <button type="button" data-preset="bracket">브라켓</button>
+              <button type="button" data-preset="low_twist">틀기 최소</button>
+              <button type="button" data-preset="custom">커스텀</button>
+            </div>
+
+            <div class="sliders">
+              <label class="slider-row">
+                <span>틀기 페널티</span>
+                <input id="w-twist" type="range" min="0.2" max="10" step="0.1" value="1.1" />
+                <output id="val-twist" class="mono">1.1</output>
+              </label>
+              <label class="slider-row">
+                <span>360° 회전 비용</span>
+                <input id="w-spin" type="range" min="0.1" max="8" step="0.05" value="0.65" />
+                <output id="val-spin" class="mono">0.65</output>
+              </label>
+              <label class="slider-row">
+                <span>더블스텝 페널티</span>
+                <input id="w-double" type="range" min="1" max="24" step="0.5" value="12.5" />
+                <output id="val-double" class="mono">12.5</output>
+              </label>
+              <label class="slider-row">
+                <span>브라켓 페널티</span>
+                <input id="w-bracket" type="range" min="0.5" max="16" step="0.5" value="8.5" />
+                <output id="val-bracket" class="mono">8.5</output>
+              </label>
+            </div>
+          </div>
+
+          <div class="panel summary-panel">
+            <div class="panel-head">
+              <span>패턴 요약 (클릭해 점프)</span>
+              <span id="step-count-readout" class="mono muted">0 steps</span>
+            </div>
+            <div class="metric-grid">
+              <button type="button" class="metric-cell" data-jump-tag="TWIST">
+                <span class="metric-label">틀기</span>
+                <span id="cnt-twist" class="metric-val mono">0</span>
+              </button>
+              <button type="button" class="metric-cell" data-jump-tag="BACK_180">
+                <span class="metric-label">180°</span>
+                <span id="cnt-back" class="metric-val mono">0</span>
+              </button>
+              <button type="button" class="metric-cell" data-jump-tag="SPIN_360">
+                <span class="metric-label">360° 회전</span>
+                <span id="cnt-spin" class="metric-val mono">0</span>
+              </button>
+              <button type="button" class="metric-cell" data-jump-tag="BRACKET">
+                <span class="metric-label">브라켓</span>
+                <span id="cnt-bracket" class="metric-val mono">0</span>
+              </button>
+              <button type="button" class="metric-cell" data-jump-tag="DOUBLE_STEP">
+                <span class="metric-label">더블스텝</span>
+                <span id="cnt-double" class="metric-val mono">0</span>
+              </button>
+              <button type="button" class="metric-cell" data-jump-tag="LOW_CONF">
+                <span class="metric-label">저신뢰도</span>
+                <span id="cnt-lowconf" class="metric-val mono">0</span>
+              </button>
+            </div>
+          </div>
+        </aside>
+      </main>
+
+      <footer class="transport-bar">
+        <div class="transport-controls">
+          <div class="ctrl-group">
+            <button id="play-btn" type="button" class="btn primary" disabled>재생</button>
+            <button id="prev-step-btn" type="button" class="btn" title="이전 스텝 (←)" disabled>◀</button>
+            <button id="next-step-btn" type="button" class="btn" title="다음 스텝 (→)" disabled>▶</button>
+            <span id="time-readout" class="time-readout mono">00:00.000 / 00:00.000</span>
+          </div>
+
+          <div class="ctrl-group">
+            <div id="speed-group" class="segmented" role="group" aria-label="재생 배속">
+              <button type="button" data-rate="0.25">0.25x</button>
+              <button type="button" data-rate="0.5">0.5x</button>
+              <button type="button" data-rate="0.75">0.75x</button>
+              <button type="button" data-rate="1" class="active">1.0x</button>
+            </div>
+          </div>
+
+          <div class="ctrl-group">
+            <button id="loop-a-btn" type="button" class="btn mono" title="구간 시작 A ([)" disabled>A</button>
+            <button id="loop-b-btn" type="button" class="btn mono" title="구간 끝 B (])" disabled>B</button>
+            <button id="loop-clear-btn" type="button" class="btn" disabled>해제</button>
+            <span class="sep"></span>
+            <span class="ctrl-label">싱크</span>
+            <button id="sync-minus-btn" type="button" class="btn mono" disabled>-10</button>
+            <span id="sync-readout" class="mono sync-val">0ms</span>
+            <button id="sync-plus-btn" type="button" class="btn mono" disabled>+10</button>
+          </div>
+        </div>
+
+        <div class="timeline-wrap">
+          <canvas id="timeline-canvas"></canvas>
+        </div>
+      </footer>
+    </div>
+
+    <script type="module" src="/js/app.js"></script>
+  </body>
+</html>
