@@ -8,11 +8,7 @@ import {
   uploadLocalVideo,
 } from "./api.js";
 import { MinimapRenderer, findActiveStepIndex } from "./minimap.js";
-import {
-  OverlayRenderer,
-  getVideoContentRect,
-  invertScrollTime,
-} from "./overlay.js";
+import { OverlayRenderer, getVideoContentRect } from "./overlay.js";
 import { TimelineRenderer } from "./timeline.js";
 
 const $ = (id) => document.getElementById(id);
@@ -648,15 +644,6 @@ els.overlayCanvas.addEventListener("pointerdown", async (e) => {
   const hit = overlay.pickNoteAt(px, py);
   if (hit) {
     state.inspectorPfId = hit.pfId;
-    if (e.shiftKey) {
-      // Delete false-positive note
-      const chart = state.charts[hit.pfId];
-      const nextNotes = chart.notes.filter((n) => n.id !== hit.note.id);
-      const nextOv = { ...(state.overrides[hit.pfId] || {}) };
-      delete nextOv[hit.note.id];
-      await requestFootingUpdate(hit.pfId, { notes: nextNotes, overrides: nextOv });
-      return;
-    }
     const nextOv = { ...(state.overrides[hit.pfId] || {}) };
     if (e.altKey) {
       delete nextOv[hit.note.id];
@@ -666,43 +653,6 @@ els.overlayCanvas.addEventListener("pointerdown", async (e) => {
     }
     await requestFootingUpdate(hit.pfId, { overrides: nextOv });
     return;
-  }
-
-  // Ctrl+Click on empty lane adds a manual tap note at that exact scroll timestamp
-  if (e.ctrlKey) {
-    const rect = getVideoContentRect(els.player, els.overlayCanvas);
-    const xNorm = (px - rect.x) / Math.max(1, rect.w);
-    const yNorm = (py - rect.y) / Math.max(1, rect.h);
-    const tNow = els.player.currentTime + state.syncOffsetMs / 1000;
-
-    for (const pf of state.getVisiblePlayfields()) {
-      let bestLane = -1;
-      let bestDist = pf.lane_width * 0.65;
-      pf.lane_x.forEach((lx, idx) => {
-        const d = Math.abs(xNorm - lx);
-        if (d < bestDist) {
-          bestDist = d;
-          bestLane = idx;
-        }
-      });
-      if (bestLane >= 0) {
-        const chart = state.charts[pf.id];
-        const hitTime = Number(
-          invertScrollTime(chart.scroll_segments, tNow, yNorm - pf.receptor_y).toFixed(4)
-        );
-        const newNote = {
-          id: `m_${Date.now().toString(36)}`,
-          lane: bestLane,
-          time_sec: Math.max(0, hitTime),
-          end_sec: null,
-          kind: "tap",
-          confidence: 1.0,
-          source: "manual",
-        };
-        await requestFootingUpdate(pf.id, { notes: [...chart.notes, newNote] });
-        return;
-      }
-    }
   }
 });
 

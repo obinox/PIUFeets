@@ -1,6 +1,6 @@
 import { PRESET_WEIGHTS } from "./footing/presets.js";
 import { MinimapRenderer, findActiveStepIndex } from "./minimap.js";
-import { OverlayRenderer, invertScrollTime } from "./overlay.js";
+import { OverlayRenderer } from "./overlay.js";
 import { TimelineRenderer } from "./timeline.js";
 import { scanLocalMp4InBrowser, scanYouTubeViaTabCapture } from "./vision/scanner.js";
 import { YouTubeController, extractYouTubeId, parseDifficultyHints } from "./youtube.js";
@@ -808,13 +808,6 @@ els.overlayCanvas.addEventListener("pointerdown", async (e) => {
   const hit = overlay.pickNoteAt(px, py);
   if (hit) {
     state.inspectorPfId = hit.pfId;
-    if (e.shiftKey) {
-      const chart = state.charts[hit.pfId];
-      chart.notes = chart.notes.filter((n) => n.id !== hit.note.id);
-      if (state.overrides[hit.pfId]) delete state.overrides[hit.pfId][hit.note.id];
-      await recomputePlayfield(hit.pfId);
-      return;
-    }
     const ov = { ...(state.overrides[hit.pfId] || {}) };
     if (e.altKey) delete ov[hit.note.id];
     else {
@@ -824,42 +817,6 @@ els.overlayCanvas.addEventListener("pointerdown", async (e) => {
     state.overrides[hit.pfId] = ov;
     await recomputePlayfield(hit.pfId);
     return;
-  }
-
-  if (e.ctrlKey) {
-    const xNorm = px / Math.max(1, bounds.width);
-    const yNorm = py / Math.max(1, bounds.height);
-    const tNow = getMediaTime() + state.syncOffsetMs / 1000;
-
-    for (const pf of state.getVisiblePlayfields()) {
-      let bestLane = -1;
-      let bestDist = pf.lane_width * 0.65;
-      pf.lane_x.forEach((lx, idx) => {
-        const d = Math.abs(xNorm - lx);
-        if (d < bestDist) {
-          bestDist = d;
-          bestLane = idx;
-        }
-      });
-      if (bestLane >= 0) {
-        const chart = state.charts[pf.id];
-        const hitTime = Number(
-          invertScrollTime(chart.scroll_segments, tNow, yNorm - pf.receptor_y).toFixed(4)
-        );
-        chart.notes.push({
-          id: `m_${Date.now().toString(36)}`,
-          lane: bestLane,
-          time_sec: Math.max(0, hitTime),
-          end_sec: null,
-          kind: "tap",
-          confidence: 1.0,
-          source: "manual",
-        });
-        chart.notes.sort((a, b) => a.time_sec - b.time_sec || a.lane - b.lane);
-        await recomputePlayfield(pf.id);
-        return;
-      }
-    }
   }
 });
 
