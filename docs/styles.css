@@ -491,6 +491,23 @@ body {
   margin-top: 10px;
 }
 
+.diff-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-top: 7px;
+  padding: 4px 7px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.diff-strip.changed {
+  border-color: var(--foot-l);
+  color: var(--foot-l);
+}
+
 .slider-row {
   display: grid;
   grid-template-columns: 98px 1fr 34px;

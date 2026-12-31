@@ -39,6 +39,9 @@ const els = {
   facingReadout: $("facing-readout"),
   stepTags: $("step-tags"),
   presetGroup: $("preset-group"),
+  diffStrip: $("diff-strip"),
+  diffText: $("diff-text"),
+  jumpDiffBtn: $("jump-diff-btn"),
   resetOverridesBtn: $("reset-overrides-btn"),
   wTwist: $("w-twist"),
   wSpin: $("w-spin"),
@@ -119,6 +122,7 @@ const state = {
   calDraftLayout: null,
   calDrag: null,
   lastStepIdx: -999,
+  changedStepTimes: [],
   getVisiblePlayfields() {
     if (!this.layout) return [];
     if (this.activeView === "both") return this.layout.playfields;
@@ -527,9 +531,41 @@ els.fileInput.addEventListener("change", async () => {
 // --- Instant Browser DP Recalculation ---
 let recalcTimer = null;
 
-async function recomputePlayfield(pfId) {
+function diffFootingSteps(prevPlan, nextPlan) {
+  if (!prevPlan || !nextPlan || !prevPlan.steps || !nextPlan.steps) return [];
+  const changed = [];
+  const n = Math.min(prevPlan.steps.length, nextPlan.steps.length);
+  for (let i = 0; i < n; i++) {
+    const a = prevPlan.steps[i];
+    const b = nextPlan.steps[i];
+    const sameL = a.left_panels.join(",") === b.left_panels.join(",");
+    const sameR = a.right_panels.join(",") === b.right_panels.join(",");
+    const sameF = a.facing_deg === b.facing_deg;
+    if (!sameL || !sameR || !sameF) {
+      changed.push(b.time_sec);
+    }
+  }
+  return changed;
+}
+
+function updateDiffStrip(changedTimes) {
+  state.changedStepTimes = changedTimes;
+  els.diffStrip.classList.remove("hidden");
+  if (changedTimes.length > 0) {
+    els.diffStrip.classList.add("changed");
+    els.diffText.textContent = `변경됨: ${changedTimes.length}개 스텝`;
+    els.jumpDiffBtn.classList.remove("hidden");
+  } else {
+    els.diffStrip.classList.remove("changed");
+    els.diffText.textContent = "변경 없음 (현재 채보 동일)";
+    els.jumpDiffBtn.classList.add("hidden");
+  }
+}
+
+async function recomputePlayfield(pfId, { trackDiff = false } = {}) {
   const chart = state.charts[pfId];
   if (!chart) return;
+  const prevPlan = state.footings[pfId];
   const ov = state.overrides[pfId] || {};
   const { footing } = await callWorker("solve_footing", {
     chart,
@@ -537,15 +573,18 @@ async function recomputePlayfield(pfId) {
     overrides: ov,
   });
   state.footings[pfId] = footing;
+  if (trackDiff && pfId === state.inspectorPfId) {
+    updateDiffStrip(diffFootingSteps(prevPlan, footing));
+  }
   state.lastStepIdx = -999;
   updateSummaryPanel();
   updateOverrideResetVisibility();
 }
 
-async function recomputeAllPlayfields() {
+async function recomputeAllPlayfields({ trackDiff = true } = {}) {
   if (!state.layout) return;
   for (const pf of state.layout.playfields) {
-    await recomputePlayfield(pf.id);
+    await recomputePlayfield(pf.id, { trackDiff });
   }
 }
 
@@ -698,10 +737,22 @@ for (const [input, out, key, digits] of [
     out.textContent = val.toFixed(digits);
     state.style.preset = "custom";
     state.style.weights[key] = val;
+    if (key === "twist") {
+      state.style.weights.back_twist = Number(Math.max(3.0, val * 3.8).toFixed(2));
+      state.style.weights.front_back_cross = Number(Math.max(0.8, val * 0.95).toFixed(2));
+    }
     setActivePresetButton("custom");
     scheduleStyleRecalc();
   });
 }
+
+els.jumpDiffBtn.addEventListener("click", () => {
+  if (!state.changedStepTimes.length) return;
+  const now = getMediaTime() + state.syncOffsetMs / 1000;
+  const next = state.changedStepTimes.find((t) => t > now + 0.05) ?? state.changedStepTimes[0];
+  pauseMedia();
+  seekMedia(Math.max(0, next - state.syncOffsetMs / 1000));
+});
 
 els.resetOverridesBtn.addEventListener("click", () => {
   state.overrides[state.inspectorPfId] = {};
