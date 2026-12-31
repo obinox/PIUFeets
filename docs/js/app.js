@@ -11,6 +11,7 @@ const els = {
   urlForm: $("url-form"),
   urlInput: $("url-input"),
   loadYtBtn: $("load-yt-btn"),
+  scanRateSelect: $("scan-rate-select"),
   scanBtn: $("scan-btn"),
   cancelScanBtn: $("cancel-scan-btn"),
   uploadBtn: $("upload-btn"),
@@ -428,10 +429,11 @@ els.scanBtn.addEventListener("click", async () => {
   setStatus("브라우저 상단 팝업에서 '현재 탭' 공유를 허용해 주세요...", 0.02, false);
 
   try {
+    const scanRate = Number(els.scanRateSelect.value || 1);
     const scanData = await scanYouTubeViaTabCapture({
       yt,
       playerBoxEl: els.playerFrame,
-      scanRate: 2.0,
+      scanRate,
       signal: state.scanAbort.signal,
       onProgress: (p, msg) => setStatus(msg, 0.04 + 0.68 * p, false),
     });

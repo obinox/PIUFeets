@@ -112,8 +112,8 @@ export async function scanYouTubeViaTabCapture({
           return;
         }
 
-        // Only sample when YouTube is actively playing and time advanced
-        if (yt.isPlaying && tNow > lastCapturedT + 0.008 && capVideo.videoWidth > 0) {
+        // Only sample when YouTube is actively playing and video time advanced (>= 14ms -> <= ~60 video fps)
+        if (yt.isPlaying && tNow > lastCapturedT + 0.014 && capVideo.videoWidth > 0) {
           stalledSince = null;
           lastCapturedT = tNow;
 
