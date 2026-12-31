@@ -365,7 +365,7 @@ export function detectLayoutFromPacked({
   const colBg = totalCol[width >> 1] + 1e-4;
   const peakConf = (sc) => {
     const ratio = sc / Math.max(1e-4, colBg);
-    return Number(Math.max(0.25, Math.min(0.99, ratio / (ratio + 1.2))).toFixed(3));
+    return Number(Math.max(0.25, Math.min(0.99, ratio / (ratio + 0.55))).toFixed(3));
   };
 
   const top1 = candidates[0];

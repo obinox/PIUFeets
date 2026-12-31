@@ -1,6 +1,6 @@
 import { laneColorClass } from "./color_masks.js";
 
-const RESAMPLE_FPS = 50.0;
+const EVAL_FPS = 50.0; // Output 1D hit-signal grid (20ms bins + parabolic sub-frame refinement)
 const CHORD_ALIGN_SEC = 0.022;
 
 function percentileSorted(sorted, q) {
@@ -24,16 +24,16 @@ function medianFilter1D(arr, k) {
 }
 
 /**
- * Sample packedFrames along a playfield's lanes and resample onto a uniform 50fps grid.
- * Returns { strips: Float32Array[] (length nLanes, each T*H), nFrames, stripH, t0, fps }.
+ * Extract raw per-captured-frame lane strips WITHOUT temporal linear interpolation
+ * (eliminates ghosting/smearing on fast scrolling arrows at 2x tab-capture frame rates!).
  */
-function buildUniformPlayfieldStrips(packedFrames, timestamps, width, height, pf) {
+function extractRawPlayfieldStrips(packedFrames, width, height, pf) {
   const nRaw = packedFrames.length;
   const nLanes = pf.lane_x.length;
   const y0 = Math.max(0, Math.round(pf.receptor_y * height));
   const y1 = Math.min(height, Math.max(y0 + 16, Math.round(pf.scan_y_bottom * height)));
   const stripH = y1 - y0;
-  const halfW = Math.max(1, Math.round(pf.lane_width * width * 0.30));
+  const halfW = Math.max(1, Math.round(pf.lane_width * width * 0.32));
 
   const laneRanges = pf.lane_x.map((lx, k) => {
     const cx = Math.round(lx * width);
@@ -44,14 +44,13 @@ function buildUniformPlayfieldStrips(packedFrames, timestamps, width, height, pf
     };
   });
 
-  // Extract raw per-frame lane strips: raw[lane][f * stripH + r]
-  const raw = Array.from({ length: nLanes }, () => new Float32Array(nRaw * stripH));
+  const strips = Array.from({ length: nLanes }, () => new Float32Array(nRaw * stripH));
   for (let f = 0; f < nRaw; f++) {
     const fr = packedFrames[f];
     const baseOut = f * stripH;
     for (let k = 0; k < nLanes; k++) {
       const { x0, x1, cls } = laneRanges[k];
-      const dst = raw[k];
+      const dst = strips[k];
       for (let r = 0; r < stripH; r++) {
         const rowOff = (y0 + r) * width;
         let top1 = 0;
@@ -72,48 +71,32 @@ function buildUniformPlayfieldStrips(packedFrames, timestamps, width, height, pf
       }
     }
   }
-
-  // Resample irregular timestamps onto uniform RESAMPLE_FPS grid
-  const t0 = timestamps.length > 0 ? timestamps[0] : 0;
-  const tEnd = timestamps.length > 0 ? timestamps[nRaw - 1] : 0;
-  const nFrames = Math.max(2, Math.floor((tEnd - t0) * RESAMPLE_FPS) + 1);
-  const strips = Array.from({ length: nLanes }, () => new Float32Array(nFrames * stripH));
-
-  let cursor = 0;
-  for (let u = 0; u < nFrames; u++) {
-    const tu = t0 + u / RESAMPLE_FPS;
-    while (cursor < nRaw - 2 && timestamps[cursor + 1] < tu) cursor++;
-    const ta = timestamps[cursor];
-    const tb = cursor + 1 < nRaw ? timestamps[cursor + 1] : ta;
-    const alpha = tb > ta + 1e-6 ? Math.max(0, Math.min(1, (tu - ta) / (tb - ta))) : 0;
-    const offA = cursor * stripH;
-    const offB = Math.min(nRaw - 1, cursor + 1) * stripH;
-    const offOut = u * stripH;
-
-    for (let k = 0; k < nLanes; k++) {
-      const src = raw[k];
-      const dst = strips[k];
-      for (let r = 0; r < stripH; r++) {
-        dst[offOut + r] = src[offA + r] * (1 - alpha) + src[offB + r] * alpha;
-      }
-    }
-  }
-
-  return { strips, nFrames, stripH, t0, fps: RESAMPLE_FPS };
+  return { strips, nRaw, stripH };
 }
 
-function estimateScrollVelocity(strips, nFrames, stripH, t0, fps, pf) {
+/**
+ * Direct timestamp-aware velocity estimation in strip-rows/sec (zero temporal interpolation!).
+ * Pairs each captured frame f with a later frame g where dt = t[g] - t[f] is ~0.07..0.13s,
+ * computes upward spatial displacement dy via cross-correlation, and yields dy / dt.
+ */
+function estimateScrollVelocityDirect(strips, timestamps, nRaw, stripH, pf) {
   const spanY = Math.max(0.05, pf.scan_y_bottom - pf.receptor_y);
-  if (nFrames < 14) {
-    const defV = (stripH * 0.9) / fps;
-    const vArr = new Float32Array(nFrames).fill(defV);
+  const t0 = timestamps.length > 0 ? timestamps[0] : 0;
+  const tEnd = timestamps.length > 0 ? timestamps[nRaw - 1] : 0;
+  const nEval = Math.max(2, Math.floor((tEnd - t0) * EVAL_FPS) + 1);
+
+  if (nRaw < 8 || tEnd - t0 < 0.3) {
+    const defRowsPerSec = (stripH * 1.1) / spanY;
+    const vPerEval = new Float32Array(nEval).fill(defRowsPerSec / EVAL_FPS);
     return {
-      vArr,
+      vPerEval,
+      t0,
+      nEval,
       segments: [
         {
           start_sec: Number(t0.toFixed(3)),
-          end_sec: Number((t0 + nFrames / fps).toFixed(3)),
-          norm_vy_per_sec: Number(((defV * fps * spanY) / stripH).toFixed(4)),
+          end_sec: Number(tEnd.toFixed(3)),
+          norm_vy_per_sec: 1.1,
         },
       ],
     };
@@ -124,161 +107,197 @@ function estimateScrollVelocity(strips, nFrames, stripH, t0, fps, pf) {
   const yHi = Math.round(stripH * 0.94);
   const hSub = Math.max(10, yHi - yLo);
 
-  // Per-lane low-percentile static background removal + 2-frame onset, pooled across lanes
-  const nM = nFrames - 2;
-  const edge = new Float32Array(nM * hSub);
+  // Build static-background-subtracted leading-edge motion signal per captured frame
+  const fgPooled = new Float32Array(nRaw * hSub);
   const colSample = [];
-
   for (let k = 0; k < nLanes; k++) {
     const src = strips[k];
     const rowBg = new Float32Array(hSub);
-    const stepT = Math.max(1, Math.floor(nFrames / 120));
+    const stepT = Math.max(1, Math.floor(nRaw / 120));
     for (let r = 0; r < hSub; r++) {
       colSample.length = 0;
-      for (let t = 0; t < nFrames; t += stepT) colSample.push(src[t * stripH + yLo + r]);
+      for (let f = 0; f < nRaw; f += stepT) colSample.push(src[f * stripH + yLo + r]);
       colSample.sort((a, b) => a - b);
       rowBg[r] = percentileSorted(colSample, 0.15);
     }
-    for (let t = 0; t < nM; t++) {
-      const o0 = t * stripH + yLo;
-      const o2 = (t + 2) * stripH + yLo;
-      const oe = t * hSub;
+    for (let f = 1; f < nRaw; f++) {
+      const oPrev = (f - 1) * stripH + yLo;
+      const oCur = f * stripH + yLo;
+      const oOut = f * hSub;
       for (let r = 0; r < hSub; r++) {
-        const fg0 = Math.max(0, src[o0 + r] - rowBg[r]);
-        const fg2 = Math.max(0, src[o2 + r] - rowBg[r]);
-        const m = Math.max(0, fg2 - fg0);
-        if (m > edge[oe + r]) edge[oe + r] = m;
+        const c0 = Math.max(0, src[oPrev + r] - rowBg[r]);
+        const c1 = Math.max(0, src[oCur + r] - rowBg[r]);
+        const onset = Math.max(0, c1 - c0);
+        if (onset > fgPooled[oOut + r]) fgPooled[oOut + r] = onset;
       }
     }
   }
 
-  const lag = 4; // 80ms @ 50fps
-  const maxDyLag = Math.min(hSub - 6, Math.max(18, Math.round(stripH * 0.44)));
-  const winFrames = Math.max(16, Math.round(fps * 0.6));
-  const hop = Math.max(6, winFrames >> 1);
-
-  const centers = [];
-  const velSamples = [];
-  const scores = new Float32Array(maxDyLag + 1);
-
-  for (let start = 0; start < nM - lag - 2; start += hop) {
-    const end = Math.min(nM - lag, start + winFrames);
-    if (end - start < 6) continue;
-
-    let energy = 0;
-    for (let t = start; t < end; t++) {
-      const o = t * hSub;
-      for (let r = 0; r < hSub; r++) energy += edge[o + r] * edge[o + r];
+  // Pair frames (f, g) separated by target lag ~0.085s (accepting 0.055..0.14s)
+  const targetLagSec = 0.085;
+  const pairs = [];
+  let gCursor = 1;
+  for (let f = 1; f < nRaw - 1; f++) {
+    while (gCursor < nRaw - 1 && timestamps[gCursor] - timestamps[f] < targetLagSec) {
+      gCursor++;
     }
-    if (energy < 0.18) continue;
+    // Check gCursor and gCursor-1 for closest to targetLagSec
+    let bestG = gCursor;
+    if (gCursor - 1 > f) {
+      const d1 = Math.abs(timestamps[gCursor] - timestamps[f] - targetLagSec);
+      const d0 = Math.abs(timestamps[gCursor - 1] - timestamps[f] - targetLagSec);
+      if (d0 < d1) bestG = gCursor - 1;
+    }
+    const dt = timestamps[bestG] - timestamps[f];
+    if (dt >= 0.055 && dt <= 0.145) {
+      pairs.push({ f, g: bestG, dt, tMid: 0.5 * (timestamps[f] + timestamps[bestG]) });
+    }
+  }
 
-    let bestDy = lag;
+  // Group pairs into 0.75s sliding windows (hop 0.35s) and vote over velocity in rows/sec
+  const winSec = 0.75;
+  const hopSec = 0.35;
+  // Reasonable PIU scroll speeds: 0.35..2.8 screen-heights/sec
+  const minVNorm = 0.35;
+  const maxVNorm = 2.8;
+  const minRowsPerSec = (minVNorm / spanY) * stripH;
+  const maxRowsPerSec = (maxVNorm / spanY) * stripH;
+
+  const centersT = [];
+  const velSamples = []; // rows/sec
+
+  for (let wStart = t0; wStart < tEnd - 0.25; wStart += hopSec) {
+    const wEnd = wStart + winSec;
+    const wPairs = [];
+    for (let i = 0; i < pairs.length; i++) {
+      if (pairs[i].tMid >= wStart && pairs[i].tMid <= wEnd) wPairs.push(pairs[i]);
+    }
+    if (wPairs.length < 4) continue;
+
+    // Quick energy check
+    let energy = 0;
+    for (const p of wPairs) {
+      const o = p.f * hSub;
+      for (let r = 0; r < hSub; r++) energy += fgPooled[o + r] * fgPooled[o + r];
+    }
+    if (energy < 0.15) continue;
+
+    // Search candidate velocities in rows/sec (step 3 rows/sec -> ~0.015 norm/sec)
+    const nBins = 96;
+    const stepV = (maxRowsPerSec - minRowsPerSec) / (nBins - 1);
+    const scores = new Float32Array(nBins);
+    let bestBin = 0;
     let bestCorr = -1;
-    scores.fill(0);
 
-    for (let dy = lag; dy <= maxDyLag; dy++) {
+    for (let b = 0; b < nBins; b++) {
+      const vRps = minRowsPerSec + b * stepV;
       let dot = 0;
       let aa = 0;
       let bb = 0;
-      const lim = hSub - dy;
-      for (let t = start; t < end; t++) {
-        const oA = t * hSub + dy;
-        const oB = (t + lag) * hSub;
+      for (let pi = 0; pi < wPairs.length; pi++) {
+        const { f, g, dt } = wPairs[pi];
+        const dy = Math.round(vRps * dt);
+        if (dy < 2 || dy >= hSub - 6) continue;
+        const oA = f * hSub + dy;
+        const oB = g * hSub;
+        const lim = hSub - dy;
         for (let r = 0; r < lim; r++) {
-          const va = edge[oA + r];
-          const vb = edge[oB + r];
+          const va = fgPooled[oA + r];
+          const vb = fgPooled[oB + r];
           dot += va * vb;
           aa += va * va;
           bb += vb * vb;
         }
       }
       const c = dot / (Math.sqrt(aa * bb) + 1e-6);
-      scores[dy] = c;
+      scores[b] = c;
       if (c > bestCorr) {
         bestCorr = c;
-        bestDy = dy;
+        bestBin = b;
       }
     }
 
-    let refinedDy = bestDy;
-    if (bestDy > lag && bestDy < maxDyLag && scores[bestDy] > 0.2) {
-      const yl = scores[bestDy - 1];
-      const yc = scores[bestDy];
-      const yr = scores[bestDy + 1];
-      const denom = yl - 2 * yc + yr;
-      if (Math.abs(denom) > 1e-6) {
-        refinedDy = bestDy + Math.max(-0.5, Math.min(0.5, (0.5 * (yl - yr)) / denom));
+    if (bestCorr > 0.22) {
+      let refinedBin = bestBin;
+      if (bestBin > 0 && bestBin < nBins - 1) {
+        const yl = scores[bestBin - 1];
+        const yc = scores[bestBin];
+        const yr = scores[bestBin + 1];
+        const denom = yl - 2 * yc + yr;
+        if (Math.abs(denom) > 1e-6) {
+          refinedBin = bestBin + Math.max(-0.5, Math.min(0.5, (0.5 * (yl - yr)) / denom));
+        }
       }
-    }
-
-    if (bestCorr > 0.2) {
-      centers.push(((start + end) >> 1) + 1);
-      velSamples.push(refinedDy / lag);
+      centersT.push(0.5 * (wStart + wEnd));
+      velSamples.push(minRowsPerSec + refinedBin * stepV);
     }
   }
 
-  let vArr;
+  let vRpsEval;
   if (velSamples.length === 0) {
-    vArr = new Float32Array(nFrames).fill((stripH * 0.9) / fps);
+    vRpsEval = new Float32Array(nEval).fill((1.1 / spanY) * stripH);
   } else {
     let vs = new Float32Array(velSamples);
     if (vs.length >= 3) vs = medianFilter1D(vs, Math.min(7, vs.length | 1));
     const sorted = Array.from(vs).sort((a, b) => a - b);
     const vMed = sorted[sorted.length >> 1];
-    const tol = Math.max(0.22, 0.13 * vMed);
+    const tol = Math.max(8.0, 0.12 * vMed);
     const inliers = sorted.filter((v) => Math.abs(v - vMed) <= tol);
-    if (vs.length >= 5 && inliers.length / vs.length >= 0.72) {
-      const cleanMed = inliers[inliers.length >> 1];
-      vs.fill(cleanMed);
+    if (vs.length >= 4 && inliers.length / vs.length >= 0.65) {
+      vs.fill(inliers[inliers.length >> 1]);
     }
 
-    vArr = new Float32Array(nFrames);
+    vRpsEval = new Float32Array(nEval);
     let cIdx = 0;
-    for (let t = 0; t < nFrames; t++) {
-      while (cIdx < centers.length - 1 && centers[cIdx + 1] < t) cIdx++;
-      if (t <= centers[0]) {
-        vArr[t] = vs[0];
-      } else if (t >= centers[centers.length - 1]) {
-        vArr[t] = vs[vs.length - 1];
+    for (let k = 0; k < nEval; k++) {
+      const tk = t0 + k / EVAL_FPS;
+      while (cIdx < centersT.length - 1 && centersT[cIdx + 1] < tk) cIdx++;
+      if (tk <= centersT[0]) {
+        vRpsEval[k] = vs[0];
+      } else if (tk >= centersT[centersT.length - 1]) {
+        vRpsEval[k] = vs[vs.length - 1];
       } else {
-        const tA = centers[cIdx];
-        const tB = centers[cIdx + 1];
-        const a = tB > tA ? (t - tA) / (tB - tA) : 0;
-        vArr[t] = vs[cIdx] * (1 - a) + vs[cIdx + 1] * a;
+        const tA = centersT[cIdx];
+        const tB = centersT[cIdx + 1];
+        const a = tB > tA ? (tk - tA) / (tB - tA) : 0;
+        vRpsEval[k] = vs[cIdx] * (1 - a) + vs[cIdx + 1] * a;
       }
     }
   }
 
-  // Compress into ScrollSegments
-  const scaleToNorm = (fps * spanY) / stripH;
+  // Convert rows/sec -> rows per EVAL_FPS tick & compress into ScrollSegments
+  const vPerEval = new Float32Array(nEval);
+  const scaleToNorm = spanY / stripH;
+  for (let k = 0; k < nEval; k++) vPerEval[k] = vRpsEval[k] / EVAL_FPS;
+
   const segments = [];
   let segStart = 0;
-  let segVal = vArr[0] * scaleToNorm;
-  for (let t = 1; t < nFrames; t++) {
-    const curV = vArr[t] * scaleToNorm;
+  let segVal = vRpsEval[0] * scaleToNorm;
+  for (let k = 1; k < nEval; k++) {
+    const curV = vRpsEval[k] * scaleToNorm;
     if (Math.abs(curV - segVal) > Math.max(0.04, 0.10 * Math.max(segVal, 0.2))) {
-      if (t - segStart >= Math.max(2, Math.round(fps * 0.1))) {
+      if (k - segStart >= Math.max(2, Math.round(EVAL_FPS * 0.15))) {
         let sum = 0;
-        for (let i = segStart; i < t; i++) sum += vArr[i] * scaleToNorm;
+        for (let i = segStart; i < k; i++) sum += vRpsEval[i] * scaleToNorm;
         segments.push({
-          start_sec: Number((t0 + segStart / fps).toFixed(3)),
-          end_sec: Number((t0 + t / fps).toFixed(3)),
-          norm_vy_per_sec: Number((sum / (t - segStart)).toFixed(4)),
+          start_sec: Number((t0 + segStart / EVAL_FPS).toFixed(3)),
+          end_sec: Number((t0 + k / EVAL_FPS).toFixed(3)),
+          norm_vy_per_sec: Number((sum / (k - segStart)).toFixed(4)),
         });
-        segStart = t;
+        segStart = k;
         segVal = curV;
       }
     }
   }
   let tailSum = 0;
-  for (let i = segStart; i < nFrames; i++) tailSum += vArr[i] * scaleToNorm;
+  for (let i = segStart; i < nEval; i++) tailSum += vRpsEval[i] * scaleToNorm;
   segments.push({
-    start_sec: Number((t0 + segStart / fps).toFixed(3)),
-    end_sec: Number((t0 + nFrames / fps).toFixed(3)),
-    norm_vy_per_sec: Number((tailSum / Math.max(1, nFrames - segStart)).toFixed(4)),
+    start_sec: Number((t0 + segStart / EVAL_FPS).toFixed(3)),
+    end_sec: Number((t0 + nEval / EVAL_FPS).toFixed(3)),
+    norm_vy_per_sec: Number((tailSum / Math.max(1, nEval - segStart)).toFixed(4)),
   });
 
-  return { vArr, segments };
+  return { vPerEval, t0, nEval, segments };
 }
 
 function findPeaks1D(signal, minHeight, minProminence, minDist) {
@@ -287,7 +306,6 @@ function findPeaks1D(signal, minHeight, minProminence, minDist) {
   for (let i = 1; i < n - 1; i++) {
     const v = signal[i];
     if (v >= minHeight && v >= signal[i - 1] && v > signal[i + 1]) {
-      // Local prominence within ±minDist*3
       const rad = Math.max(4, minDist * 3);
       let leftMin = v;
       for (let j = i - 1; j >= Math.max(0, i - rad); j--) {
@@ -300,12 +318,9 @@ function findPeaks1D(signal, minHeight, minProminence, minDist) {
         if (signal[j] > v) break;
       }
       const prom = v - Math.max(leftMin, rightMin);
-      if (prom >= minProminence) {
-        raw.push({ idx: i, height: v, prom });
-      }
+      if (prom >= minProminence) raw.push({ idx: i, height: v, prom });
     }
   }
-  // Greedy NMS by height descending
   raw.sort((a, b) => b.height - a.height);
   const kept = [];
   const blocked = new Uint8Array(n);
@@ -320,33 +335,36 @@ function findPeaks1D(signal, minHeight, minProminence, minDist) {
   return kept;
 }
 
-function extractLaneNotes(rawLane, nFrames, stripH, vArr, t0, fps, pf, lane) {
-  if (nFrames < 10) return [];
+/**
+ * Direct timestamp trajectory integration: projects every actual captured frame f
+ * along exact scroll curve cumY(t_hit) - cumY(timestamps[f]) with zero ghosting!
+ */
+function extractLaneNotesDirect(rawLane, timestamps, nRaw, stripH, vPerEval, t0, nEval, pf, lane) {
+  if (nRaw < 8 || nEval < 10) return [];
   const spanY = Math.max(0.05, pf.scan_y_bottom - pf.receptor_y);
   const arrowHNorm = pf.lane_width * (16.0 / 9.0) * 0.72;
   const arrowHRows = Math.max(4, Math.round((arrowHNorm / spanY) * stripH));
 
   // Subtract 18th-percentile static per-row background
   const rowFloor = new Float32Array(stripH);
-  const stepT = Math.max(1, Math.floor(nFrames / 160));
+  const stepF = Math.max(1, Math.floor(nRaw / 160));
   const col = [];
   for (let r = 0; r < stripH; r++) {
     col.length = 0;
-    for (let t = 0; t < nFrames; t += stepT) col.push(rawLane[t * stripH + r]);
+    for (let f = 0; f < nRaw; f += stepF) col.push(rawLane[f * stripH + r]);
     col.sort((a, b) => a - b);
     rowFloor[r] = percentileSorted(col, 0.18);
   }
 
-  const cleanColor = new Float32Array(nFrames * stripH);
-  const headMap = new Float32Array(nFrames * stripH);
+  const cleanColor = new Float32Array(nRaw * stripH);
+  const headMap = new Float32Array(nRaw * stripH);
   const aboveShift = Math.max(3, Math.round(arrowHRows * 0.85));
 
-  for (let t = 0; t < nFrames; t++) {
-    const off = t * stripH;
+  for (let f = 0; f < nRaw; f++) {
+    const off = f * stripH;
     for (let r = 0; r < stripH; r++) {
       const fl = rowFloor[r];
-      const cc = Math.max(0, Math.min(1, (rawLane[off + r] - fl) / Math.max(0.25, 1.0 - fl)));
-      cleanColor[off + r] = cc;
+      cleanColor[off + r] = Math.max(0, Math.min(1, (rawLane[off + r] - fl) / Math.max(0.25, 1.0 - fl)));
     }
     for (let r = 0; r < stripH; r++) {
       const ab = r >= aboveShift ? cleanColor[off + r - aboveShift] : 0;
@@ -355,54 +373,76 @@ function extractLaneNotes(rawLane, nFrames, stripH, vArr, t0, fps, pf, lane) {
     }
   }
 
-  // Vertical weights: skip receptor flash halo, down-weight PERFECT/COMBO zone
   const rowWeights = new Float32Array(stripH).fill(1.0);
-  const skipTop = Math.max(4, Math.round(arrowHRows * 1.15));
+  const skipTop = Math.max(4, Math.round(arrowHRows * 1.1));
   for (let r = 0; r < Math.min(stripH, skipTop); r++) rowWeights[r] = 0;
   for (let r = skipTop; r < stripH; r++) {
     const yScreen = pf.receptor_y + (r / stripH) * spanY;
     if (yScreen >= 0.34 && yScreen <= 0.56) rowWeights[r] = 0.2;
   }
 
-  const cumY = new Float64Array(nFrames);
-  for (let t = 1; t < nFrames; t++) cumY[t] = cumY[t - 1] + vArr[t - 1];
-  const vPos = Array.from(vArr).filter((v) => v > 0.1).sort((a, b) => a - b);
+  // Cumulative upward scroll distance on the EVAL_FPS grid
+  const cumY = new Float64Array(nEval);
+  for (let k = 1; k < nEval; k++) cumY[k] = cumY[k - 1] + vPerEval[k - 1];
+
+  const sampleCumY = (tSec) => {
+    const kf = (tSec - t0) * EVAL_FPS;
+    if (kf <= 0) return cumY[0];
+    if (kf >= nEval - 1) return cumY[nEval - 1];
+    const k0 = Math.floor(kf);
+    const a = kf - k0;
+    return cumY[k0] * (1 - a) + cumY[k0 + 1] * a;
+  };
+
+  // Precompute cumY at each captured frame timestamp
+  const frameCumY = new Float64Array(nRaw);
+  for (let f = 0; f < nRaw; f++) frameCumY[f] = sampleCumY(timestamps[f]);
+
+  const vPos = Array.from(vPerEval).filter((v) => v > 0.1).sort((a, b) => a - b);
   const medianV = vPos.length ? Math.max(0.4, vPos[vPos.length >> 1]) : 2.0;
-  const maxLookback = Math.min(nFrames - 1, Math.max(14, Math.round((stripH / medianV) * 1.35)));
+  const maxTravelSec = Math.max(0.4, ((stripH / medianV) * 1.35) / EVAL_FPS);
 
-  const hitSig = new Float32Array(nFrames);
-  const bodySig = new Float32Array(nFrames);
-  const wAcc = new Float32Array(nFrames);
+  const hitSig = new Float32Array(nEval);
+  const bodySig = new Float32Array(nEval);
+  const wAcc = new Float32Array(nEval);
 
-  for (let lag = 1; lag <= maxLookback; lag++) {
-    for (let t = lag; t < nFrames; t++) {
-      const yr = Math.round(cumY[t] - cumY[t - lag]);
-      if (yr < skipTop || yr >= stripH) continue;
+  // For each actual captured frame f, scatter/accumulate into candidate future hit bins k
+  for (let f = 0; f < nRaw; f++) {
+    const tau = timestamps[f];
+    const cyTau = frameCumY[f];
+    const kMin = Math.max(0, Math.ceil((tau - t0) * EVAL_FPS));
+    const kMax = Math.min(nEval - 1, Math.floor((tau + maxTravelSec - t0) * EVAL_FPS));
+    const offF = f * stripH;
+
+    for (let k = kMin; k <= kMax; k++) {
+      const yr = Math.round(cumY[k] - cyTau);
+      if (yr < skipTop) continue;
+      if (yr >= stripH) break;
       const w = rowWeights[yr];
-      const offTau = (t - lag) * stripH + yr;
-      hitSig[t] += headMap[offTau] * w;
-      bodySig[t] += cleanColor[offTau] * w;
-      wAcc[t] += w;
+      if (w <= 0) continue;
+      hitSig[k] += headMap[offF + yr] * w;
+      bodySig[k] += cleanColor[offF + yr] * w;
+      wAcc[k] += w;
     }
   }
 
-  for (let t = 0; t < nFrames; t++) {
-    if (wAcc[t] > 1.5) {
-      hitSig[t] /= wAcc[t];
-      bodySig[t] /= wAcc[t];
+  for (let k = 0; k < nEval; k++) {
+    if (wAcc[k] > 1.2) {
+      hitSig[k] /= wAcc[k];
+      bodySig[k] /= wAcc[k];
     } else {
-      hitSig[t] = 0;
-      bodySig[t] = 0;
+      hitSig[k] = 0;
+      bodySig[k] = 0;
     }
   }
 
   // 3-tap smoothing
-  const hitSmooth = new Float32Array(nFrames);
-  for (let t = 0; t < nFrames; t++) {
-    const a = t > 0 ? hitSig[t - 1] : hitSig[t];
-    const b = hitSig[t];
-    const c = t + 1 < nFrames ? hitSig[t + 1] : hitSig[t];
-    hitSmooth[t] = (a + b + c) / 3.0;
+  const hitSmooth = new Float32Array(nEval);
+  for (let k = 0; k < nEval; k++) {
+    const a = k > 0 ? hitSig[k - 1] : hitSig[k];
+    const b = hitSig[k];
+    const c = k + 1 < nEval ? hitSig[k + 1] : hitSig[k];
+    hitSmooth[k] = (a + b + c) / 3.0;
   }
 
   const sortedH = Array.from(hitSmooth).sort((a, b) => a - b);
@@ -410,16 +450,16 @@ function extractLaneNotes(rawLane, nFrames, stripH, vArr, t0, fps, pf, lane) {
   const absDev = sortedH.map((v) => Math.abs(v - noiseMed)).sort((a, b) => a - b);
   const mad = absDev[absDev.length >> 1] + 1e-4;
 
-  const minHeight = Math.max(0.17, noiseMed + 4.0 * mad);
-  const minProm = Math.max(0.09, 2.6 * mad);
-  const minDist = Math.max(3, Math.round(fps * 0.065));
+  const minHeight = Math.max(0.16, noiseMed + 3.8 * mad);
+  const minProm = Math.max(0.08, 2.4 * mad);
+  const minDist = Math.max(3, Math.round(EVAL_FPS * 0.065));
   const peaks = findPeaks1D(hitSmooth, minHeight, minProm, minDist);
 
   const validBodies = [];
-  for (let t = 0; t < nFrames; t++) if (wAcc[t] > 1.5) validBodies.push(bodySig[t]);
+  for (let k = 0; k < nEval; k++) if (wAcc[k] > 1.2) validBodies.push(bodySig[k]);
   validBodies.sort((a, b) => a - b);
   const bodyFloor = percentileSorted(validBodies, 0.25);
-  const bodyThresh = Math.max(0.22, bodyFloor + 0.20);
+  const bodyThresh = Math.max(0.20, bodyFloor + 0.18);
   const tapFrames = Math.max(2.0, arrowHRows / Math.max(0.4, medianV));
   const minHoldFrames = Math.max(5, Math.round(tapFrames * 1.9));
 
@@ -431,7 +471,7 @@ function extractLaneNotes(rawLane, nFrames, stripH, vArr, t0, fps, pf, lane) {
     if (pkI <= activeHoldUntil) continue;
 
     let subPk = pkI;
-    if (pkI >= 1 && pkI < nFrames - 1) {
+    if (pkI >= 1 && pkI < nEval - 1) {
       const yl = hitSmooth[pkI - 1];
       const yc = hitSmooth[pkI];
       const yr = hitSmooth[pkI + 1];
@@ -441,16 +481,15 @@ function extractLaneNotes(rawLane, nFrames, stripH, vArr, t0, fps, pf, lane) {
       }
     }
 
-    const vHere = Math.max(0.4, vArr[pkI] > 0.25 ? vArr[pkI] : medianV);
-    const centerOffset = -(arrowHRows * 0.15) / vHere;
-    const hitT = t0 + (subPk + centerOffset) / fps;
+    const vHere = Math.max(0.4, vPerEval[pkI] > 0.25 ? vPerEval[pkI] : medianV);
+    const centerOffset = -(arrowHRows * 0.10) / vHere;
+    const hitT = t0 + (subPk + centerOffset) / EVAL_FPS;
 
-    // Trace trailing hold body
     let endIdx = pkI;
     let gapUsed = 0;
-    for (let scanT = pkI + 1; scanT < nFrames; scanT++) {
-      if (bodySig[scanT] >= bodyThresh) {
-        endIdx = scanT;
+    for (let scanK = pkI + 1; scanK < nEval; scanK++) {
+      if (bodySig[scanK] >= bodyThresh) {
+        endIdx = scanK;
         gapUsed = 0;
       } else {
         gapUsed++;
@@ -472,7 +511,7 @@ function extractLaneNotes(rawLane, nFrames, stripH, vArr, t0, fps, pf, lane) {
         id: `tmp_${lane}_${pkI}`,
         lane,
         time_sec: Number(hitT.toFixed(4)),
-        end_sec: Number((t0 + tailFrame / fps).toFixed(4)),
+        end_sec: Number((t0 + tailFrame / EVAL_FPS).toFixed(4)),
         kind: "hold",
         confidence: Number(conf.toFixed(3)),
         source: "auto",
@@ -528,9 +567,6 @@ function alignChordsAndNumber(notes) {
   return aligned;
 }
 
-/**
- * Pass 2-3 in browser/Worker: extract ChartData for every playfield from packed scan frames.
- */
 export function extractChartsFromPacked({
   videoId,
   packedFrames,
@@ -548,18 +584,20 @@ export function extractChartsFromPacked({
     if (onProgress) {
       onProgress(i / totalPfs, `${pf.label} 시공간 궤적 및 롱노트 분석 중...`);
     }
-    const { strips, nFrames, stripH, t0, fps } = buildUniformPlayfieldStrips(
-      packedFrames,
+    const { strips, nRaw, stripH } = extractRawPlayfieldStrips(packedFrames, width, height, pf);
+    const { vPerEval, t0, nEval, segments } = estimateScrollVelocityDirect(
+      strips,
       timestamps,
-      width,
-      height,
+      nRaw,
+      stripH,
       pf
     );
-    const { vArr, segments } = estimateScrollVelocity(strips, nFrames, stripH, t0, fps, pf);
 
     const allNotes = [];
     for (let lane = 0; lane < strips.length; lane++) {
-      allNotes.push(...extractLaneNotes(strips[lane], nFrames, stripH, vArr, t0, fps, pf, lane));
+      allNotes.push(
+        ...extractLaneNotesDirect(strips[lane], timestamps, nRaw, stripH, vPerEval, t0, nEval, pf, lane)
+      );
     }
 
     charts[pf.id] = {
