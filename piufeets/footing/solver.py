@@ -600,7 +600,16 @@ def solve_footing(
                                 ):
                                     roll_refund = weights.bracket
 
-                            total = prev_cost + pc - roll_refund + hold_back_pen + hold_bracket_pen + tc
+                            # Keep an already-planted bracket stationary while one of its panels
+                            # continues holding (no need to slide the foot onto the single hold panel!)
+                            keep_bracket_refund = 0.0
+                            if n_req <= 2 and (
+                                (len(l_pan) == 2 and l_pan == prev_st.left_panels and not p_l and (set(l_pan) & hold_lanes))
+                                or (len(r_pan) == 2 and r_pan == prev_st.right_panels and not p_r and (set(r_pan) & hold_lanes))
+                            ):
+                                keep_bracket_refund = weights.bracket
+
+                            total = prev_cost + pc - roll_refund - keep_bracket_refund + hold_back_pen + hold_bracket_pen + tc
                             existing = next_layer.get(cur_st)
                             if existing is None or total < existing[0]:
                                 next_layer[cur_st] = (total, prev_st, hold_switched)
@@ -768,6 +777,39 @@ def solve_footing(
         )
         prev_valid_st = st
         prev_valid_time = event.time_sec
+
+    # Post-pass: when a foot enters a fast bracket-roll (step i single [p] -> step i+1 bracket [p, q]
+    # within <=0.14s, e.g. D21 ending P2↙ tap + P1↘ hold), plant the foot directly on [p, q] at step i
+    # so the footpad UI lands once and stays completely still instead of twitching 70ms later.
+    for i in range(len(steps) - 1):
+        cur_s = steps[i]
+        nxt_s = steps[i + 1]
+        if nxt_s.time_sec - cur_s.time_sec > 0.14:
+            continue
+        if (
+            len(cur_s.left_panels) == 1
+            and len(nxt_s.left_panels) == 2
+            and cur_s.left_panels[0] in nxt_s.left_panels
+            and not (set(nxt_s.left_panels) & set(cur_s.right_panels))
+        ):
+            cur_s.left_panels = list(nxt_s.left_panels)
+            cur_s.left_toe_lane = nxt_s.left_toe_lane
+            cur_s.left_heel_lane = nxt_s.left_heel_lane
+            if "DOUBLE_STEP" in nxt_s.tags:
+                nxt_s.tags = [t for t in nxt_s.tags if t != "DOUBLE_STEP"]
+                summary.double_step_count = max(0, summary.double_step_count - 1)
+        if (
+            len(cur_s.right_panels) == 1
+            and len(nxt_s.right_panels) == 2
+            and cur_s.right_panels[0] in nxt_s.right_panels
+            and not (set(nxt_s.right_panels) & set(cur_s.left_panels))
+        ):
+            cur_s.right_panels = list(nxt_s.right_panels)
+            cur_s.right_toe_lane = nxt_s.right_toe_lane
+            cur_s.right_heel_lane = nxt_s.right_heel_lane
+            if "DOUBLE_STEP" in nxt_s.tags:
+                nxt_s.tags = [t for t in nxt_s.tags if t != "DOUBLE_STEP"]
+                summary.double_step_count = max(0, summary.double_step_count - 1)
 
     return FootingPlan(
         playfield_id=chart.playfield_id,

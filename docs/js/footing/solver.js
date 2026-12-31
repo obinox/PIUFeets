@@ -478,7 +478,22 @@ export function solveFooting(chart, style = null, overrides = null) {
                   rPan.includes(prevSt.rightPanels[0]);
                 if (lRoll || rRoll) rollRefund = weights.bracket;
               }
-              const total = prevEntry.cost + pc - rollRefund + holdBackPen + holdBracketPen + tc;
+              let keepBracketRefund = 0;
+              if (nReq <= 2) {
+                const lKeep =
+                  lPan.length === 2 &&
+                  lPan.join(",") === prevSt.leftPanels.join(",") &&
+                  pL.length === 0 &&
+                  lPan.some((p) => holdLanes.has(p));
+                const rKeep =
+                  rPan.length === 2 &&
+                  rPan.join(",") === prevSt.rightPanels.join(",") &&
+                  pR.length === 0 &&
+                  rPan.some((p) => holdLanes.has(p));
+                if (lKeep || rKeep) keepBracketRefund = weights.bracket;
+              }
+              const total =
+                prevEntry.cost + pc - rollRefund - keepBracketRefund + holdBackPen + holdBracketPen + tc;
               const k = stateKey(curSt);
               const ex = nextLayer.get(k);
               if (!ex || total < ex.cost) {
@@ -677,6 +692,42 @@ export function solveFooting(chart, style = null, overrides = null) {
 
     prevValidSt = st;
     prevValidTime = event.time_sec;
+  }
+
+  // Post-pass: plant directly on the bracket position for fast bracket-rolls (<=0.14s)
+  // so the footpad UI lands once and stays still instead of twitching into the bracket.
+  for (let i = 0; i < steps.length - 1; i++) {
+    const curS = steps[i];
+    const nxtS = steps[i + 1];
+    if (nxtS.time_sec - curS.time_sec > 0.14) continue;
+    if (
+      curS.left_panels.length === 1 &&
+      nxtS.left_panels.length === 2 &&
+      nxtS.left_panels.includes(curS.left_panels[0]) &&
+      !nxtS.left_panels.some((p) => curS.right_panels.includes(p))
+    ) {
+      curS.left_panels = [...nxtS.left_panels];
+      curS.left_toe_lane = nxtS.left_toe_lane;
+      curS.left_heel_lane = nxtS.left_heel_lane;
+      if (nxtS.tags.includes("DOUBLE_STEP")) {
+        nxtS.tags = nxtS.tags.filter((t) => t !== "DOUBLE_STEP");
+        summary.double_step_count = Math.max(0, summary.double_step_count - 1);
+      }
+    }
+    if (
+      curS.right_panels.length === 1 &&
+      nxtS.right_panels.length === 2 &&
+      nxtS.right_panels.includes(curS.right_panels[0]) &&
+      !nxtS.right_panels.some((p) => curS.left_panels.includes(p))
+    ) {
+      curS.right_panels = [...nxtS.right_panels];
+      curS.right_toe_lane = nxtS.right_toe_lane;
+      curS.right_heel_lane = nxtS.right_heel_lane;
+      if (nxtS.tags.includes("DOUBLE_STEP")) {
+        nxtS.tags = nxtS.tags.filter((t) => t !== "DOUBLE_STEP");
+        summary.double_step_count = Math.max(0, summary.double_step_count - 1);
+      }
+    }
   }
 
   return { playfield_id: chart.playfield_id, style: resolvedStyle, steps, summary };
