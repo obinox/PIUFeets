@@ -27,7 +27,13 @@ def main() -> None:
 
         threading.Thread(target=_open, daemon=True).start()
 
-    uvicorn.run(create_app(), host=args.host, port=args.port, log_level="info")
+    uvicorn.run(
+        create_app(),
+        host=args.host,
+        port=args.port,
+        log_level="info",
+        timeout_graceful_shutdown=2,
+    )
 
 
 if __name__ == "__main__":
