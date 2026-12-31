@@ -249,6 +249,8 @@ def _transition_cost(
     pressed_L: tuple[int, ...],
     pressed_R: tuple[int, ...],
     dt: float,
+    dt_avail_L: float,
+    dt_avail_R: float,
     weights: StyleWeights,
     hold_switched: bool,
     footswitched: bool,
@@ -257,11 +259,35 @@ def _transition_cost(
     speed_factor = min(2.2, 0.32 / safe_dt)
     cost = 0.0
 
-    # 1. Double-step penalty
+    # 1. Physiological non-linear double-step & same-panel jack penalty
+    #    - Fast streams (dt <= 0.15s): steep penalty enforces strict L/R alternation & twists/spins.
+    #    - Same-panel jack (dt >= 0.18s): cheap & natural (tap the panel your foot is already on).
+    #    - Diff-panel double-step: strong through 8th-note spins (dt <= 0.22s), relaxes on pauses.
     if cur.last_moved in ("L", "R") and cur.last_moved == prev.last_moved:
-        cost += weights.double_step * speed_factor
+        is_same_panel_jack = (
+            (cur.last_moved == "L" and cur.left_panels == prev.left_panels)
+            or (cur.last_moved == "R" and cur.right_panels == prev.right_panels)
+        )
+        if is_same_panel_jack:
+            if safe_dt <= 0.15:
+                ds_mult = min(2.4, 0.28 / safe_dt)
+            else:
+                ds_mult = 0.35 * ((0.18 / safe_dt) ** 2.4)
+        else:
+            if safe_dt <= 0.22:
+                ds_mult = min(2.4, 0.30 / safe_dt)
+            else:
+                ds_mult = (0.215 / safe_dt) ** 2.6
+            # If the OTHER foot is currently pinned on an active hold (or just released <0.15s ago),
+            # continuing with the free foot is natural PIU technique rather than a forced double-step.
+            dt_other = dt_avail_R if cur.last_moved == "L" else dt_avail_L
+            if dt_other <= 0.045:
+                ds_mult *= 0.12
+            elif dt_other < 0.15 and safe_dt >= 0.16:
+                ds_mult *= 0.30
+        cost += weights.double_step * ds_mult
 
-    # 2. Foot travel distance / speed
+    # 2. Foot travel distance / speed using actual post-hold available travel time per foot
     prev_l = foot_centroid(prev.left_panels)
     prev_r = foot_centroid(prev.right_panels)
     cur_l = foot_centroid(cur.left_panels)
@@ -269,10 +295,12 @@ def _transition_cost(
 
     if pressed_L:
         dist_l = math.hypot(cur_l[0] - prev_l[0], cur_l[1] - prev_l[1])
-        cost += dist_l * weights.move_speed * (0.45 + 0.55 * speed_factor)
+        sf_l = min(3.8, 0.32 / max(0.04, dt_avail_L))
+        cost += dist_l * weights.move_speed * (0.45 + 0.55 * sf_l)
     if pressed_R:
         dist_r = math.hypot(cur_r[0] - prev_r[0], cur_r[1] - prev_r[1])
-        cost += dist_r * weights.move_speed * (0.45 + 0.55 * speed_factor)
+        sf_r = min(3.8, 0.32 / max(0.04, dt_avail_R))
+        cost += dist_r * weights.move_speed * (0.45 + 0.55 * sf_r)
 
     # 3. Front-crossover vs back-crossover asymmetry when moving foot swings past pivot
     if pressed_L and not pressed_R:
@@ -306,7 +334,7 @@ def _transition_cost(
 
     # 5. Footswitch & hold-switch penalties
     if footswitched:
-        cost += 1.4 * (0.5 + 0.5 * speed_factor)
+        cost += 3.0 * (0.5 + 0.5 * speed_factor)
     if hold_switched:
         cost += 35.0
 
@@ -439,8 +467,19 @@ def solve_footing(
         prev_layer = dp_layers[last_valid_layer_idx]
         prev_event = events[last_valid_layer_idx]
         dt = event.time_sec - prev_event.time_sec
+        # Track when any hold on each lane ended at/after prev_event so a just-released foot
+        # uses its true post-release travel time (event.time_sec - hold_end_sec).
+        prev_hold_ends: dict[int, float] = {}
+        for hn in prev_event.pressed_notes:
+            if hn.kind == "hold" and hn.end_sec is not None:
+                prev_hold_ends[hn.lane] = max(prev_hold_ends.get(hn.lane, 0.0), hn.end_sec)
+        for hn in prev_event.active_hold_notes:
+            if hn.end_sec is not None:
+                prev_hold_ends[hn.lane] = max(prev_hold_ends.get(hn.lane, 0.0), hn.end_sec)
+
         pressed_lanes = {n.lane for n in event.pressed_notes}
         hold_lanes = {n.lane for n in event.active_hold_notes}
+        has_hold_step = bool(hold_lanes) or any(n.kind == "hold" for n in event.pressed_notes)
         n_req = len(pressed_lanes | hold_lanes)
 
         next_layer: dict[_DPState, tuple[float, _DPState | None, bool]] = {}
@@ -474,6 +513,15 @@ def solve_footing(
                         footswitched = fs_l or fs_r
 
                         for facing, pc in _valid_facings_for(l_pan, r_pan, n_req):
+                            # Standing backwards (>=135°) while holding a long note is awkward in PIU
+                            hold_back_pen = 5.5 if (has_hold_step and abs(facing) >= 135) else 0.0
+                            # Avoid adding an unnecessary tap bracket onto a foot that is already pinned on a hold
+                            hold_bracket_pen = 0.0
+                            if n_req <= 2 and hold_lanes:
+                                if (len(l_pan) == 2 and (set(l_pan) & hold_lanes)) or (
+                                    len(r_pan) == 2 and (set(r_pan) & hold_lanes)
+                                ):
+                                    hold_bracket_pen = weights.bracket * 0.9
                             delta = shortest_angle_diff(prev_st.facing, facing)
                             if delta > 0:
                                 next_rot_dir = 1
@@ -489,17 +537,25 @@ def solve_footing(
                                 last_moved=moved,
                                 rot_dir=next_rot_dir,
                             )
+                            # Compute true post-hold available travel time for L and R
+                            rel_l = max((prev_hold_ends.get(p, prev_event.time_sec) for p in prev_st.left_panels), default=prev_event.time_sec)
+                            rel_r = max((prev_hold_ends.get(p, prev_event.time_sec) for p in prev_st.right_panels), default=prev_event.time_sec)
+                            dt_avail_l = max(0.04, event.time_sec - min(event.time_sec, rel_l))
+                            dt_avail_r = max(0.04, event.time_sec - min(event.time_sec, rel_r))
+
                             tc = _transition_cost(
                                 prev_st,
                                 cur_st,
                                 p_l,
                                 p_r,
                                 dt,
+                                dt_avail_l,
+                                dt_avail_r,
                                 weights,
                                 hold_switched,
                                 footswitched,
                             )
-                            total = prev_cost + pc + tc
+                            total = prev_cost + pc + hold_back_pen + hold_bracket_pen + tc
                             existing = next_layer.get(cur_st)
                             if existing is None or total < existing[0]:
                                 next_layer[cur_st] = (total, prev_st, hold_switched)

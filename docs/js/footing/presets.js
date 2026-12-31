@@ -2,7 +2,7 @@ export const PRESET_WEIGHTS = {
   standard: {
     double_step: 12.5,
     twist: 1.1,
-    back_twist: 4.2,
+    back_twist: 9.5,
     spin_bonus: 0.65,
     bracket: 8.5,
     move_speed: 1.35,
