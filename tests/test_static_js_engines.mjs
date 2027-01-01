@@ -753,5 +753,30 @@ test("JS footing solver: fast single-to-chord brackets with free foot while rela
   assert.deepEqual(rl.left_panels, [1]);
   assert.deepEqual(rl.right_panels, [2]);
   assert.ok(!rl.tags.includes("BRACKET"));
+
+  // Re:End S21 39.4..40.3s bracket trill: BOTH -> single fast relocation keeps clean L / R separation
+  const trillPlan = solveFooting(
+    makeChart(
+      [
+        [1, 1.000],
+        [2, 1.146], [3, 1.146],
+        [0, 1.232],
+        [2, 1.354], [3, 1.354],
+        [1, 1.418],
+        [2, 1.564], [3, 1.564],
+        [0, 1.650],
+        [2, 1.772], [3, 1.772],
+        [1, 1.839],
+      ],
+      "single"
+    ),
+    { preset: "standard" }
+  );
+  assert.equal(trillPlan.summary.double_step_count, 0);
+  for (const idx of [1, 3, 5, 7]) {
+    const st = trillPlan.steps[idx];
+    assert.deepEqual(st.right_panels, [2, 3]);
+    assert.ok(st.tags.includes("BRACKET"));
+  }
 });
 

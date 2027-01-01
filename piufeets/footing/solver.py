@@ -343,16 +343,20 @@ def _transition_cost(
             rec = 0.25 + 0.75 * ((dt_other - 0.045) / 0.205)
             ds_mult *= rec
         cost += weights.double_step * ds_mult
-    elif prev.last_moved in ("L", "R") and cur.last_moved == "BOTH" and safe_dt < 0.18:
-        # Fast single-step -> 2-foot jump where the just-used foot must relocate
-        # to a different panel (e.g. 1:L -> 7:L+5:R in 49ms): prefer bracketing
-        # the chord with the free foot (1:L, 75:R) when possible.
+    elif (
+        (prev.last_moved in ("L", "R") and cur.last_moved == "BOTH")
+        or (prev.last_moved == "BOTH" and cur.last_moved in ("L", "R"))
+    ) and safe_dt < 0.18:
+        # Fast single <-> 2-foot jump where the repeated foot must relocate
+        # to a different panel (e.g. 1:L -> 7:L+5:R in 49ms, or 5:L+9:R -> 1:L in 86ms):
+        # prefer bracketing the chord with the free foot when possible.
+        repeated = prev.last_moved if prev.last_moved in ("L", "R") else cur.last_moved
         relocated = (
-            (prev.last_moved == "L" and cur.left_panels != prev.left_panels)
-            or (prev.last_moved == "R" and cur.right_panels != prev.right_panels)
+            (repeated == "L" and cur.left_panels != prev.left_panels)
+            or (repeated == "R" and cur.right_panels != prev.right_panels)
         )
         if relocated:
-            dt_other = dt_avail_R if prev.last_moved == "L" else dt_avail_L
+            dt_other = dt_avail_R if repeated == "L" else dt_avail_L
             if dt_other > 0.045:
                 jump_ds = min(1.4, 0.70 * ((0.11 / safe_dt) ** 2.2))
                 cost += weights.double_step * jump_ds

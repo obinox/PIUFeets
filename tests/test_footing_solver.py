@@ -257,3 +257,25 @@ def test_fast_single_to_chord_brackets_with_free_foot() -> None:
     assert rl.left_panels == [1]
     assert rl.right_panels == [2]
     assert "BRACKET" not in rl.tags
+
+    # Re:End S21 39.4..40.3s bracket trill: BOTH -> single fast relocation keeps clean L / R separation
+    trill_chart = _make_chart(
+        [
+            (1, 1.000),
+            (2, 1.146), (3, 1.146),
+            (0, 1.232),
+            (2, 1.354), (3, 1.354),
+            (1, 1.418),
+            (2, 1.564), (3, 1.564),
+            (0, 1.650),
+            (2, 1.772), (3, 1.772),
+            (1, 1.839),
+        ],
+        "single",
+    )
+    trill_plan = solve_footing(trill_chart, StyleConfig(preset="standard"))
+    assert trill_plan.summary.double_step_count == 0
+    for idx in (1, 3, 5, 7):
+        st = trill_plan.steps[idx]
+        assert st.right_panels == [2, 3], f"step {idx}: {st}"
+        assert "BRACKET" in st.tags
