@@ -16,6 +16,7 @@ import { TimelineRenderer } from "./timeline.js";
 import { scanLocalMp4InBrowser, scanYouTubeViaTabCapture } from "./vision/scanner.js";
 import { YouTubeController, extractYouTubeId, parseDifficultyHints } from "./youtube.js";
 
+const PAGE_MODE = document.body.dataset.page === "youtube" ? "youtube" : "local";
 const $ = (id) => document.getElementById(id);
 
 const els = {
@@ -103,10 +104,33 @@ worker.onmessage = (ev) => {
   }
 };
 
-function callWorker(type, payload, { transfer = [], onProgress = null } = {}) {
+function callWorker(type, payload, { transfer = [], onProgress = null, signal = null } = {}) {
   return new Promise((resolve, reject) => {
     const id = workerReqId++;
-    workerPending.set(id, { resolve, reject, onProgress });
+    const onAbort = () => {
+      worker.postMessage({ id, type: "cancel" });
+    };
+    if (signal) {
+      if (signal.aborted) {
+        reject(new Error("스캔이 취소되었습니다."));
+        return;
+      }
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+    const cleanup = () => {
+      if (signal) signal.removeEventListener("abort", onAbort);
+    };
+    workerPending.set(id, {
+      resolve: (val) => {
+        cleanup();
+        resolve(val);
+      },
+      reject: (err) => {
+        cleanup();
+        reject(err);
+      },
+      onProgress,
+    });
     worker.postMessage({ id, type, payload }, transfer);
   });
 }
@@ -148,9 +172,12 @@ const state = {
   },
 };
 
-const yt = new YouTubeController("yt-mount", {
-  onStateChange: () => syncPlayButtonUI(),
-});
+const yt =
+  PAGE_MODE === "youtube"
+    ? new YouTubeController("yt-player-slot", {
+        onStateChange: () => syncPlayButtonUI(),
+      })
+    : null;
 
 const overlay = new OverlayRenderer(els.overlayCanvas);
 const minimap = new MinimapRenderer(els.minimapCanvas);
@@ -177,41 +204,43 @@ fitPlayerFrame16x9();
 
 // Unified media transport abstraction (YouTube IFrame vs Local <video>)
 function isMediaPaused() {
-  if (state.sourceType === "youtube") return !yt.isPlaying;
-  if (state.sourceType === "local") return els.localVideo.paused;
+  if (state.sourceType === "youtube" && yt) return !yt.isPlaying;
+  if (state.sourceType === "local" && els.localVideo) return els.localVideo.paused;
   return true;
 }
 
 function getMediaTime() {
-  if (state.sourceType === "youtube") return yt.getSmoothTime();
-  if (state.sourceType === "local") return els.localVideo.currentTime || 0;
+  if (state.sourceType === "youtube" && yt) return yt.getSmoothTime();
+  if (state.sourceType === "local" && els.localVideo) return els.localVideo.currentTime || 0;
   return 0;
 }
 
 function getMediaDuration() {
-  if (state.sourceType === "youtube") return yt.getDuration() || state.durationSec || 0;
-  if (state.sourceType === "local") return els.localVideo.duration || state.durationSec || 0;
+  if (state.sourceType === "youtube" && yt) return yt.getDuration() || state.durationSec || 0;
+  if (state.sourceType === "local" && els.localVideo) return els.localVideo.duration || state.durationSec || 0;
   return 0;
 }
 
 function playMedia() {
-  if (state.sourceType === "youtube") yt.play();
-  else if (state.sourceType === "local") els.localVideo.play();
+  if (state.sourceType === "youtube" && yt) yt.play();
+  else if (state.sourceType === "local" && els.localVideo) els.localVideo.play();
 }
 
 function pauseMedia() {
-  if (state.sourceType === "youtube") yt.pause();
-  else if (state.sourceType === "local") els.localVideo.pause();
+  if (state.sourceType === "youtube" && yt) yt.pause();
+  else if (state.sourceType === "local" && els.localVideo) els.localVideo.pause();
 }
 
 function seekMedia(sec) {
-  if (state.sourceType === "youtube") yt.seekTo(sec);
-  else if (state.sourceType === "local") els.localVideo.currentTime = Math.max(0, sec);
+  if (state.sourceType === "youtube" && yt) yt.seekTo(sec);
+  else if (state.sourceType === "local" && els.localVideo) {
+    els.localVideo.currentTime = Math.max(0, sec);
+  }
 }
 
 function setMediaRate(rate) {
-  if (state.sourceType === "youtube") yt.setPlaybackRate(rate);
-  else if (state.sourceType === "local") els.localVideo.playbackRate = rate;
+  if (state.sourceType === "youtube" && yt) yt.setPlaybackRate(rate);
+  else if (state.sourceType === "local" && els.localVideo) els.localVideo.playbackRate = rate;
 }
 
 function togglePlay() {
@@ -225,8 +254,8 @@ function syncPlayButtonUI() {
   els.playBtn.textContent = paused ? "재생" : "정지";
 }
 
-els.localVideo.addEventListener("play", syncPlayButtonUI);
-els.localVideo.addEventListener("pause", syncPlayButtonUI);
+els.localVideo?.addEventListener("play", syncPlayButtonUI);
+els.localVideo?.addEventListener("pause", syncPlayButtonUI);
 
 function formatTime(sec) {
   if (!Number.isFinite(sec) || sec < 0) return "00:00.000";
@@ -235,14 +264,22 @@ function formatTime(sec) {
   return `${String(m).padStart(2, "0")}:${s.toFixed(3).padStart(6, "0")}`;
 }
 
-function setStatus(message, progress = null, isError = false) {
+let statusHideTimer = null;
+
+function setStatus(message, progress = null, isError = false, autoHideMs = 0) {
+  if (statusHideTimer) {
+    clearTimeout(statusHideTimer);
+    statusHideTimer = null;
+  }
   if (!message) {
     els.statusStrip.classList.add("hidden");
+    els.statusStrip.classList.remove("dismissible");
     els.jobBar.classList.add("hidden");
     return;
   }
   els.statusStrip.classList.remove("hidden");
   els.statusStrip.classList.toggle("error", isError);
+  els.statusStrip.classList.toggle("dismissible", progress === null);
   els.statusText.textContent = message;
   if (progress !== null) {
     els.jobBar.classList.remove("hidden");
@@ -252,8 +289,15 @@ function setStatus(message, progress = null, isError = false) {
   } else {
     els.jobBar.classList.add("hidden");
     els.statusPct.textContent = "";
+    if (!isError && autoHideMs > 0) {
+      statusHideTimer = setTimeout(() => setStatus(""), autoHideMs);
+    }
   }
 }
+
+els.statusStrip.addEventListener("click", () => {
+  if (els.jobBar.classList.contains("hidden")) setStatus("");
+});
 
 function enablePlaybackControls(enabled) {
   for (const btn of [
@@ -364,7 +408,7 @@ function applyAnalysisResult({ layout, charts, footings }) {
     toggleCalibration(true);
   } else {
     const totalNotes = Object.values(charts).reduce((s, c) => s + c.notes.length, 0);
-    setStatus(`분석 완료 (${layout.layout_type} · ${totalNotes}노트 추출)`, null, false);
+    setStatus(`분석 완료 (${layout.layout_type} · ${totalNotes}노트 추출)`, null, false, 3000);
   }
 }
 
@@ -395,8 +439,43 @@ async function runWorkerOnScan(scanData, difficultyHints) {
   await persistCurrentChartToFolder();
 }
 
+async function scanAndAnalyzeLocalFile(file, difficultyHints, signal) {
+  try {
+    const res = await callWorker(
+      "analyze_local_mp4",
+      {
+        file,
+        videoId: state.videoId,
+        durationSec: state.durationSec,
+        difficultyHints,
+        style: state.style,
+      },
+      {
+        signal,
+        onProgress: (p, msg) => setStatus(msg, p, false),
+      }
+    );
+    applyAnalysisResult(res);
+    await persistCurrentChartToFolder();
+  } catch (err) {
+    const msg = err?.message || "";
+    if (signal?.aborted || msg.includes("취소")) throw err;
+    if (!msg.startsWith("WEBCODECS_UNSUPPORTED")) throw err;
+
+    console.info("WebCodecs fallback to <video> scan:", msg);
+    const scanData = await scanLocalMp4InBrowser({
+      videoEl: els.localVideo,
+      scanRate: 4.0,
+      signal,
+      onProgress: (p, m) => setStatus(m, 0.04 + 0.68 * p, false),
+    });
+    await runWorkerOnScan(scanData, difficultyHints);
+  }
+}
+
 // --- Local Folder Storage (File System Access API, JSON written directly into folder) ---
 function renderFolderSelect(selectedKey = "") {
+  if (!els.folderSelect) return;
   els.folderSelect.innerHTML = "";
   if (!state.folderEntries.length) {
     els.folderSelect.classList.add("hidden");
@@ -411,41 +490,50 @@ function renderFolderSelect(selectedKey = "") {
     const opt = document.createElement("option");
     opt.value = entry.key;
     const mark = entry.hasChart ? "✓" : "○";
-    const src = entry.sourceType === "youtube" ? " [YT]" : "";
-    opt.textContent = `${mark} ${entry.title}${src}`;
+    const displayTitle = (entry.title || "").replace(/^\s*\[[^\]]+\]\s*/, "");
+    opt.textContent = `${mark} ${displayTitle}`;
+    opt.title = entry.title || displayTitle;
     els.folderSelect.appendChild(opt);
   }
   els.folderSelect.value = selectedKey;
   els.folderSelect.classList.remove("hidden");
 }
 
-async function activateFolderHandle(dirHandle, writable = true) {
+async function activateFolderHandle(dirHandle, writable = true, { silent = false } = {}) {
   state.folderHandle = dirHandle;
   state.pendingFolderHandle = null;
   state.folderWritable = writable;
-  state.folderEntries = await scanLocalFolder(dirHandle);
+  state.folderEntries = await scanLocalFolder(dirHandle, { localOnly: true });
   const analyzedCnt = state.folderEntries.filter((e) => e.hasChart).length;
   els.folderBtn.textContent = `폴더: ${dirHandle.name}`;
   els.folderBtn.classList.add("connected");
   renderFolderSelect(state.activeFolderEntry?.key || "");
-  setStatus(
-    `로컬 폴더 연결됨 (${dirHandle.name} · 총 ${state.folderEntries.length}곡, 채보 ${analyzedCnt}곡)`,
-    null,
-    false
-  );
+  if (!silent) {
+    setStatus(
+      `로컬 폴더 연결됨 (${dirHandle.name} · 총 ${state.folderEntries.length}곡, 채보 ${analyzedCnt}곡)`,
+      null,
+      false,
+      2500
+    );
+  }
 }
 
 async function persistCurrentChartToFolder() {
-  if (!state.folderHandle || !state.layout || !state.charts) return;
+  if (
+    PAGE_MODE !== "local" ||
+    !state.folderHandle ||
+    !state.activeFolderEntry ||
+    !state.layout ||
+    !state.charts
+  ) {
+    return;
+  }
   try {
     const meta = {
       video_id: state.videoId,
       title: state.title || state.videoId,
-      source_url:
-        state.sourceType === "youtube" && state.videoId
-          ? `https://www.youtube.com/watch?v=${state.videoId}`
-          : null,
-      source_type: state.sourceType === "youtube" ? "youtube" : "local",
+      source_url: null,
+      source_type: "local",
       duration_sec: state.durationSec || 0,
       fps: state.layout.fps || 60,
       width: state.layout.width || 1280,
@@ -457,9 +545,8 @@ async function persistCurrentChartToFolder() {
       charts: state.charts,
     });
     if (saved) {
-      const prevKey =
-        state.activeFolderEntry?.key || `dir:${meta.video_id}`;
-      state.folderEntries = await scanLocalFolder(state.folderHandle);
+      const prevKey = state.activeFolderEntry.key;
+      state.folderEntries = await scanLocalFolder(state.folderHandle, { localOnly: true });
       state.activeFolderEntry =
         state.folderEntries.find((e) => e.key === prevKey) || state.activeFolderEntry;
       renderFolderSelect(state.activeFolderEntry?.key || "");
@@ -491,30 +578,21 @@ async function openFolderEntry(entry) {
     setStatus("로컬 폴더에서 영상/채보 불러오는 중...", null, false);
     const { videoFile, meta, layout, charts } = await loadFolderEntry(entry);
     if (meta?.title) state.title = meta.title;
-
-    if (videoFile) {
-      state.sourceType = "local";
-      state.localObjectUrl = URL.createObjectURL(videoFile);
-      els.emptyState.classList.add("hidden");
-      els.ytMount.classList.add("hidden");
-      els.localVideo.classList.remove("hidden");
-      els.scanBtn.disabled = true;
-      els.localVideo.src = state.localObjectUrl;
-
-      await new Promise((resolve, reject) => {
-        els.localVideo.onloadedmetadata = () => resolve();
-        els.localVideo.onerror = () => reject(new Error("로컬 영상 파일을 열 수 없습니다."));
-      });
-      state.durationSec = els.localVideo.duration || meta?.duration_sec || 0;
-    } else {
-      state.sourceType = "youtube";
-      els.emptyState.classList.add("hidden");
-      els.localVideo.classList.add("hidden");
-      els.ytMount.classList.remove("hidden");
-      await yt.load(entry.videoId);
-      state.durationSec = yt.getDuration() || meta?.duration_sec || 0;
-      els.scanBtn.disabled = false;
+    if (!videoFile) {
+      throw new Error("로컬 영상 파일을 찾을 수 없습니다.");
     }
+
+    state.sourceType = "local";
+    state.localObjectUrl = URL.createObjectURL(videoFile);
+    els.emptyState.classList.add("hidden");
+    els.localVideo.classList.remove("hidden");
+    els.localVideo.src = state.localObjectUrl;
+
+    await new Promise((resolve, reject) => {
+      els.localVideo.onloadedmetadata = () => resolve();
+      els.localVideo.onerror = () => reject(new Error("로컬 영상 파일을 열 수 없습니다."));
+    });
+    state.durationSec = els.localVideo.duration || meta?.duration_sec || 0;
 
     if (layout && charts && Object.keys(charts).length > 0) {
       const footings = {};
@@ -529,98 +607,39 @@ async function openFolderEntry(entry) {
         footings[pf.id] = footing;
       }
       applyAnalysisResult({ layout, charts, footings });
-      setStatus(`로컬 폴더 채보 로드 완료 (${state.title})`, null, false);
+      setStatus(`로컬 폴더 채보 로드 완료 (${state.title})`, null, false, 2500);
       return;
     }
 
-    // No saved chart JSON yet for this local MP4 -> scan in browser at 4x and save JSON into folder!
-    if (videoFile) {
-      state.isScanning = true;
-      state.scanAbort = new AbortController();
-      els.cancelScanBtn.classList.remove("hidden");
-      els.loadYtBtn.disabled = true;
-      els.uploadBtn.disabled = true;
-      els.folderBtn.disabled = true;
-      try {
-        const scanData = await scanLocalMp4InBrowser({
-          videoEl: els.localVideo,
-          scanRate: 4.0,
-          signal: state.scanAbort.signal,
-          onProgress: (p, msg) => setStatus(msg, 0.04 + 0.68 * p, false),
-        });
-        const hints = parseDifficultyHints(state.title);
-        await runWorkerOnScan(scanData, hints);
-      } finally {
-        state.isScanning = false;
-        state.scanAbort = null;
-        els.cancelScanBtn.classList.add("hidden");
-        els.loadYtBtn.disabled = false;
-        els.uploadBtn.disabled = false;
-        els.folderBtn.disabled = false;
-        syncPlayButtonUI();
-      }
+    // No saved chart JSON yet for this local MP4 -> fast WebCodecs worker decode (fallback: 4x <video>)
+    state.isScanning = true;
+    state.scanAbort = new AbortController();
+    els.cancelScanBtn.classList.remove("hidden");
+    els.uploadBtn.disabled = true;
+    els.folderBtn.disabled = true;
+    try {
+      const hints = parseDifficultyHints(state.title);
+      await scanAndAnalyzeLocalFile(videoFile, hints, state.scanAbort.signal);
+    } finally {
+      state.isScanning = false;
+      state.scanAbort = null;
+      els.cancelScanBtn.classList.add("hidden");
+      els.uploadBtn.disabled = false;
+      els.folderBtn.disabled = false;
+      syncPlayButtonUI();
     }
   } catch (err) {
     setStatus(err.message || "로컬 폴더 항목을 열지 못했습니다.", null, true);
   }
 }
 
-els.folderBtn.addEventListener("click", async (e) => {
-  if (state.isScanning) return;
-  if (!supportsDirectoryPicker()) {
-    els.folderInput.click();
-    return;
-  }
-  try {
-    // One-click reconnect if we have a remembered handle awaiting permission (Shift+click picks new folder)
-    if (state.pendingFolderHandle && !e.shiftKey) {
-      const ok = await requestFolderPermission(state.pendingFolderHandle, true);
-      if (ok) {
-        await activateFolderHandle(state.pendingFolderHandle, true);
-        return;
-      }
-    }
-    const { handle, writable } = await pickLocalFolder();
-    await activateFolderHandle(handle, writable);
-  } catch (err) {
-    if (err?.name !== "AbortError") {
-      setStatus(err.message || "로컬 폴더 연결에 실패했습니다.", null, true);
-    }
-  }
-});
-
-els.folderInput.addEventListener("change", async () => {
-  const files = els.folderInput.files;
-  if (!files || !files.length) return;
-  try {
-    state.folderHandle = null;
-    state.folderWritable = false;
-    state.folderEntries = await scanFileListFallback(files);
-    els.folderBtn.textContent = `폴더 (${state.folderEntries.length})`;
-    els.folderBtn.classList.add("connected");
-    renderFolderSelect("");
-    setStatus(`폴더 연결됨 (읽기 전용 · ${state.folderEntries.length}곡)`, null, false);
-  } catch (err) {
-    setStatus(err.message || "폴더를 읽지 못했습니다.", null, true);
-  } finally {
-    els.folderInput.value = "";
-  }
-});
-
-els.folderSelect.addEventListener("change", () => {
-  const key = els.folderSelect.value;
-  if (!key) return;
-  const entry = state.folderEntries.find((e) => e.key === key);
-  if (entry) openFolderEntry(entry);
-});
-
 async function initSavedFolder() {
-  if (!supportsDirectoryPicker()) return;
+  if (PAGE_MODE !== "local" || !supportsDirectoryPicker()) return;
   const saved = await loadSavedDirHandle();
   if (!saved) return;
   const perm = await queryFolderPermission(saved, true);
   if (perm === "granted") {
-    await activateFolderHandle(saved, true);
+    await activateFolderHandle(saved, true, { silent: true });
   } else {
     state.pendingFolderHandle = saved;
     els.folderBtn.textContent = `재연결: ${saved.name}`;
@@ -628,31 +647,70 @@ async function initSavedFolder() {
   }
 }
 
-// --- Load YouTube URL ---
-els.urlForm.addEventListener("submit", async (e) => {
-  e.preventDefault();
-  const raw = els.urlInput.value.trim();
-  if (!raw) return;
-  try {
-    const videoId = extractYouTubeId(raw);
-    // If this YouTube video already has saved chart JSONs in the connected local folder, load directly!
-    const existing = state.folderEntries.find(
-      (ent) => ent.videoId === videoId && ent.hasChart
-    );
-    if (existing) {
-      els.folderSelect.value = existing.key;
-      await openFolderEntry(existing);
+if (PAGE_MODE === "local") {
+  els.folderBtn.addEventListener("click", async (e) => {
+    if (state.isScanning) return;
+    if (!supportsDirectoryPicker()) {
+      els.folderInput.click();
       return;
     }
+    try {
+      // One-click reconnect if we have a remembered handle awaiting permission (Shift+click picks new folder)
+      if (state.pendingFolderHandle && !e.shiftKey) {
+        const ok = await requestFolderPermission(state.pendingFolderHandle, true);
+        if (ok) {
+          await activateFolderHandle(state.pendingFolderHandle, true);
+          return;
+        }
+      }
+      const { handle, writable } = await pickLocalFolder();
+      await activateFolderHandle(handle, writable);
+    } catch (err) {
+      if (err?.name !== "AbortError") {
+        setStatus(err.message || "로컬 폴더 연결에 실패했습니다.", null, true);
+      }
+    }
+  });
+
+  els.folderInput.addEventListener("change", async () => {
+    const files = els.folderInput.files;
+    if (!files || !files.length) return;
+    try {
+      state.folderHandle = null;
+      state.folderWritable = false;
+      state.folderEntries = await scanFileListFallback(files, { localOnly: true });
+      els.folderBtn.textContent = `폴더 (${state.folderEntries.length})`;
+      els.folderBtn.classList.add("connected");
+      renderFolderSelect("");
+      setStatus(`폴더 연결됨 (읽기 전용 · ${state.folderEntries.length}곡)`, null, false, 2500);
+    } catch (err) {
+      setStatus(err.message || "폴더를 읽지 못했습니다.", null, true);
+    } finally {
+      els.folderInput.value = "";
+    }
+  });
+
+  els.folderSelect.addEventListener("change", () => {
+    const key = els.folderSelect.value;
+    if (!key) return;
+    const entry = state.folderEntries.find((e) => e.key === key);
+    if (entry) openFolderEntry(entry);
+  });
+
+  // --- Local MP4 Direct Browser Scan ---
+  els.uploadBtn.addEventListener("click", () => els.fileInput.click());
+  els.fileInput.addEventListener("change", async () => {
+    const file = els.fileInput.files?.[0];
+    if (!file) return;
+    els.fileInput.value = "";
 
     pauseMedia();
-    if (state.localObjectUrl) {
-      URL.revokeObjectURL(state.localObjectUrl);
-      state.localObjectUrl = null;
-    }
+    if (state.localObjectUrl) URL.revokeObjectURL(state.localObjectUrl);
+    state.localObjectUrl = URL.createObjectURL(file);
     state.activeFolderEntry = null;
-    state.sourceType = "youtube";
-    state.videoId = videoId;
+    state.sourceType = "local";
+    state.videoId = `local_${Date.now().toString(36)}`;
+    state.title = file.name;
     state.layout = null;
     state.charts = {};
     state.footings = {};
@@ -661,130 +719,119 @@ els.urlForm.addEventListener("submit", async (e) => {
     state.loopB = null;
 
     els.emptyState.classList.add("hidden");
-    els.localVideo.classList.add("hidden");
-    els.ytMount.classList.remove("hidden");
-    els.pfSwitcher.classList.add("hidden");
-    els.calibrateBtn.disabled = true;
+    els.localVideo.classList.remove("hidden");
+    els.localVideo.src = state.localObjectUrl;
 
-    setStatus("유튜브 플레이어 불러오는 중...", null, false);
-    await yt.load(videoId);
-    state.title = yt.getTitle();
-    state.durationSec = yt.getDuration();
-    els.scanBtn.disabled = false;
-    enablePlaybackControls(true);
-    setStatus("영상 준비 완료 — 상단 '스캔' 버튼을 눌러 현재 탭 공유를 허용하면 분석이 시작됩니다.", null, false);
-  } catch (err) {
-    setStatus(err.message, null, true);
-  }
-});
-
-// --- 2x Tab-Capture YouTube Scan ---
-els.scanBtn.addEventListener("click", async () => {
-  if (state.sourceType !== "youtube" || state.isScanning) return;
-  state.isScanning = true;
-  state.scanAbort = new AbortController();
-  els.scanBtn.classList.add("hidden");
-  els.cancelScanBtn.classList.remove("hidden");
-  els.loadYtBtn.disabled = true;
-  els.uploadBtn.disabled = true;
-  els.scanBlocker.classList.remove("hidden");
-  setStatus("브라우저 상단 팝업에서 '현재 탭' 공유를 허용해 주세요...", 0.02, false);
-
-  try {
-    const scanRate = Number(els.scanRateSelect.value || 1);
-    const scanData = await scanYouTubeViaTabCapture({
-      yt,
-      playerBoxEl: els.playerFrame,
-      scanRate,
-      signal: state.scanAbort.signal,
-      onProgress: (p, msg) => setStatus(msg, 0.04 + 0.68 * p, false),
+    await new Promise((resolve, reject) => {
+      els.localVideo.onloadedmetadata = () => resolve();
+      els.localVideo.onerror = () => reject(new Error("MP4 파일을 열 수 없습니다."));
+    }).catch((err) => {
+      setStatus(err.message, null, true);
+      return;
     });
-    state.title = yt.getTitle() || state.title;
-    state.durationSec = scanData.durationSec;
-    const hints = parseDifficultyHints(state.title);
-    await runWorkerOnScan(scanData, hints);
-  } catch (err) {
-    setStatus(err.message || "스캔에 실패했습니다.", null, true);
-    yt.pause();
-    yt.setPlaybackRate(1.0);
-    yt.unMute();
-  } finally {
-    state.isScanning = false;
-    state.scanAbort = null;
-    els.scanBtn.classList.remove("hidden");
-    els.cancelScanBtn.classList.add("hidden");
-    els.loadYtBtn.disabled = false;
-    els.uploadBtn.disabled = false;
-    els.scanBlocker.classList.add("hidden");
-    syncPlayButtonUI();
-  }
-});
 
-els.cancelScanBtn.addEventListener("click", () => {
-  if (state.scanAbort) state.scanAbort.abort();
-});
+    state.durationSec = els.localVideo.duration || 0;
+    state.isScanning = true;
+    state.scanAbort = new AbortController();
+    els.cancelScanBtn.classList.remove("hidden");
+    els.uploadBtn.disabled = true;
+    els.folderBtn.disabled = true;
 
-// --- Local MP4 Direct Browser Scan ---
-els.uploadBtn.addEventListener("click", () => els.fileInput.click());
-els.fileInput.addEventListener("change", async () => {
-  const file = els.fileInput.files?.[0];
-  if (!file) return;
-  els.fileInput.value = "";
+    try {
+      const hints = parseDifficultyHints(file.name);
+      await scanAndAnalyzeLocalFile(file, hints, state.scanAbort.signal);
+    } catch (err) {
+      setStatus(err.message || "로컬 MP4 분석에 실패했습니다.", null, true);
+    } finally {
+      state.isScanning = false;
+      state.scanAbort = null;
+      els.cancelScanBtn.classList.add("hidden");
+      els.uploadBtn.disabled = false;
+      els.folderBtn.disabled = false;
+      syncPlayButtonUI();
+    }
+  });
+}
 
-  pauseMedia();
-  if (state.localObjectUrl) URL.revokeObjectURL(state.localObjectUrl);
-  state.localObjectUrl = URL.createObjectURL(file);
-  state.activeFolderEntry = null;
-  state.sourceType = "local";
-  state.videoId = `local_${Date.now().toString(36)}`;
-  state.title = file.name;
-  state.layout = null;
-  state.charts = {};
-  state.footings = {};
-  state.overrides = {};
-  state.loopA = null;
-  state.loopB = null;
+if (PAGE_MODE === "youtube") {
+  // --- Load YouTube URL ---
+  els.urlForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const raw = els.urlInput.value.trim();
+    if (!raw) return;
+    try {
+      const videoId = extractYouTubeId(raw);
+      pauseMedia();
+      state.activeFolderEntry = null;
+      state.sourceType = "youtube";
+      state.videoId = videoId;
+      state.layout = null;
+      state.charts = {};
+      state.footings = {};
+      state.overrides = {};
+      state.loopA = null;
+      state.loopB = null;
 
-  els.emptyState.classList.add("hidden");
-  els.ytMount.classList.add("hidden");
-  els.localVideo.classList.remove("hidden");
-  els.scanBtn.disabled = true;
-  els.localVideo.src = state.localObjectUrl;
+      els.emptyState.classList.add("hidden");
+      els.ytMount.classList.remove("hidden");
+      els.pfSwitcher.classList.add("hidden");
+      els.calibrateBtn.disabled = true;
 
-  await new Promise((resolve, reject) => {
-    els.localVideo.onloadedmetadata = () => resolve();
-    els.localVideo.onerror = () => reject(new Error("MP4 파일을 열 수 없습니다."));
-  }).catch((err) => {
-    setStatus(err.message, null, true);
-    return;
+      setStatus("유튜브 플레이어 불러오는 중...", null, false);
+      await yt.load(videoId);
+      state.title = yt.getTitle();
+      state.durationSec = yt.getDuration();
+      els.scanBtn.disabled = false;
+      enablePlaybackControls(true);
+      setStatus("영상 준비 완료 — 상단 '스캔' 버튼을 눌러 현재 탭 공유를 허용하면 분석이 시작됩니다.", null, false);
+    } catch (err) {
+      setStatus(err.message, null, true);
+    }
   });
 
-  state.durationSec = els.localVideo.duration || 0;
-  state.isScanning = true;
-  state.scanAbort = new AbortController();
-  els.cancelScanBtn.classList.remove("hidden");
-  els.loadYtBtn.disabled = true;
-  els.uploadBtn.disabled = true;
+  // --- Tab-Capture YouTube Scan ---
+  els.scanBtn.addEventListener("click", async () => {
+    if (state.sourceType !== "youtube" || state.isScanning) return;
+    state.isScanning = true;
+    state.scanAbort = new AbortController();
+    els.scanBtn.classList.add("hidden");
+    els.cancelScanBtn.classList.remove("hidden");
+    els.loadYtBtn.disabled = true;
+    els.scanBlocker.classList.remove("hidden");
+    setStatus("브라우저 상단 팝업에서 '현재 탭' 공유를 허용해 주세요...", 0.02, false);
 
-  try {
-    const scanData = await scanLocalMp4InBrowser({
-      videoEl: els.localVideo,
-      scanRate: 4.0,
-      signal: state.scanAbort.signal,
-      onProgress: (p, msg) => setStatus(msg, 0.04 + 0.68 * p, false),
-    });
-    const hints = parseDifficultyHints(file.name);
-    await runWorkerOnScan(scanData, hints);
-  } catch (err) {
-    setStatus(err.message || "로컬 MP4 분석에 실패했습니다.", null, true);
-  } finally {
-    state.isScanning = false;
-    state.scanAbort = null;
-    els.cancelScanBtn.classList.add("hidden");
-    els.loadYtBtn.disabled = false;
-    els.uploadBtn.disabled = false;
-    syncPlayButtonUI();
-  }
+    try {
+      const scanRate = Number(els.scanRateSelect.value || 1);
+      const scanData = await scanYouTubeViaTabCapture({
+        yt,
+        playerBoxEl: els.playerFrame,
+        scanRate,
+        signal: state.scanAbort.signal,
+        onProgress: (p, msg) => setStatus(msg, 0.04 + 0.68 * p, false),
+      });
+      state.title = yt.getTitle() || state.title;
+      state.durationSec = scanData.durationSec;
+      const hints = parseDifficultyHints(state.title);
+      await runWorkerOnScan(scanData, hints);
+    } catch (err) {
+      setStatus(err.message || "스캔에 실패했습니다.", null, true);
+      yt.pause();
+      yt.setPlaybackRate(1.0);
+      yt.unMute();
+    } finally {
+      state.isScanning = false;
+      state.scanAbort = null;
+      els.scanBtn.classList.remove("hidden");
+      els.cancelScanBtn.classList.add("hidden");
+      els.loadYtBtn.disabled = false;
+      els.scanBlocker.classList.add("hidden");
+      syncPlayButtonUI();
+    }
+  });
+}
+
+els.cancelScanBtn?.addEventListener("click", () => {
+  if (state.scanAbort) state.scanAbort.abort();
 });
 
 // --- Instant Browser DP Recalculation ---
@@ -1227,9 +1274,10 @@ function tick() {
   } else {
     minimap.renderPlayfields([], 0);
   }
-  initSavedFolder();
-requestAnimationFrame(tick);
+  requestAnimationFrame(tick);
 }
 
-initSavedFolder();
+if (PAGE_MODE === "local") {
+  initSavedFolder();
+}
 requestAnimationFrame(tick);

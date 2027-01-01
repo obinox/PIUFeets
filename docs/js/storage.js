@@ -156,7 +156,7 @@ function stripExt(name) {
  *     Also supports JSON-only YouTube subfolders (no video.mp4, played via YouTube IFrame!)
  *  2) Flat video files directly inside the folder (<stem>.mp4 + optional <stem>.piufeets.json)
  */
-export async function scanLocalFolder(dirHandle) {
+export async function scanLocalFolder(dirHandle, { localOnly = false } = {}) {
   const entries = [];
   const rootFiles = new Map();
   const subDirs = [];
@@ -190,7 +190,7 @@ export async function scanLocalFolder(dirHandle) {
     }
 
     const hasChart = Boolean(layoutHandle && chartHandles.length > 0);
-    if (!videoHandle && !hasChart) continue;
+    if (!videoHandle && (localOnly || !hasChart)) continue;
 
     let meta = null;
     if (metaHandle) {
@@ -261,7 +261,7 @@ export async function scanLocalFolder(dirHandle) {
 /**
  * Fallback read-only scanner for browsers without showDirectoryPicker (uses <input webkitdirectory>).
  */
-export async function scanFileListFallback(fileList) {
+export async function scanFileListFallback(fileList, { localOnly = false } = {}) {
   const byDir = new Map();
   const rootFiles = new Map();
 
@@ -292,7 +292,7 @@ export async function scanFileListFallback(fileList) {
       }
     }
     const hasChart = Boolean(layoutFile && chartFiles.length > 0);
-    if (!videoFile && !hasChart) continue;
+    if (!videoFile && (localOnly || !hasChart)) continue;
     let meta = null;
     if (metaFile) {
       try {

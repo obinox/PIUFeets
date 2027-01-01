@@ -1,9 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 
 import { solveFooting } from "../docs/js/footing/solver.js";
 import { encodeRgbaToPacked } from "../docs/js/vision/color_masks.js";
 import { detectLayoutFromPacked } from "../docs/js/vision/layout_detector.js";
+import { createBufferedSliceReader, parseMp4VideoTrack } from "../docs/js/vision/mp4_demuxer.js";
 import { extractChartsFromPacked } from "../docs/js/vision/note_extractor.js";
 import { extractYouTubeId, parseDifficultyHints } from "../docs/js/youtube.js";
 
@@ -242,5 +245,133 @@ test("JS youtube URL & difficulty hint parsing", () => {
 
   assert.deepEqual(parseDifficultyHints("[PUMP IT UP XX] Tropicanic (트로피카닉) S16, S19"), ["S16", "S19"]);
   assert.deepEqual(parseDifficultyHints("[PUMP IT UP XX] Tropicanic (트로피카닉) D21"), ["D21"]);
+});
+
+test("JS MP4 demuxer: synthetic avc1 + ctts v1 + buffered reader & real asset check", async () => {
+  const u32 = (n) => {
+    const b = Buffer.alloc(4);
+    b.writeUInt32BE(n >>> 0, 0);
+    return b;
+  };
+  const i32 = (n) => {
+    const b = Buffer.alloc(4);
+    b.writeInt32BE(n, 0);
+    return b;
+  };
+  const u16 = (n) => {
+    const b = Buffer.alloc(2);
+    b.writeUInt16BE(n & 0xffff, 0);
+    return b;
+  };
+  const box = (type, ...parts) => {
+    const payload = Buffer.concat(parts);
+    return Buffer.concat([u32(8 + payload.length), Buffer.from(type, "latin1"), payload]);
+  };
+  const fullbox = (type, ver, flags, ...parts) =>
+    box(type, Buffer.from([ver, (flags >> 16) & 0xff, (flags >> 8) & 0xff, flags & 0xff]), ...parts);
+
+  const avcCPayload = Buffer.from([0x01, 0x64, 0x00, 0x20, 0xff, 0xe1, 0x00, 0x00]);
+  const avcC = box("avcC", avcCPayload);
+  const visualFixed = Buffer.alloc(78);
+  visualFixed.writeUInt16BE(640, 24);
+  visualFixed.writeUInt16BE(360, 26);
+  const avc1 = box("avc1", visualFixed, avcC);
+  const stsd = fullbox("stsd", 0, 0, u32(1), avc1);
+
+  const ftyp = box("ftyp", Buffer.from("isom", "latin1"), u32(0), Buffer.from("isom", "latin1"));
+  const mvhd = fullbox("mvhd", 0, 0, u32(0), u32(0), u32(1000), u32(100), Buffer.alloc(80));
+  const mdhd = fullbox("mdhd", 0, 0, u32(0), u32(0), u32(1000), u32(100), u16(0), u16(0));
+  const hdlr = fullbox("hdlr", 0, 0, u32(0), Buffer.from("vide", "latin1"), Buffer.alloc(13));
+  const stts = fullbox("stts", 0, 0, u32(1), u32(3), u32(33));
+  const ctts = fullbox("ctts", 1, 0, u32(3), u32(1), i32(0), u32(1), i32(33), u32(1), i32(-33));
+  const stsc = fullbox("stsc", 0, 0, u32(1), u32(1), u32(3), u32(1));
+  const stsz = fullbox("stsz", 0, 0, u32(0), u32(3), u32(10), u32(8), u32(6));
+  const stss = fullbox("stss", 0, 0, u32(1), u32(1));
+  const mdatPayload = Buffer.from("0123456789ABCDEFGH123456", "latin1");
+  const mdat = box("mdat", mdatPayload);
+
+  // Build once with placeholder stco to get exact mdat payload offset
+  const makeMp4 = (mdatDataOff) => {
+    const stco = fullbox("stco", 0, 0, u32(1), u32(mdatDataOff));
+    const stbl = box("stbl", stsd, stts, ctts, stsc, stsz, stco, stss);
+    const minf = box("minf", stbl);
+    const mdia = box("mdia", mdhd, hdlr, minf);
+    const trak = box("trak", mdia);
+    const moov = box("moov", mvhd, trak);
+    return Buffer.concat([ftyp, moov, mdat]);
+  };
+  const dummy = makeMp4(0);
+  const realBuf = makeMp4(dummy.length - mdatPayload.length);
+
+  const bufToFileLike = (b) => ({
+    size: b.length,
+    slice(start, end) {
+      const sub = b.subarray(start, end);
+      return {
+        async arrayBuffer() {
+          return sub.buffer.slice(sub.byteOffset, sub.byteOffset + sub.byteLength);
+        },
+      };
+    },
+  });
+
+  const synFile = bufToFileLike(realBuf);
+  const synTrack = await parseMp4VideoTrack(synFile);
+  assert.equal(synTrack.config.codec, "avc1.640020");
+  assert.equal(synTrack.config.codedWidth, 640);
+  assert.equal(synTrack.config.codedHeight, 360);
+  assert.deepEqual(Buffer.from(synTrack.config.description), avcCPayload);
+  assert.equal(synTrack.samples.length, 3);
+  assert.equal(synTrack.samples[0].isKey, true);
+  assert.equal(synTrack.samples[1].isKey, false);
+  assert.equal(synTrack.samples[1].cts, 33);
+  assert.equal(synTrack.samples[2].cts, -33);
+  assert.ok(Math.abs(synTrack.samples[1].ptsSec - 0.066) < 1e-6);
+  assert.ok(Math.abs(synTrack.samples[2].ptsSec - 0.033) < 1e-6);
+
+  const reader = createBufferedSliceReader(synFile, 12);
+  const s0 = await reader.read(synTrack.samples[0].offset, synTrack.samples[0].size);
+  const s1 = await reader.read(synTrack.samples[1].offset, synTrack.samples[1].size);
+  const s2 = await reader.read(synTrack.samples[2].offset, synTrack.samples[2].size);
+  assert.equal(Buffer.from(s0).toString("latin1"), "0123456789");
+  assert.equal(Buffer.from(s1).toString("latin1"), "ABCDEFGH");
+  assert.equal(Buffer.from(s2).toString("latin1"), "123456");
+
+  // Also verify against real asset MP4 when present locally
+  const assetPath = path.resolve("asset/Tropicanic_S16_S19.mp4");
+  if (fs.existsSync(assetPath)) {
+    const stat = fs.statSync(assetPath);
+    const fd = fs.openSync(assetPath, "r");
+    try {
+      const fdFile = {
+        size: stat.size,
+        slice(start, end) {
+          return {
+            async arrayBuffer() {
+              const len = Math.max(0, end - start);
+              const out = Buffer.alloc(len);
+              fs.readSync(fd, out, 0, len, start);
+              return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength);
+            },
+          };
+        },
+      };
+      const track = await parseMp4VideoTrack(fdFile);
+      assert.equal(track.config.codec, "avc1.640020");
+      assert.equal(track.config.codedWidth, 1280);
+      assert.equal(track.config.codedHeight, 720);
+      assert.equal(track.samples.length, 6959);
+      assert.ok(Math.abs(track.durationSec - 116) < 1);
+      const firstKey = track.samples.find((s) => s.isKey);
+      assert.ok(firstKey && Math.abs(firstKey.ptsSec) < 0.1);
+      const lastSample = track.samples[track.samples.length - 1];
+      assert.ok(Math.abs(lastSample.ptsSec - 115.97) < 0.15);
+      for (const s of track.samples) {
+        assert.ok(s.offset >= 0 && s.offset + s.size <= stat.size);
+      }
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
 });
 

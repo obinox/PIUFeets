@@ -132,8 +132,17 @@ body {
   height: 24px;
 }
 
+.toolbar-local {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1;
+  min-width: 0;
+}
+
 .select.folder-select {
-  max-width: 196px;
+  min-width: 220px;
+  max-width: 420px;
   text-overflow: ellipsis;
 }
 
@@ -208,7 +217,11 @@ body {
   width: 100%;
 }
 
-.segmented button {
+.segmented button,
+.segmented a {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   height: 26px;
   padding: 0 8px;
   background: var(--surface-2);
@@ -219,21 +232,29 @@ body {
   font-size: 11.5px;
   cursor: pointer;
   white-space: nowrap;
+  text-decoration: none;
 }
 
-.segmented button:last-child {
+.segmented button:last-child,
+.segmented a:last-child {
   border-right: none;
 }
 
-.segmented button:hover {
+.segmented button:hover,
+.segmented a:hover {
   color: var(--text);
   background: var(--btn-hover);
 }
 
-.segmented button.active {
+.segmented button.active,
+.segmented a.active {
   background: var(--btn-active);
   color: var(--btn-active-text);
   font-weight: 600;
+}
+
+.page-nav {
+  flex-shrink: 0;
 }
 
 .job-bar {
@@ -279,6 +300,10 @@ body {
 
 .status-strip.error {
   color: var(--danger);
+}
+
+.status-strip.dismissible {
+  cursor: pointer;
 }
 
 .calibration-bar {
@@ -364,6 +389,7 @@ body {
   border: 0;
   display: block;
   object-fit: fill;
+  z-index: 1;
 }
 
 #overlay-canvas {

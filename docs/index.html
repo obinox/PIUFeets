@@ -3,34 +3,26 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>PIUFeets — Pump It Up 발 배치 분석기 (Web)</title>
+    <title>PIUFeets — 로컬 영상 분석</title>
     <link rel="stylesheet" href="./styles.css" />
   </head>
-  <body>
+  <body data-page="local">
     <div class="app-shell">
       <header class="topbar">
         <div class="brand">PIUFEETS</div>
+        <nav class="page-nav segmented" aria-label="입력 모드">
+          <a href="./index.html" class="active">로컬</a>
+          <a href="./youtube.html">유튜브</a>
+        </nav>
 
-        <form id="url-form" class="url-form" autocomplete="off">
-          <input
-            id="url-input"
-            type="text"
-            placeholder="공식 PIU 유튜브 URL 입력 (예: https://www.youtube.com/watch?v=...)"
-            spellcheck="false"
-          />
-          <button id="load-yt-btn" type="submit" class="btn">열기</button>
-          <select id="scan-rate-select" class="select" title="스캔 배속 (1x: 정밀, 2x: 빠름)">
-            <option value="1" selected>1x</option>
-            <option value="2">2x</option>
-          </select>
-          <button id="scan-btn" type="button" class="btn primary" disabled>스캔</button>
-          <button id="cancel-scan-btn" type="button" class="btn hidden">중단</button>
+        <div class="toolbar-local">
           <button id="folder-btn" type="button" class="btn" title="로컬 영상/채보 폴더 연결 (복사 없이 링크, 채보 JSON 폴더에 직접 저장)">폴더 연결</button>
           <select id="folder-select" class="select folder-select hidden" title="연결된 로컬 폴더 곡 선택"></select>
           <input id="folder-input" type="file" webkitdirectory multiple hidden />
-          <button id="upload-btn" type="button" class="btn" title="단일 MP4 열기">MP4</button>
+          <button id="upload-btn" type="button" class="btn" title="단일 MP4 열기">MP4 열기</button>
           <input id="file-input" type="file" accept="video/mp4,video/*" hidden />
-        </form>
+          <button id="cancel-scan-btn" type="button" class="btn hidden">중단</button>
+        </div>
 
         <div class="topbar-right">
           <div id="pf-switcher" class="segmented hidden" role="group" aria-label="플레이필드 선택"></div>
@@ -70,22 +62,19 @@
         <section class="stage-pane">
           <div id="stage-wrap" class="stage-wrap">
             <div id="player-frame" class="player-frame">
-              <div id="yt-mount" class="yt-mount hidden"></div>
               <video id="local-video" class="local-video hidden" playsinline preload="auto"></video>
               <canvas id="overlay-canvas"></canvas>
 
               <div id="empty-state" class="empty-state">
-                <div class="empty-title">폴더를 연결하거나 유튜브 URL / MP4를 여세요</div>
+                <div class="empty-title">로컬 폴더를 연결하거나 MP4 영상을 여세요</div>
                 <p class="empty-desc">
-                  <strong>폴더 연결</strong>로 로컬 영상·채보 폴더를 복사 없이 바로 불러오거나,<br />
-                  유튜브 URL 열기 → <strong>스캔</strong>으로 분석해 채보 JSON을 로컬 폴더에 저장할 수 있습니다.
+                  <strong>폴더 연결</strong>로 로컬 영상 폴더를 복사 없이 바로 불러오거나,<br />
+                  <strong>MP4 열기</strong>로 단일 영상을 브라우저에서 4배속으로 분석할 수 있습니다.
                 </p>
                 <div class="empty-keys mono">
                   Space / 영상 클릭 재생·정지 · ←/→ 스텝 이동 · [ / ] 구간반복 A/B
                 </div>
               </div>
-
-              <div id="scan-blocker" class="scan-blocker hidden"></div>
             </div>
           </div>
         </section>
