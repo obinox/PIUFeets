@@ -311,6 +311,37 @@ def _transition_cost(
         pause_decay_r = 1.0 if d_r <= 0.35 else (0.35 / d_r) ** 1.5
         cost += dist_r * weights.move_speed * (0.45 + 0.55 * sf_r) * pause_decay_r
 
+    # 2b. Planted-foot occlusion penalty: post-hold / tight full-pad diagonal leap (>=2.5 panels)
+    #     straight through the stationary pivot foot (e.g. 7↖(H) -> 3↘ across planted 5●).
+    if pressed_L and not pressed_R and dt_avail_L < 0.28:
+        ax, ay = prev_l
+        bx, by = cur_l
+        px, py = cur_r
+        dist_ab = math.hypot(bx - ax, by - ay)
+        if dist_ab >= 2.5:
+            t_proj = ((px - ax) * (bx - ax) + (py - ay) * (by - ay)) / (dist_ab * dist_ab)
+            if 0.20 < t_proj < 0.80:
+                perp = math.hypot((px - ax) - t_proj * (bx - ax), (py - ay) - t_proj * (by - ay))
+                if perp < 0.25:
+                    occ = (0.25 - perp) / 0.25
+                    d_l = max(0.05, dt_avail_L)
+                    sf_occ = min(3.2, 0.32 / d_l)
+                    cost += occ * (dist_ab - 1.2) * 8.5 * (0.45 + 0.55 * sf_occ)
+    elif pressed_R and not pressed_L and dt_avail_R < 0.28:
+        ax, ay = prev_r
+        bx, by = cur_r
+        px, py = cur_l
+        dist_ab = math.hypot(bx - ax, by - ay)
+        if dist_ab >= 2.5:
+            t_proj = ((px - ax) * (bx - ax) + (py - ay) * (by - ay)) / (dist_ab * dist_ab)
+            if 0.20 < t_proj < 0.80:
+                perp = math.hypot((px - ax) - t_proj * (bx - ax), (py - ay) - t_proj * (by - ay))
+                if perp < 0.25:
+                    occ = (0.25 - perp) / 0.25
+                    d_r = max(0.05, dt_avail_R)
+                    sf_occ = min(3.2, 0.32 / d_r)
+                    cost += occ * (dist_ab - 1.2) * 8.5 * (0.45 + 0.55 * sf_occ)
+
     # 3. Front-crossover vs back-crossover asymmetry when moving foot swings past pivot
     if pressed_L and not pressed_R:
         _, prev_fb = project_to_torso(prev_l, prev_r, prev.facing)
@@ -486,15 +517,20 @@ def solve_footing(
         prev_layer = dp_layers[last_valid_layer_idx]
         prev_event = events[last_valid_layer_idx]
         dt = event.time_sec - prev_event.time_sec
-        # Track when any hold on each lane ended at/after prev_event so a just-released foot
-        # uses its true post-release travel time (event.time_sec - hold_end_sec).
+        # Track when each lane was last occupied (hold end or tap hit) before this event
+        # so an idle tap foot gets its true multi-step travel time while a just-released hold
+        # uses its tight post-release travel time (event.time_sec - hold_end_sec).
         prev_hold_ends: dict[int, float] = {}
-        for hn in prev_event.pressed_notes:
-            if hn.kind == "hold" and hn.end_sec is not None:
-                prev_hold_ends[hn.lane] = max(prev_hold_ends.get(hn.lane, 0.0), hn.end_sec)
-        for hn in prev_event.active_hold_notes:
-            if hn.end_sec is not None:
-                prev_hold_ends[hn.lane] = max(prev_hold_ends.get(hn.lane, 0.0), hn.end_sec)
+        for prev_i in range(max(0, last_valid_layer_idx - 2), last_valid_layer_idx + 1):
+            ev_p = events[prev_i]
+            for hn in ev_p.pressed_notes:
+                if hn.kind == "hold" and hn.end_sec is not None:
+                    prev_hold_ends[hn.lane] = max(prev_hold_ends.get(hn.lane, 0.0), hn.end_sec)
+            for hn in ev_p.active_hold_notes:
+                if hn.end_sec is not None:
+                    prev_hold_ends[hn.lane] = max(prev_hold_ends.get(hn.lane, 0.0), hn.end_sec)
+        prev_pressed_lanes = {n.lane for n in prev_event.pressed_notes}
+        prev_prev_time = events[last_valid_layer_idx - 1].time_sec if last_valid_layer_idx >= 1 else prev_event.time_sec
 
         pressed_lanes = {n.lane for n in event.pressed_notes}
         hold_lanes = {n.lane for n in event.active_hold_notes}
@@ -532,8 +568,16 @@ def solve_footing(
                         footswitched = fs_l or fs_r
 
                         for facing, pc in _valid_facings_for(l_pan, r_pan, n_req):
-                            # Standing backwards (>=135°) while holding a long note is awkward in PIU
-                            hold_back_pen = 5.5 if (has_hold_step and abs(facing) >= 135) else 0.0
+                            # Standing backwards (>=135°) or back-diagonal (>105° disguised as ±90°) while holding a long note is awkward
+                            hold_back_pen = 0.0
+                            if has_hold_step:
+                                if abs(facing) >= 135:
+                                    hold_back_pen = 5.5
+                                elif abs(facing) == 90:
+                                    lp_c = foot_centroid(l_pan)
+                                    rp_c = foot_centroid(r_pan)
+                                    if (rp_c[0] - lp_c[0]) < -0.25:
+                                        hold_back_pen = 4.2 * weights.twist
                             # Avoid adding an unnecessary tap bracket onto a foot that is already pinned on a hold
                             hold_bracket_pen = 0.0
                             if n_req <= 2 and hold_lanes:
@@ -556,9 +600,13 @@ def solve_footing(
                                 last_moved=moved,
                                 rot_dir=next_rot_dir,
                             )
-                            # Compute true post-hold available travel time for L and R
-                            rel_l = max((prev_hold_ends.get(p, prev_event.time_sec) for p in prev_st.left_panels), default=prev_event.time_sec)
-                            rel_r = max((prev_hold_ends.get(p, prev_event.time_sec) for p in prev_st.right_panels), default=prev_event.time_sec)
+                            # Compute true available travel time for L and R:
+                            # - If the foot was pinned by a hold, it is only free after hold_end.
+                            # - If the foot was NOT pressed on prev_event (idle tap foot), it had since prev_prev_event.
+                            base_rel_l = prev_event.time_sec if (set(prev_st.left_panels) & prev_pressed_lanes) else prev_prev_time
+                            base_rel_r = prev_event.time_sec if (set(prev_st.right_panels) & prev_pressed_lanes) else prev_prev_time
+                            rel_l = max((prev_hold_ends.get(p, base_rel_l) for p in prev_st.left_panels), default=base_rel_l)
+                            rel_r = max((prev_hold_ends.get(p, base_rel_r) for p in prev_st.right_panels), default=base_rel_r)
                             dt_avail_l = max(0.04, event.time_sec - min(event.time_sec, rel_l))
                             dt_avail_r = max(0.04, event.time_sec - min(event.time_sec, rel_r))
 

@@ -244,6 +244,43 @@ function transitionCost(
     cost += Math.hypot(curR[0] - prevR[0], curR[1] - prevR[1]) * weights.move_speed * (0.45 + 0.55 * sfR) * pauseDecayR;
   }
 
+  // Planted-foot occlusion penalty: post-hold / tight full-pad diagonal leap straight through pivot foot
+  if (pressedL.length > 0 && pressedR.length === 0 && dtAvailL < 0.28) {
+    const [ax, ay] = prevL;
+    const [bx, by] = curL;
+    const [px, py] = curR;
+    const distAb = Math.hypot(bx - ax, by - ay);
+    if (distAb >= 2.5) {
+      const tProj = ((px - ax) * (bx - ax) + (py - ay) * (by - ay)) / (distAb * distAb);
+      if (tProj > 0.2 && tProj < 0.8) {
+        const perp = Math.hypot(px - ax - tProj * (bx - ax), py - ay - tProj * (by - ay));
+        if (perp < 0.25) {
+          const occ = (0.25 - perp) / 0.25;
+          const dL = Math.max(0.05, dtAvailL);
+          const sfOcc = Math.min(3.2, 0.32 / dL);
+          cost += occ * (distAb - 1.2) * 8.5 * (0.45 + 0.55 * sfOcc);
+        }
+      }
+    }
+  } else if (pressedR.length > 0 && pressedL.length === 0 && dtAvailR < 0.28) {
+    const [ax, ay] = prevR;
+    const [bx, by] = curR;
+    const [px, py] = curL;
+    const distAb = Math.hypot(bx - ax, by - ay);
+    if (distAb >= 2.5) {
+      const tProj = ((px - ax) * (bx - ax) + (py - ay) * (by - ay)) / (distAb * distAb);
+      if (tProj > 0.2 && tProj < 0.8) {
+        const perp = Math.hypot(px - ax - tProj * (bx - ax), py - ay - tProj * (by - ay));
+        if (perp < 0.25) {
+          const occ = (0.25 - perp) / 0.25;
+          const dR = Math.max(0.05, dtAvailR);
+          const sfOcc = Math.min(3.2, 0.32 / dR);
+          cost += occ * (distAb - 1.2) * 8.5 * (0.45 + 0.55 * sfOcc);
+        }
+      }
+    }
+  }
+
   if (pressedL.length > 0 && pressedR.length === 0) {
     const [, prevFb] = projectToTorso(prevL, prevR, prev.facing);
     const [, curFb] = projectToTorso(curL, curR, cur.facing);
@@ -394,16 +431,22 @@ export function solveFooting(chart, style = null, overrides = null) {
     const prevEvent = events[lastValidLayerIdx];
     const dt = event.time_sec - prevEvent.time_sec;
     const prevHoldEnds = new Map();
-    for (const hn of prevEvent.pressedNotes) {
-      if (hn.kind === "hold" && hn.end_sec != null) {
-        prevHoldEnds.set(hn.lane, Math.max(prevHoldEnds.get(hn.lane) || 0, hn.end_sec));
+    for (let prevI = Math.max(0, lastValidLayerIdx - 2); prevI <= lastValidLayerIdx; prevI++) {
+      const evP = events[prevI];
+      for (const hn of evP.pressedNotes) {
+        if (hn.kind === "hold" && hn.end_sec != null) {
+          prevHoldEnds.set(hn.lane, Math.max(prevHoldEnds.get(hn.lane) || 0, hn.end_sec));
+        }
+      }
+      for (const hn of evP.activeHoldNotes) {
+        if (hn.end_sec != null) {
+          prevHoldEnds.set(hn.lane, Math.max(prevHoldEnds.get(hn.lane) || 0, hn.end_sec));
+        }
       }
     }
-    for (const hn of prevEvent.activeHoldNotes) {
-      if (hn.end_sec != null) {
-        prevHoldEnds.set(hn.lane, Math.max(prevHoldEnds.get(hn.lane) || 0, hn.end_sec));
-      }
-    }
+    const prevPressedLanes = new Set(prevEvent.pressedNotes.map((n) => n.lane));
+    const prevPrevTime =
+      lastValidLayerIdx >= 1 ? events[lastValidLayerIdx - 1].time_sec : prevEvent.time_sec;
     const hasHoldStep =
       holdLanes.size > 0 || event.pressedNotes.some((n) => n.kind === "hold");
     const nextLayer = new Map();
@@ -431,17 +474,32 @@ export function solveFooting(chart, style = null, overrides = null) {
             if (!panelsDisjoint(lPan, rPan)) continue;
             const footswitched = fsL || fsR;
             for (const [facing, pc] of validFacingsFor(lPan, rPan, nReq)) {
-              const holdBackPen = hasHoldStep && Math.abs(facing) >= 135 ? 5.5 : 0;
+              let holdBackPen = 0;
+              if (hasHoldStep) {
+                if (Math.abs(facing) >= 135) {
+                  holdBackPen = 5.5;
+                } else if (Math.abs(facing) === 90) {
+                  const lpC = footCentroid(lPan);
+                  const rpC = footCentroid(rPan);
+                  if (rpC[0] - lpC[0] < -0.25) holdBackPen = 4.2 * weights.twist;
+                }
+              }
               let holdBracketPen = 0;
               if (nReq <= 2 && holdLanes.size > 0) {
                 const lHasHold = lPan.length === 2 && lPan.some((p) => holdLanes.has(p));
                 const rHasHold = rPan.length === 2 && rPan.some((p) => holdLanes.has(p));
                 if (lHasHold || rHasHold) holdBracketPen = weights.bracket * 0.9;
               }
-              let relL = prevEvent.time_sec;
-              for (const p of prevSt.leftPanels) relL = Math.max(relL, prevHoldEnds.get(p) ?? prevEvent.time_sec);
-              let relR = prevEvent.time_sec;
-              for (const p of prevSt.rightPanels) relR = Math.max(relR, prevHoldEnds.get(p) ?? prevEvent.time_sec);
+              const baseRelL = prevSt.leftPanels.some((p) => prevPressedLanes.has(p))
+                ? prevEvent.time_sec
+                : prevPrevTime;
+              const baseRelR = prevSt.rightPanels.some((p) => prevPressedLanes.has(p))
+                ? prevEvent.time_sec
+                : prevPrevTime;
+              let relL = baseRelL;
+              for (const p of prevSt.leftPanels) relL = Math.max(relL, prevHoldEnds.get(p) ?? baseRelL);
+              let relR = baseRelR;
+              for (const p of prevSt.rightPanels) relR = Math.max(relR, prevHoldEnds.get(p) ?? baseRelR);
               const dtAvailL = Math.max(0.04, event.time_sec - Math.min(event.time_sec, relL));
               const dtAvailR = Math.max(0.04, event.time_sec - Math.min(event.time_sec, relR));
 
