@@ -17,6 +17,11 @@
   --foot-r: #38bdf8;
   --warn: #eab308;
   --danger: #ef4444;
+  --tag-spin: #2dd4bf;
+  --tag-back180: #c054ff;
+  --tag-bracket: #f5ff38;
+  --tag-double: #22c55e;
+  --tag-twist: #a1a1aa;
 
   --font-sans: "Pretendard", "Malgun Gothic", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --font-mono: "JetBrains Mono", "Cascadia Mono", "Consolas", monospace;
@@ -475,6 +480,27 @@ body {
   font-size: 11px;
 }
 
+.step-tags.split {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0;
+}
+
+.step-tags-col {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  align-items: center;
+  align-content: flex-start;
+  min-height: 20px;
+  padding: 0 4px;
+}
+
+.step-tags-col + .step-tags-col {
+  border-left: 1px solid var(--border);
+  padding-left: 6px;
+}
+
 .step-tag {
   padding: 1px 6px;
   border: 1px solid var(--border-strong);
@@ -482,13 +508,38 @@ body {
   background: var(--surface-2);
 }
 
+.step-tag.compact {
+  padding: 0 5px;
+  font-weight: 600;
+}
+
 .step-tag.recent {
   opacity: 0.55;
 }
 
+.step-tag.twist {
+  border-color: #71717a;
+  color: var(--tag-twist);
+}
+
+.step-tag.bracket {
+  border-color: var(--tag-bracket);
+  color: var(--tag-bracket);
+}
+
+.step-tag.double {
+  border-color: var(--tag-double);
+  color: var(--tag-double);
+}
+
 .step-tag.spin {
-  border-color: var(--foot-l);
-  color: var(--foot-l);
+  border-color: var(--tag-spin);
+  color: var(--tag-spin);
+}
+
+.step-tag.back180 {
+  border-color: var(--tag-back180);
+  color: var(--tag-back180);
 }
 
 .step-tag.warn {

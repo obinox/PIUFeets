@@ -31,6 +31,7 @@ from piufeets.models import (
 )
 
 CHORD_WINDOW_SEC = 0.025
+BOTTOM_ARROW_CHORD_WINDOW_SEC = 0.040
 HOLD_RELEASE_EPS = 0.015
 LOW_CONFIDENCE_THRESHOLD = 0.55
 
@@ -62,10 +63,24 @@ def _build_events(chart: ChartData) -> list[_StepEvent]:
 
     groups: list[list[ChartNote]] = []
     for note in valid_notes:
-        if not groups or (note.time_sec - groups[-1][0].time_sec) > CHORD_WINDOW_SEC:
+        if not groups:
+            groups.append([note])
+            continue
+        grp = groups[-1]
+        dt = note.time_sec - grp[0].time_sec
+        same_lane = any(g.lane == note.lane for g in grp)
+        # Blue bottom arrows (1↙/3↘: lane % 5 in {0, 4}) point downward, so their
+        # visual peak can lag top/center arrows (7↖/5●/9↗) by ~18–39ms on chords.
+        is_bottom_lag = (
+            not same_lane
+            and (note.lane % 5 in (0, 4))
+            and any(g.lane % 5 in (1, 2, 3) for g in grp)
+        )
+        tol = BOTTOM_ARROW_CHORD_WINDOW_SEC if is_bottom_lag else CHORD_WINDOW_SEC
+        if dt > tol:
             groups.append([note])
         else:
-            groups[-1].append(note)
+            grp.append(note)
 
     events: list[_StepEvent] = []
     holds = [n for n in valid_notes if n.kind == "hold" and n.end_sec is not None]

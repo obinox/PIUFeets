@@ -3,6 +3,7 @@ import { laneColorClass } from "./color_masks.js";
 const EVAL_FPS = 50.0; // Output 1D hit-signal grid (20ms bins + parabolic sub-frame refinement)
 const CHORD_ALIGN_SEC = 0.022;
 const CHORD_ALIGN_MIX_SEC = 0.032;
+const CHORD_ALIGN_BOTTOM_SEC = 0.038;
 
 function percentileSorted(sorted, q) {
   if (sorted.length === 0) return 0;
@@ -636,7 +637,13 @@ function alignChordsAndNumber(notes) {
     const dt = n.time_sec - grp[0].time_sec;
     const sameLane = grp.some((g) => g.lane === n.lane);
     const hasMix = grp.some((g) => g.kind !== n.kind);
-    const tol = hasMix ? CHORD_ALIGN_MIX_SEC : CHORD_ALIGN_SEC;
+    const isBottomLag =
+      (n.lane % 5 === 0 || n.lane % 5 === 4) &&
+      grp.some((g) => {
+        const m = g.lane % 5;
+        return m === 1 || m === 2 || m === 3;
+      });
+    const tol = isBottomLag ? CHORD_ALIGN_BOTTOM_SEC : (hasMix ? CHORD_ALIGN_MIX_SEC : CHORD_ALIGN_SEC);
     if (sameLane || dt > tol) {
       groups.push([n]);
     } else {

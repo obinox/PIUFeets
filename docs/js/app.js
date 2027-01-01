@@ -1182,32 +1182,20 @@ window.addEventListener("keydown", (e) => {
 
 const TAG_HOLD_SEC = 0.9;
 
-function updateStepTagsUI(steps, stepIdx, tNow) {
-  const step = steps && stepIdx >= 0 ? steps[stepIdx] : null;
-  if (!step) {
-    if (state.lastTagKey !== "EMPTY") {
-      state.lastTagKey = "EMPTY";
-      els.facingReadout.textContent = "0° · 정면";
-      els.stepTags.innerHTML = "";
-    }
-    return;
-  }
-  const f = step.facing_deg;
-  const dirLabel =
-    f === 0 ? "정면" : f === 180 ? "뒤돌기" : f > 0 ? "우측 틀기" : "좌측 틀기";
-  els.facingReadout.textContent = `${f >= 0 ? "+" : ""}${f}° · ${dirLabel}`;
+const TAG_META = {
+  TWIST: { full: "틀기", short: "T", cls: "twist" },
+  BACK_180: { full: "180° 등지기", short: "180°", cls: "back180" },
+  SPIN_360: { full: "360° 회전", short: "360°", cls: "spin" },
+  BRACKET: { full: "브라켓", short: "B", cls: "bracket" },
+  DOUBLE_STEP: { full: "더블스텝", short: "D", cls: "double" },
+  HOLD_SWITCH: { full: "홀드 전환", short: "H", cls: "warn" },
+  UNRESOLVED: { full: "해석 불가", short: "?", cls: "danger" },
+};
 
-  const labels = {
-    TWIST: ["틀기", ""],
-    BACK_180: ["180° 등지기", "warn"],
-    SPIN_360: ["360° 회전", "spin"],
-    BRACKET: ["브라켓", ""],
-    DOUBLE_STEP: ["더블스텝", "danger"],
-    HOLD_SWITCH: ["홀드 전환", "warn"],
-    UNRESOLVED: ["해석 불가", "danger"],
-  };
-
+function collectStepTags(steps, stepIdx, tNow) {
   const tagState = new Map();
+  if (!steps || stepIdx < 0) return tagState;
+  const step = steps[stepIdx];
   for (const t of step.tags || []) tagState.set(t, "current");
   for (let k = stepIdx - 1; k >= 0; k--) {
     const s = steps[k];
@@ -1216,20 +1204,85 @@ function updateStepTagsUI(steps, stepIdx, tNow) {
       if (!tagState.has(t)) tagState.set(t, "recent");
     }
   }
+  return tagState;
+}
 
-  const key = Array.from(tagState.entries())
-    .map(([t, st]) => `${t}:${st}`)
-    .join("|");
+function appendTagBadges(container, tagState, compact) {
+  for (const [t, mode] of tagState.entries()) {
+    const meta = TAG_META[t] || { full: t, short: t, cls: "" };
+    const span = document.createElement("span");
+    span.className = `step-tag ${meta.cls}${compact ? " compact" : ""}${mode === "recent" ? " recent" : ""}`;
+    span.textContent = compact ? meta.short : meta.full;
+    if (compact) span.title = meta.full;
+    container.appendChild(span);
+  }
+}
+
+function updateStepTagsUI(entries, tNow) {
+  if (!entries || entries.length === 0) {
+    if (state.lastTagKey !== "EMPTY") {
+      state.lastTagKey = "EMPTY";
+      els.facingReadout.textContent = "0° · 정면";
+      els.stepTags.classList.remove("split");
+      els.stepTags.innerHTML = "";
+    }
+    return;
+  }
+
+  const isSplit = entries.length >= 2;
+  const resolved = entries.map((entry) => {
+    const stepIdx = entry.steps ? findActiveStepIndex(entry.steps, tNow) : -1;
+    const step = entry.steps && stepIdx >= 0 ? entry.steps[stepIdx] : null;
+    const tagState = collectStepTags(entry.steps, stepIdx, tNow);
+    return { label: entry.label, step, tagState };
+  });
+
+  if (isSplit) {
+    const facingText = resolved
+      .map((r) => {
+        if (!r.step) return `${r.label} 0°`;
+        const f = r.step.facing_deg;
+        return `${r.label} ${f >= 0 ? "+" : ""}${f}°`;
+      })
+      .join(" · ");
+    els.facingReadout.textContent = facingText;
+  } else {
+    const step = resolved[0].step;
+    if (!step) {
+      els.facingReadout.textContent = "0° · 정면";
+    } else {
+      const f = step.facing_deg;
+      const dirLabel =
+        f === 0 ? "정면" : f === 180 ? "뒤돌기" : f > 0 ? "우측 틀기" : "좌측 틀기";
+      els.facingReadout.textContent = `${f >= 0 ? "+" : ""}${f}° · ${dirLabel}`;
+    }
+  }
+
+  const key =
+    (isSplit ? "split:" : "single:") +
+    resolved
+      .map((r) =>
+        Array.from(r.tagState.entries())
+          .map(([t, st]) => `${t}:${st}`)
+          .join("|")
+      )
+      .join(";;");
+
   if (key === state.lastTagKey) return;
   state.lastTagKey = key;
 
+  els.stepTags.classList.toggle("split", isSplit);
   els.stepTags.innerHTML = "";
-  for (const [t, mode] of tagState.entries()) {
-    const [txt, cls] = labels[t] || [t, ""];
-    const span = document.createElement("span");
-    span.className = `step-tag ${cls}${mode === "recent" ? " recent" : ""}`;
-    span.textContent = txt;
-    els.stepTags.appendChild(span);
+
+  if (isSplit) {
+    for (const r of resolved) {
+      const col = document.createElement("div");
+      col.className = "step-tags-col";
+      appendTagBadges(col, r.tagState, true);
+      els.stepTags.appendChild(col);
+    }
+  } else {
+    appendTagBadges(els.stepTags, resolved[0].tagState, false);
   }
 }
 
@@ -1265,7 +1318,11 @@ function tick() {
     const inspChart = state.charts[state.inspectorPfId];
     const stepIdx = inspFooting ? findActiveStepIndex(inspFooting.steps, tNow) : -1;
     state.lastStepIdx = stepIdx;
-    updateStepTagsUI(inspFooting ? inspFooting.steps : null, stepIdx, tNow);
+    const tagEntries = visiblePfs.map((pf) => ({
+      label: pf.label || pf.id.toUpperCase(),
+      steps: state.footings[pf.id] ? state.footings[pf.id].steps : null,
+    }));
+    updateStepTagsUI(tagEntries, tNow);
 
     const timelineEntries = visiblePfs.map((pf) => ({
       label: pf.label || pf.id.toUpperCase(),

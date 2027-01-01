@@ -145,17 +145,20 @@ export class TimelineRenderer {
     if (footing && footing.steps) {
       for (const st of footing.steps) {
         const x = (st.time_sec / duration) * cw;
-        if (st.tags.includes("SPIN_360")) {
+        if (st.tags.includes("UNRESOLVED")) {
+          ctx.fillStyle = "#ef4444";
+          ctx.fillRect(x - 1.25, y0, 2.5, compact ? 6 : 10);
+        } else if (st.tags.includes("SPIN_360")) {
           ctx.fillStyle = "#2dd4bf";
           ctx.fillRect(x - 1.5, y0, 3, compact ? 6 : 10);
         } else if (st.tags.includes("BACK_180")) {
-          ctx.fillStyle = "#eab308";
+          ctx.fillStyle = "#c054ff";
           ctx.fillRect(x - 1, y0, 2, compact ? 5 : 8);
         } else if (st.tags.includes("BRACKET")) {
-          ctx.fillStyle = "#fb923c";
+          ctx.fillStyle = "#f5ff38";
           ctx.fillRect(x - 1, y0, 2, compact ? 5 : 7);
         } else if (st.tags.includes("DOUBLE_STEP")) {
-          ctx.fillStyle = "#ef4444";
+          ctx.fillStyle = "#22c55e";
           ctx.fillRect(x - 1, y0, 2, compact ? 4 : 6);
         } else if (st.tags.includes("TWIST")) {
           ctx.fillStyle = "#71717a";

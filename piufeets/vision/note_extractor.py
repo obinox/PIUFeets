@@ -16,6 +16,7 @@ ProgressCallback = Callable[[float, str], None]
 STRIP_HEIGHT = 180  # vertical samples from receptor_y down to scan_y_bottom
 CHORD_ALIGN_SEC = 0.022
 CHORD_ALIGN_MIX_SEC = 0.032
+CHORD_ALIGN_BOTTOM_SEC = 0.038
 LANE_SAMPLE_W = 4  # horizontal samples per lane inside inner 60% width (25x faster than full-res HSV)
 
 
@@ -461,7 +462,8 @@ def _align_chords_and_number(notes: list[ChartNote]) -> list[ChartNote]:
         dt = n.time_sec - grp[0].time_sec
         same_lane = any(g.lane == n.lane for g in grp)
         has_mix = any(g.kind != n.kind for g in grp)
-        tol = CHORD_ALIGN_MIX_SEC if has_mix else CHORD_ALIGN_SEC
+        is_bottom_lag = (n.lane % 5 in (0, 4)) and any(g.lane % 5 in (1, 2, 3) for g in grp)
+        tol = CHORD_ALIGN_BOTTOM_SEC if is_bottom_lag else (CHORD_ALIGN_MIX_SEC if has_mix else CHORD_ALIGN_SEC)
         if same_lane or dt > tol:
             groups.append([n])
         else:

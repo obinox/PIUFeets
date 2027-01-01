@@ -12,6 +12,7 @@ import {
 import { resolveStyleConfig } from "./presets.js";
 
 const CHORD_WINDOW_SEC = 0.025;
+const BOTTOM_ARROW_CHORD_WINDOW_SEC = 0.040;
 const HOLD_RELEASE_EPS = 0.015;
 const LOW_CONFIDENCE_THRESHOLD = 0.55;
 
@@ -25,10 +26,25 @@ function buildEvents(chart) {
 
   const groups = [];
   for (const note of validNotes) {
-    if (groups.length === 0 || note.time_sec - groups[groups.length - 1][0].time_sec > CHORD_WINDOW_SEC) {
+    if (groups.length === 0) {
+      groups.push([note]);
+      continue;
+    }
+    const grp = groups[groups.length - 1];
+    const dt = note.time_sec - grp[0].time_sec;
+    const sameLane = grp.some((g) => g.lane === note.lane);
+    const isBottomLag =
+      !sameLane &&
+      (note.lane % 5 === 0 || note.lane % 5 === 4) &&
+      grp.some((g) => {
+        const m = g.lane % 5;
+        return m === 1 || m === 2 || m === 3;
+      });
+    const tol = isBottomLag ? BOTTOM_ARROW_CHORD_WINDOW_SEC : CHORD_WINDOW_SEC;
+    if (dt > tol) {
       groups.push([note]);
     } else {
-      groups[groups.length - 1].push(note);
+      grp.push(note);
     }
   }
 

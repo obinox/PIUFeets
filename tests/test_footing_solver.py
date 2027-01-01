@@ -207,3 +207,31 @@ def test_wide_double_splits_and_five_panel_hold_drop() -> None:
     step_5 = hd_plan.steps[-1]
     assert "HOLD_SWITCH" in step_5.tags
     assert {1, 2}.issubset(set(step_5.left_panels) | set(step_5.right_panels))
+
+
+def test_fast_zure_chord_bottom_arrow_lag_merges_and_slides() -> None:
+    # Re:End S21 zure: 7 -> 5 -> (1,9) with 30ms T->B lag, then 9 -> 5 -> (7,3) with 29ms T->B lag
+    zure_chart = _make_chart(
+        [
+            (1, 1.000), (2, 1.086), (3, 1.151), (0, 1.181),
+            (3, 1.569), (2, 1.654), (1, 1.715), (4, 1.744),
+        ],
+        "single",
+    )
+    zure_plan = solve_footing(zure_chart, StyleConfig(preset="standard"))
+    assert len(zure_plan.steps) == 6
+    assert zure_plan.summary.twist_count == 0
+    assert zure_plan.summary.double_step_count == 0
+    assert all(s.facing_deg == 0 for s in zure_plan.steps)
+    assert zure_plan.steps[2].left_panels == [0]
+    assert zure_plan.steps[2].right_panels == [3]
+    assert zure_plan.steps[5].left_panels == [1]
+    assert zure_plan.steps[5].right_panels == [4]
+
+    # Genuine staggered B->T->T hold roll (Uh-Heung S22 style) must NOT merge
+    roll_chart = _make_chart(
+        [(0, 1.000, 1.4), (4, 1.000, 1.4), (1, 1.028, 1.4), (3, 1.058, 1.4)],
+        "single",
+    )
+    roll_plan = solve_footing(roll_chart, StyleConfig(preset="standard"))
+    assert len(roll_plan.steps) == 3

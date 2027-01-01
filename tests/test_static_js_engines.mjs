@@ -511,3 +511,32 @@ test("JS vision pipeline: preserves SV slowdown+accel segments and does not fake
   assert.ok(ch.notes.length >= expected.length - 1, `missing notes: got ${ch.notes.length} of ${expected.length}`);
 });
 
+test("JS footing solver: fast zure chord bottom-arrow lag merges and slides without merging B->T->T rolls", () => {
+  // Re:End S21 zure: 7 -> 5 -> (1,9) with 30ms T->B lag, then 9 -> 5 -> (7,3) with 29ms T->B lag
+  const zurePlan = solveFooting(
+    makeChart(
+      [
+        [1, 1.000], [2, 1.086], [3, 1.151], [0, 1.181],
+        [3, 1.569], [2, 1.654], [1, 1.715], [4, 1.744],
+      ],
+      "single"
+    ),
+    { preset: "standard" }
+  );
+  assert.equal(zurePlan.steps.length, 6);
+  assert.equal(zurePlan.summary.twist_count, 0);
+  assert.equal(zurePlan.summary.double_step_count, 0);
+  assert.ok(zurePlan.steps.every((s) => s.facing_deg === 0));
+  assert.deepEqual(zurePlan.steps[2].left_panels, [0]);
+  assert.deepEqual(zurePlan.steps[2].right_panels, [3]);
+  assert.deepEqual(zurePlan.steps[5].left_panels, [1]);
+  assert.deepEqual(zurePlan.steps[5].right_panels, [4]);
+
+  // Genuine staggered B->T->T hold roll (Uh-Heung S22 style) must NOT merge
+  const rollPlan = solveFooting(
+    makeChart([[0, 1.000, 1.4], [4, 1.000, 1.4], [1, 1.028, 1.4], [3, 1.058, 1.4]], "single"),
+    { preset: "standard" }
+  );
+  assert.equal(rollPlan.steps.length, 3);
+});
+
