@@ -164,7 +164,7 @@ function poseCost(leftPanels, rightPanels, facing, nRequired, weights, mode) {
   const absF = Math.abs(facing);
   if (absF === 45) cost += 0.35 * weights.twist;
   else if (absF === 90) cost += 1.0 * weights.twist;
-  else if (absF === 135) cost += 0.72 * weights.back_twist;
+  else if (absF === 135) cost += 0.85 * weights.back_twist;
   else if (absF === 180) cost += 1.0 * weights.back_twist;
 
   let nBrackets = 0;
@@ -218,7 +218,7 @@ function transitionCost(
     if (isSamePanelJack) {
       dsMult = safeDt <= 0.15 ? Math.min(2.4, 0.28 / safeDt) : 0.35 * Math.pow(0.18 / safeDt, 2.4);
     } else {
-      dsMult = safeDt <= 0.22 ? Math.min(2.4, 0.30 / safeDt) : Math.pow(0.215 / safeDt, 2.6);
+      dsMult = safeDt <= 0.175 ? Math.min(2.4, 0.30 / safeDt) : 1.714 * Math.pow(0.175 / safeDt, 2.4);
       const dtOther = cur.lastMoved === "L" ? dtAvailR : dtAvailL;
       if (dtOther <= 0.045) dsMult *= 0.12;
       else if (dtOther < 0.15 && safeDt >= 0.16) dsMult *= 0.30;

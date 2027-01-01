@@ -33,8 +33,8 @@ test("JS footing solver: basic alternation, 90° twist, and 360° continuous spi
   const feet = basic.steps.map((s) => Object.values(s.assignments)[0].foot);
   for (let i = 1; i < feet.length; i++) assert.notEqual(feet[i], feet[i - 1]);
 
-  // 360° continuous spin
-  const spinChart = makeChart([[4, 0.78], [0, 1.0], [1, 1.22], [3, 1.44], [4, 1.66], [0, 1.88]], "single");
+  // 360° continuous spin at fast spin tempo
+  const spinChart = makeChart([[4, 0.85], [0, 1.0], [1, 1.15], [3, 1.30], [4, 1.45], [0, 1.60]], "single");
   const spinStd = solveFooting(spinChart, { preset: "standard" });
   assert.equal(spinStd.summary.double_step_count, 0);
   assert.ok(spinStd.summary.spin_count >= 1);

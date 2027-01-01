@@ -3,11 +3,11 @@ from __future__ import annotations
 from piufeets.models import PresetName, StyleConfig, StyleWeights
 
 PRESET_WEIGHTS: dict[PresetName, StyleWeights] = {
-    # 정석 틀기: 교대(L/R) 최우선, ±90° 틀기·자연스러운 360° 스핀 허용, 브라켓은 3노트 이상 위주
+    # 정석 틀기: 빠른 교대(L/R)·±90° 틀기 우선, 여유 8비트에서 불필요한 180° 등지기/360° 회전은 더블스텝으로 회피
     "standard": StyleWeights(
-        double_step=12.5,
+        double_step=11.5,
         twist=1.1,
-        back_twist=9.5,
+        back_twist=18.5,
         spin_bonus=0.65,
         bracket=8.5,
         move_speed=1.35,

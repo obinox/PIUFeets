@@ -51,8 +51,8 @@ def test_single_90_degree_twist() -> None:
 
 
 def test_continuous_360_degree_spin() -> None:
-    # Neutral setup (↘ R, ↙ L) followed by full 360° spin around outer corners: ↖ → ↗ → ↘ → ↙
-    seq = [(4, 0.78), (0, 1.0), (1, 1.22), (3, 1.44), (4, 1.66), (0, 1.88)]
+    # Neutral setup (↘ R, ↙ L) followed by fast 360° spin around outer corners: ↖ → ↗ → ↘ → ↙
+    seq = [(4, 0.85), (0, 1.0), (1, 1.15), (3, 1.30), (4, 1.45), (0, 1.60)]
     chart = _make_chart(seq, "single")
     plan_std = solve_footing(chart, StyleConfig(preset="standard"))
 

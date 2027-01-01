@@ -217,7 +217,7 @@ def _pose_cost(
     elif abs_f == 90:
         cost += 1.00 * weights.twist
     elif abs_f == 135:
-        cost += 0.72 * weights.back_twist
+        cost += 0.85 * weights.back_twist
     elif abs_f == 180:
         cost += 1.00 * weights.back_twist
 
@@ -278,10 +278,10 @@ def _transition_cost(
             else:
                 ds_mult = 0.35 * ((0.18 / safe_dt) ** 2.4)
         else:
-            if safe_dt <= 0.22:
+            if safe_dt <= 0.175:
                 ds_mult = min(2.4, 0.30 / safe_dt)
             else:
-                ds_mult = (0.215 / safe_dt) ** 2.6
+                ds_mult = 1.714 * ((0.175 / safe_dt) ** 2.4)
             # If the OTHER foot is currently pinned on an active hold (or just released <0.15s ago),
             # continuing with the free foot is natural PIU technique rather than a forced double-step.
             dt_other = dt_avail_R if cur.last_moved == "L" else dt_avail_L
