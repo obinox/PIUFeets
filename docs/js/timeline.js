@@ -37,7 +37,7 @@ export class TimelineRenderer {
     this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   }
 
-  render({ duration, currentTime, chart, footing, loopA, loopB }) {
+  render({ duration, currentTime, chart, footing, entries, loopA, loopB }) {
     this.duration = duration || 0;
     this.resize();
     const ctx = this.ctx;
@@ -47,6 +47,7 @@ export class TimelineRenderer {
 
     if (!duration || duration <= 0) return;
 
+    // A-B loop region shading
     if (loopA != null && loopB != null && loopB > loopA) {
       const x0 = (loopA / duration) * cw;
       const x1 = (loopB / duration) * cw;
@@ -69,6 +70,51 @@ export class TimelineRenderer {
       ctx.stroke();
     }
 
+    const tracks =
+      entries && entries.length > 0 ? entries : [{ label: "", chart, footing }];
+    const nTracks = tracks.length;
+    const trackH = ch / nTracks;
+
+    for (let tIdx = 0; tIdx < nTracks; tIdx++) {
+      const tr = tracks[tIdx];
+      const y0 = Math.floor(tIdx * trackH);
+      const h = Math.floor((tIdx + 1) * trackH) - y0;
+      this._renderTrack(ctx, {
+        cw,
+        y0,
+        h,
+        duration,
+        chart: tr.chart,
+        footing: tr.footing,
+        label: nTracks > 1 ? tr.label || "" : "",
+        compact: nTracks > 1,
+      });
+      if (tIdx > 0) {
+        ctx.strokeStyle = "#2b2b30";
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(0, y0 + 0.5);
+        ctx.lineTo(cw, y0 + 0.5);
+        ctx.stroke();
+      }
+    }
+
+    // Playhead needle
+    const px = Math.max(0, Math.min(cw, (currentTime / duration) * cw));
+    ctx.strokeStyle = "#e6e6e8";
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(px, 0);
+    ctx.lineTo(px, ch);
+    ctx.stroke();
+  }
+
+  _renderTrack(ctx, { cw, y0, h, duration, chart, footing, label, compact }) {
+    const markerMax = compact ? 6 : 10;
+    const lowH = compact ? 3 : 4;
+    const barAvail = Math.max(4, h - markerMax - lowH - 2);
+
+    // Note density histogram bars
     if (chart && chart.notes && chart.notes.length > 0) {
       const bins = Math.max(40, Math.min(260, Math.floor(cw / 4)));
       const counts = new Float32Array(bins);
@@ -81,47 +127,54 @@ export class TimelineRenderer {
       ctx.fillStyle = "#2b2b33";
       for (let i = 0; i < bins; i++) {
         if (counts[i] <= 0) continue;
-        const bh = Math.max(2, (counts[i] / maxC) * (ch - 18));
-        ctx.fillRect(i * bw, ch - bh - 4, Math.max(1, bw - 1), bh);
+        const bh = Math.max(2, (counts[i] / maxC) * barAvail);
+        ctx.fillRect(i * bw, y0 + h - bh - lowH, Math.max(1, bw - 1), bh);
       }
 
+      // Low-confidence note markers (bottom yellow ticks)
       ctx.fillStyle = "#eab308";
       for (const n of chart.notes) {
         if (n.confidence < 0.55) {
           const x = (n.time_sec / duration) * cw;
-          ctx.fillRect(x - 1, ch - 4, 2, 4);
+          ctx.fillRect(x - 1, y0 + h - lowH, 2, lowH);
         }
       }
     }
 
+    // Pattern markers along top strip of this track
     if (footing && footing.steps) {
       for (const st of footing.steps) {
         const x = (st.time_sec / duration) * cw;
         if (st.tags.includes("SPIN_360")) {
           ctx.fillStyle = "#2dd4bf";
-          ctx.fillRect(x - 1.5, 0, 3, 10);
+          ctx.fillRect(x - 1.5, y0, 3, compact ? 6 : 10);
         } else if (st.tags.includes("BACK_180")) {
           ctx.fillStyle = "#eab308";
-          ctx.fillRect(x - 1, 0, 2, 8);
+          ctx.fillRect(x - 1, y0, 2, compact ? 5 : 8);
         } else if (st.tags.includes("BRACKET")) {
           ctx.fillStyle = "#fb923c";
-          ctx.fillRect(x - 1, 0, 2, 7);
+          ctx.fillRect(x - 1, y0, 2, compact ? 5 : 7);
         } else if (st.tags.includes("DOUBLE_STEP")) {
           ctx.fillStyle = "#ef4444";
-          ctx.fillRect(x - 1, 0, 2, 6);
+          ctx.fillRect(x - 1, y0, 2, compact ? 4 : 6);
         } else if (st.tags.includes("TWIST")) {
           ctx.fillStyle = "#71717a";
-          ctx.fillRect(x - 0.5, 0, 1.5, 5);
+          ctx.fillRect(x - 0.5, y0, 1.5, compact ? 3 : 5);
         }
       }
     }
 
-    const px = Math.max(0, Math.min(cw, (currentTime / duration) * cw));
-    ctx.strokeStyle = "#e6e6e8";
-    ctx.lineWidth = 1.5;
-    ctx.beginPath();
-    ctx.moveTo(px, 0);
-    ctx.lineTo(px, ch);
-    ctx.stroke();
+    if (label) {
+      ctx.save();
+      ctx.font = '600 9.5px "JetBrains Mono", monospace';
+      const tw = ctx.measureText(label).width;
+      ctx.fillStyle = "rgba(15, 15, 18, 0.78)";
+      ctx.fillRect(4, y0 + 3, tw + 8, 13);
+      ctx.fillStyle = "#a1a1aa";
+      ctx.textAlign = "left";
+      ctx.textBaseline = "middle";
+      ctx.fillText(label, 8, y0 + 9.5);
+      ctx.restore();
+    }
   }
 }

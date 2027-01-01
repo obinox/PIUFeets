@@ -946,11 +946,15 @@ function tick() {
     state.lastStepIdx = stepIdx;
     updateStepTagsUI(inspFooting ? inspFooting.steps : null, stepIdx, tNow);
 
+    const timelineEntries = visiblePfs.map((pf) => ({
+      label: pf.label || pf.id.toUpperCase(),
+      chart: state.charts[pf.id],
+      footing: state.footings[pf.id],
+    }));
     timeline.render({
       duration: dur,
       currentTime: rawT,
-      chart: inspChart,
-      footing: inspFooting,
+      entries: timelineEntries,
       loopA: state.loopA,
       loopB: state.loopB,
     });
