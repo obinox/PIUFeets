@@ -7,7 +7,10 @@ import { solveFooting } from "../docs/js/footing/solver.js";
 import { encodeRgbaToPacked } from "../docs/js/vision/color_masks.js";
 import { detectLayoutFromPacked } from "../docs/js/vision/layout_detector.js";
 import { createBufferedSliceReader, parseMp4VideoTrack } from "../docs/js/vision/mp4_demuxer.js";
-import { extractChartsFromPacked } from "../docs/js/vision/note_extractor.js";
+import {
+  calibrateWithReceptorFlash,
+  extractChartsFromPacked,
+} from "../docs/js/vision/note_extractor.js";
 import { extractYouTubeId, parseDifficultyHints } from "../docs/js/youtube.js";
 
 function makeChart(items, mode = "single") {
@@ -538,5 +541,76 @@ test("JS footing solver: fast zure chord bottom-arrow lag merges and slides with
     { preset: "standard" }
   );
   assert.equal(rollPlan.steps.length, 3);
+});
+
+test("JS receptor flash calibration aligns inter-lane offsets and ignores beat pulse", () => {
+  const fps = 50.0;
+  const nEval = 1000;
+  const nLanes = 5;
+  const rec = new Float32Array(nEval * nLanes);
+
+  // Common-mode beat-sync pulse every 0.5s across all 5 lanes
+  for (let f = 0; f < nEval; f++) {
+    const phase = (f / fps) % 0.5;
+    if (phase < 0.09) {
+      const val = 0.55 * (1.0 - phase / 0.09);
+      for (let k = 0; k < nLanes; k++) rec[f * nLanes + k] = val;
+    }
+  }
+
+  const addFlash = (lane, tTrue) => {
+    const f0 = Math.round(tTrue * fps);
+    for (let df = 0; df < 8; df++) {
+      const idx = f0 + df;
+      if (idx >= 0 && idx < nEval) {
+        const amp = 0.85 * (1.0 - df / 8.0);
+        rec[idx * nLanes + lane] = Math.min(1.0, rec[idx * nLanes + lane] + amp);
+      }
+    }
+  };
+
+  const offsets = { 0: 0.020, 4: 0.020, 1: -0.015, 3: -0.015, 2: 0.0 };
+  const notes = [];
+  const truth = new Map();
+  let nid = 0;
+  const push = (lane, tTrue) => {
+    addFlash(lane, tTrue);
+    const id = `n_${String(nid++).padStart(4, "0")}`;
+    truth.set(id, tTrue);
+    notes.push({
+      id,
+      lane,
+      time_sec: Number((tTrue + offsets[lane]).toFixed(4)),
+      end_sec: null,
+      kind: "tap",
+      confidence: 0.95,
+      source: "auto",
+    });
+  };
+
+  for (let i = 0; i < 5; i++) {
+    const base = 1.15 + i * 2.5;
+    push(0, base);
+    push(4, base + 0.45);
+    push(1, base + 0.90);
+    push(3, base + 1.35);
+    push(2, base + 1.80);
+  }
+  const chordT = 15.15;
+  push(1, chordT);
+  push(4, chordT);
+  const chordIds = [notes[notes.length - 2].id, notes[notes.length - 1].id];
+
+  const cal = calibrateWithReceptorFlash(notes, rec, nEval, nLanes, 0.0, fps);
+  const byId = new Map(cal.map((n) => [n.id, n]));
+  for (const [id, tTrue] of truth.entries()) {
+    assert.ok(Math.abs(byId.get(id).time_sec - tTrue) < 0.010, `${id}: got ${byId.get(id).time_sec}, expected ${tTrue}`);
+  }
+  const chordSpread = Math.abs(byId.get(chordIds[0]).time_sec - byId.get(chordIds[1]).time_sec);
+  assert.ok(chordSpread < 0.010, `chord spread stayed ${(chordSpread * 1000).toFixed(1)}ms`);
+
+  // No-flash graceful no-op
+  const uncal = calibrateWithReceptorFlash(notes, new Float32Array(nEval * nLanes), nEval, nLanes, 0.0, fps);
+  assert.deepEqual(uncal.map((n) => n.time_sec), notes.map((n) => n.time_sec));
 });
 

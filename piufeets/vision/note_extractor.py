@@ -31,6 +31,7 @@ def _extract_spacetime_strips(
     Returns:
       - strips_by_pf[pf.id]: float32 array of shape (T, n_lanes, STRIP_HEIGHT)
         where row 0 corresponds to y = pf.receptor_y and row STRIP_HEIGHT-1 to y = pf.scan_y_bottom.
+      - receptor_by_pf[pf.id]: float32 array of shape (T, n_lanes) with pure-white receptor flash score.
       - fps: video frame rate
     """
     cap = cv2.VideoCapture(str(video_path))
@@ -47,7 +48,9 @@ def _extract_spacetime_strips(
 
         # Precompute pixel ROIs per playfield & lane
         pf_rois: dict[str, tuple[int, int, list[tuple[int, int, str]]]] = {}
+        rec_rois: dict[str, tuple[int, int, list[tuple[int, int]]]] = {}
         buffers: dict[str, list[np.ndarray]] = {}
+        rec_buffers: dict[str, list[np.ndarray]] = {}
         for pf in layout.playfields:
             y0 = max(0, int(round(pf.receptor_y * h)))
             y1 = min(h, max(y0 + 16, int(round(pf.scan_y_bottom * h))))
@@ -60,6 +63,20 @@ def _extract_spacetime_strips(
                 lane_slices.append((x0, x1, lane_color_name(k)))
             pf_rois[pf.id] = (y0, y1, lane_slices)
             buffers[pf.id] = []
+
+            ry = int(round(pf.receptor_y * h))
+            rh = max(3, int(round(pf.lane_width * w * 0.35)))
+            rw = max(3, int(round(pf.lane_width * w * 0.28)))
+            ry0 = max(0, ry - rh)
+            ry1 = min(h, max(ry0 + 2, ry + rh))
+            rec_lanes: list[tuple[int, int]] = []
+            for lx in pf.lane_x:
+                cx = int(round(lx * w))
+                rx0 = max(0, cx - rw)
+                rx1 = min(w, max(rx0 + 2, cx + rw))
+                rec_lanes.append((rx0, rx1))
+            rec_rois[pf.id] = (ry0, ry1, rec_lanes)
+            rec_buffers[pf.id] = []
 
         frame_idx = 0
         while True:
@@ -86,6 +103,19 @@ def _extract_spacetime_strips(
                     row_strips[k] = 0.5 * (part[:, -1] + part[:, -2])
                 buffers[pf.id].append(row_strips)
 
+                ry0, ry1, rec_lanes = rec_rois[pf.id]
+                rpack = np.empty((6, n_lanes * 6, 3), dtype=np.uint8)
+                for k, (rx0, rx1) in enumerate(rec_lanes):
+                    rpack[:, k * 6 : (k + 1) * 6] = cv2.resize(
+                        frame[ry0:ry1, rx0:rx1], (6, 6), interpolation=cv2.INTER_AREA
+                    )
+                min_rgb = rpack.min(axis=2).astype(np.float32) / 255.0
+                white = np.clip((min_rgb - 0.78) / 0.20, 0.0, 1.0)
+                rec_row = np.empty(n_lanes, dtype=np.float32)
+                for k in range(n_lanes):
+                    rec_row[k] = float(white[:, k * 6 : (k + 1) * 6].mean())
+                rec_buffers[pf.id].append(rec_row)
+
             frame_idx += 1
             if progress_cb and total_frames > 0 and frame_idx % 45 == 0:
                 progress_cb(
@@ -97,7 +127,11 @@ def _extract_spacetime_strips(
             pf_id: np.stack(buf, axis=0) if buf else np.zeros((0, 5, STRIP_HEIGHT), dtype=np.float32)
             for pf_id, buf in buffers.items()
         }
-        return strips_by_pf, fps
+        receptor_by_pf = {
+            pf_id: np.stack(buf, axis=0) if buf else np.zeros((0, len(rec_rois[pf_id][2])), dtype=np.float32)
+            for pf_id, buf in rec_buffers.items()
+        }
+        return strips_by_pf, receptor_by_pf, fps
     finally:
         cap.release()
 
@@ -604,6 +638,123 @@ def _quantize_notes_96th(
     return snapped
 
 
+def _calibrate_with_receptor_flash(
+    notes: list[ChartNote],
+    receptor_flash: np.ndarray | None,
+    fps: float,
+) -> list[ChartNote]:
+    """
+    Auto-calibrate per-color-group timing offsets (blue: 1/3, red: 7/9, yellow: 5)
+    using pure-white receptor explosion onsets on clean isolated notes.
+    """
+    if (
+        not notes
+        or receptor_flash is None
+        or receptor_flash.ndim != 2
+        or receptor_flash.shape[0] < 15
+        or receptor_flash.shape[1] == 0
+    ):
+        return notes
+
+    n_frames, n_lanes = receptor_flash.shape
+    sorted_rec = np.sort(receptor_flash, axis=1)
+    bg_col = min(1, n_lanes - 1)
+    net = np.maximum(0.0, receptor_flash - sorted_rec[:, bg_col : bg_col + 1])
+    ds = np.diff(net, axis=0, prepend=net[:1])
+
+    by_lane_t: dict[int, list[float]] = {k: [] for k in range(n_lanes)}
+    for n in notes:
+        if 0 <= n.lane < n_lanes:
+            by_lane_t[n.lane].append(n.time_sec)
+
+    def _group_name(lane: int) -> str:
+        m = lane % 5
+        if m in (0, 4):
+            return "blue"
+        if m == 2:
+            return "yellow"
+        return "red"
+
+    deltas: dict[str, list[float]] = {"blue": [], "red": [], "yellow": []}
+    pre_win = int(round(fps * 0.04))
+    post_win = int(round(fps * 0.09))
+
+    for n in notes:
+        if n.confidence < 0.65:
+            continue
+        k = n.lane
+        if k < 0 or k >= n_lanes:
+            continue
+        if any(0.001 < (n.time_sec - t2) < 0.24 for t2 in by_lane_t[k]):
+            continue
+        if any(
+            any(-0.16 < (t2 - n.time_sec) < 0.08 for t2 in by_lane_t[ak])
+            for ak in (k - 1, k + 1)
+            if 0 <= ak < n_lanes
+        ):
+            continue
+
+        c_f = int(round(n.time_sec * fps))
+        lo = max(1, c_f - pre_win)
+        hi = min(n_frames - 2, c_f + post_win)
+        if hi <= lo + 2:
+            continue
+        if float(np.median(net[max(0, lo - 3) : lo + 1, k])) > 0.20:
+            continue
+
+        seg = ds[lo:hi, k]
+        rel_pk = int(np.argmax(seg))
+        pk_val = float(seg[rel_pk])
+        if pk_val < 0.10:
+            continue
+        idx = lo + rel_pk
+        if float(net[min(n_frames - 1, idx + 1), k]) < 0.25:
+            continue
+
+        sub = float(idx)
+        if 1 <= idx < n_frames - 1:
+            yl, yc, yr = float(ds[idx - 1, k]), float(ds[idx, k]), float(ds[idx + 1, k])
+            den = yl - 2.0 * yc + yr
+            if abs(den) > 1e-6:
+                sub += float(np.clip(0.5 * (yl - yr) / den, -0.5, 0.5))
+        deltas[_group_name(k)].append((sub / fps) - n.time_sec)
+
+    group_stats: dict[str, tuple[float, float, int, bool]] = {}
+    reliable_meds: list[float] = []
+    for gname in ("blue", "red", "yellow"):
+        arr = deltas[gname]
+        if len(arr) >= 5:
+            med = float(np.median(arr))
+            iqr = float(np.percentile(arr, 75) - np.percentile(arr, 25))
+            reliable = iqr <= 0.036
+            group_stats[gname] = (med, iqr, len(arr), reliable)
+            if reliable:
+                reliable_meds.append(med)
+        else:
+            group_stats[gname] = (0.0, float("inf"), len(arr), False)
+
+    if not reliable_meds:
+        return notes
+
+    global_med = float(np.clip(np.median(reliable_meds), -0.045, 0.075))
+    shifts: dict[str, float] = {}
+    for gname in ("blue", "red", "yellow"):
+        med, _, _, reliable = group_stats[gname]
+        shifts[gname] = (
+            float(np.clip(np.clip(med, global_med - 0.040, global_med + 0.040), -0.045, 0.075))
+            if reliable
+            else global_med
+        )
+
+    out: list[ChartNote] = []
+    for n in notes:
+        shift = shifts[_group_name(n.lane)]
+        new_t = round(max(0.0, n.time_sec + shift), 4)
+        new_end = round(max(new_t + 0.04, n.end_sec + shift), 4) if n.end_sec is not None else None
+        out.append(n.model_copy(update={"time_sec": new_t, "end_sec": new_end}))
+    return out
+
+
 def extract_chart_for_playfield(
     video_id: str,
     pf: PlayfieldLayout,
@@ -611,6 +762,7 @@ def extract_chart_for_playfield(
     fps: float,
     min_note_t: float | None = None,
     max_note_t: float | None = None,
+    receptor_flash: np.ndarray | None = None,
 ) -> ChartData:
     """Run Pass 2 & Pass 3 on pre-extracted spacetime strips for one playfield."""
     v_arr, segments = _estimate_scroll_velocity(raw_strips, fps, pf)
@@ -624,7 +776,8 @@ def extract_chart_for_playfield(
         hi = max_note_t if max_note_t is not None else 1e9
         all_notes = [n for n in all_notes if lo <= n.time_sec <= hi]
 
-    quantized = _quantize_notes_96th(all_notes, v_arr=v_arr, fps=fps)
+    calibrated = _calibrate_with_receptor_flash(all_notes, receptor_flash, fps)
+    quantized = _quantize_notes_96th(calibrated, v_arr=v_arr, fps=fps)
     final_notes = _align_chords_and_number(quantized)
     return ChartData(
         video_id=video_id,
@@ -643,7 +796,9 @@ def extract_all_charts(
     progress_cb: ProgressCallback | None = None,
 ) -> dict[str, ChartData]:
     """Decode video once and extract ChartData for every playfield in layout."""
-    strips_by_pf, fps = _extract_spacetime_strips(video_path, layout, progress_cb=progress_cb)
+    strips_by_pf, receptor_by_pf, fps = _extract_spacetime_strips(
+        video_path, layout, progress_cb=progress_cb
+    )
     charts: dict[str, ChartData] = {}
     n_pfs = max(1, len(layout.playfields))
     min_note_t = layout.play_start_sec + 0.40
@@ -661,6 +816,7 @@ def extract_all_charts(
             fps=fps,
             min_note_t=min_note_t,
             max_note_t=max_note_t,
+            receptor_flash=receptor_by_pf[pf.id],
         )
     if progress_cb:
         progress_cb(1.0, "노트 추출 완료")

@@ -807,6 +807,203 @@ function quantizeNotes96th(notes, vPerEval = null, t0 = 0) {
   });
 }
 
+function extractReceptorFlashEval(packedFrames, timestamps, width, height, pf, t0, nEval) {
+  const nRaw = packedFrames.length;
+  const nLanes = pf.lane_x.length;
+  const out = new Float32Array(nEval * nLanes);
+  if (nRaw === 0 || nEval === 0 || nLanes === 0) return out;
+
+  const ry = Math.round(pf.receptor_y * height);
+  const rh = Math.max(2, Math.round(pf.lane_width * width * 0.35));
+  const rw = Math.max(2, Math.round(pf.lane_width * width * 0.28));
+  const y0 = Math.max(0, ry - rh);
+  const y1 = Math.min(height - 1, ry + rh);
+  const lanes = pf.lane_x.map((lx) => {
+    const cx = Math.round(lx * width);
+    return {
+      x0: Math.max(0, cx - rw),
+      x1: Math.min(width - 1, cx + rw),
+    };
+  });
+
+  const rawFlash = new Float32Array(nRaw * nLanes);
+  for (let f = 0; f < nRaw; f++) {
+    const fr = packedFrames[f];
+    const rowBase = f * nLanes;
+    for (let k = 0; k < nLanes; k++) {
+      const { x0, x1 } = lanes[k];
+      let sum = 0;
+      let cnt = 0;
+      for (let y = y0; y <= y1; y++) {
+        const off = y * width;
+        for (let x = x0; x <= x1; x++) {
+          const v = fr[off + x];
+          if ((v >> 6) === 0) sum += (v & 63) / 63.0;
+          cnt++;
+        }
+      }
+      rawFlash[rowBase + k] = cnt > 0 ? sum / cnt : 0;
+    }
+  }
+
+  let rIdx = 0;
+  for (let e = 0; e < nEval; e++) {
+    const te = t0 + e / EVAL_FPS;
+    while (rIdx + 1 < nRaw && timestamps[rIdx + 1] <= te) rIdx++;
+    const outOff = e * nLanes;
+    if (rIdx + 1 >= nRaw || te <= timestamps[0]) {
+      const srcOff = (te <= timestamps[0] ? 0 : nRaw - 1) * nLanes;
+      for (let k = 0; k < nLanes; k++) out[outOff + k] = rawFlash[srcOff + k];
+    } else {
+      const tA = timestamps[rIdx];
+      const tB = timestamps[rIdx + 1];
+      const alpha = tB > tA + 1e-6 ? Math.max(0, Math.min(1, (te - tA) / (tB - tA))) : 0;
+      const offA = rIdx * nLanes;
+      const offB = (rIdx + 1) * nLanes;
+      for (let k = 0; k < nLanes; k++) {
+        out[outOff + k] = rawFlash[offA + k] * (1 - alpha) + rawFlash[offB + k] * alpha;
+      }
+    }
+  }
+  return out;
+}
+
+export function calibrateWithReceptorFlash(notes, recFlash, nEval, nLanes, t0, evalFps = EVAL_FPS) {
+  if (!notes || notes.length === 0 || !recFlash || nEval < 15 || nLanes <= 0) {
+    return notes;
+  }
+
+  // Common-mode removal: subtract per-frame 2nd-lowest lane flash to cancel beat-sync pulsing.
+  const net = new Float32Array(nEval * nLanes);
+  const bgCol = Math.min(1, nLanes - 1);
+  const rowTmp = new Float32Array(nLanes);
+  for (let f = 0; f < nEval; f++) {
+    const off = f * nLanes;
+    for (let k = 0; k < nLanes; k++) rowTmp[k] = recFlash[off + k];
+    rowTmp.sort();
+    const bg = rowTmp[bgCol];
+    for (let k = 0; k < nLanes; k++) {
+      const d = recFlash[off + k] - bg;
+      net[off + k] = d > 0 ? d : 0;
+    }
+  }
+
+  const ds = new Float32Array(nEval * nLanes);
+  for (let f = 1; f < nEval; f++) {
+    const off = f * nLanes;
+    const prev = (f - 1) * nLanes;
+    for (let k = 0; k < nLanes; k++) ds[off + k] = net[off + k] - net[prev + k];
+  }
+
+  const byLaneT = Array.from({ length: nLanes }, () => []);
+  for (const n of notes) {
+    if (n.lane >= 0 && n.lane < nLanes) byLaneT[n.lane].push(n.time_sec);
+  }
+
+  const groupName = (lane) => {
+    const m = lane % 5;
+    if (m === 0 || m === 4) return "blue";
+    if (m === 2) return "yellow";
+    return "red";
+  };
+
+  const deltas = { blue: [], red: [], yellow: [] };
+  const preWin = Math.round(evalFps * 0.04);
+  const postWin = Math.round(evalFps * 0.09);
+
+  for (const n of notes) {
+    if (n.confidence < 0.65) continue;
+    const k = n.lane;
+    if (k < 0 || k >= nLanes) continue;
+    // Same-lane isolation
+    if (byLaneT[k].some((t2) => n.time_sec - t2 > 0.001 && n.time_sec - t2 < 0.24)) continue;
+    // Adjacent-lane isolation
+    let adjBusy = false;
+    for (const ak of [k - 1, k + 1]) {
+      if (ak < 0 || ak >= nLanes) continue;
+      if (byLaneT[ak].some((t2) => t2 - n.time_sec > -0.16 && t2 - n.time_sec < 0.08)) {
+        adjBusy = true;
+        break;
+      }
+    }
+    if (adjBusy) continue;
+
+    const cF = Math.round((n.time_sec - t0) * evalFps);
+    const lo = Math.max(1, cF - preWin);
+    const hi = Math.min(nEval - 2, cF + postWin);
+    if (hi <= lo + 2) continue;
+
+    // Quiet pre-baseline check
+    const preVals = [];
+    for (let f = Math.max(0, lo - 3); f <= lo; f++) preVals.push(net[f * nLanes + k]);
+    preVals.sort((a, b) => a - b);
+    if (percentileSorted(preVals, 0.5) > 0.20) continue;
+
+    let relPk = 0;
+    let pkVal = -Infinity;
+    for (let f = lo; f < hi; f++) {
+      const v = ds[f * nLanes + k];
+      if (v > pkVal) {
+        pkVal = v;
+        relPk = f - lo;
+      }
+    }
+    if (pkVal < 0.10) continue;
+
+    const idx = lo + relPk;
+    if (net[Math.min(nEval - 1, idx + 1) * nLanes + k] < 0.25) continue;
+
+    let sub = idx;
+    if (idx >= 1 && idx < nEval - 1) {
+      const yl = ds[(idx - 1) * nLanes + k];
+      const yc = ds[idx * nLanes + k];
+      const yr = ds[(idx + 1) * nLanes + k];
+      const den = yl - 2 * yc + yr;
+      if (Math.abs(den) > 1e-6) {
+        sub += Math.max(-0.5, Math.min(0.5, (0.5 * (yl - yr)) / den));
+      }
+    }
+    deltas[groupName(k)].push(t0 + sub / evalFps - n.time_sec);
+  }
+
+  const groupStats = {};
+  const reliableMeds = [];
+  for (const g of ["blue", "red", "yellow"]) {
+    const arr = deltas[g];
+    if (arr.length >= 5) {
+      arr.sort((a, b) => a - b);
+      const med = percentileSorted(arr, 0.5);
+      const iqr = percentileSorted(arr, 0.75) - percentileSorted(arr, 0.25);
+      const reliable = iqr <= 0.036;
+      groupStats[g] = { med, iqr, count: arr.length, reliable };
+      if (reliable) reliableMeds.push(med);
+    } else {
+      groupStats[g] = { med: 0, iqr: Infinity, count: arr.length, reliable: false };
+    }
+  }
+
+  if (reliableMeds.length === 0) return notes;
+  reliableMeds.sort((a, b) => a - b);
+  const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+  const globalMed = clamp(percentileSorted(reliableMeds, 0.5), -0.045, 0.075);
+
+  const shifts = {};
+  for (const g of ["blue", "red", "yellow"]) {
+    const st = groupStats[g];
+    shifts[g] = st.reliable
+      ? clamp(clamp(st.med, globalMed - 0.040, globalMed + 0.040), -0.045, 0.075)
+      : globalMed;
+  }
+
+  return notes.map((n) => {
+    const shift = shifts[groupName(n.lane)];
+    const newT = Number(Math.max(0, n.time_sec + shift).toFixed(4));
+    const newEnd =
+      n.end_sec != null ? Number(Math.max(newT + 0.04, n.end_sec + shift).toFixed(4)) : null;
+    return { ...n, time_sec: newT, end_sec: newEnd };
+  });
+}
+
 export function extractChartsFromPacked({
   videoId,
   packedFrames,
@@ -843,7 +1040,9 @@ export function extractChartsFromPacked({
     const minNoteT = (layout.play_start_sec || 0) + 0.40;
     const maxNoteT = (layout.play_end_sec || Infinity) + 0.15;
     const inWindow = allNotes.filter((n) => n.time_sec >= minNoteT && n.time_sec <= maxNoteT);
-    const quantized = quantizeNotes96th(inWindow, vPerEval, t0);
+    const recFlash = extractReceptorFlashEval(packedFrames, timestamps, width, height, pf, t0, nEval);
+    const calibrated = calibrateWithReceptorFlash(inWindow, recFlash, nEval, strips.length, t0, EVAL_FPS);
+    const quantized = quantizeNotes96th(calibrated, vPerEval, t0);
     const aligned = alignChordsAndNumber(quantized);
 
     charts[pf.id] = {

@@ -144,3 +144,81 @@ def test_vision_double_10_lanes(tmp_path: Path) -> None:
     assert m == len(double_notes), f"matched={m}, fp={fp}, fn={fn}, det={charts['double'].notes}"
     assert fp == 0
     assert max(errs) < 0.030
+
+
+def test_receptor_flash_calibration_aligns_interlane_offsets_and_ignores_beat_pulse() -> None:
+    import numpy as np
+    from piufeets.models import ChartNote
+    from piufeets.vision.note_extractor import _calibrate_with_receptor_flash
+
+    fps = 60.0
+    n_frames = 1200
+    rec = np.zeros((n_frames, 5), dtype=np.float32)
+
+    # Strong common-mode beat-sync pulse every 0.5s across all 5 lanes (amplitude 0.55)
+    for f in range(n_frames):
+        t = f / fps
+        phase = t % 0.5
+        if phase < 0.09:
+            rec[f, :] = 0.55 * (1.0 - phase / 0.09)
+
+    def _add_flash(lane: int, t_true: float) -> None:
+        f0 = int(round(t_true * fps))
+        for df in range(9):
+            idx = f0 + df
+            if 0 <= idx < n_frames:
+                amp = 0.85 * (1.0 - df / 9.0)
+                rec[idx, lane] = min(1.0, max(rec[idx, lane], 0.0) + amp)
+
+    # Systematic scroll offsets: blue +20ms late, red -15ms early, yellow 0ms
+    offsets = {0: 0.020, 4: 0.020, 1: -0.015, 3: -0.015, 2: 0.0}
+    notes: list[ChartNote] = []
+    truth: dict[str, float] = {}
+    nid = 0
+
+    def _push(lane: int, t_true: float) -> None:
+        nonlocal nid
+        _add_flash(lane, t_true)
+        cid = f"n_{nid:04d}"
+        nid += 1
+        truth[cid] = t_true
+        notes.append(
+            ChartNote(
+                id=cid,
+                lane=lane,
+                time_sec=round(t_true + offsets[lane], 4),
+                end_sec=None,
+                kind="tap",
+                confidence=0.95,
+                source="auto",
+            )
+        )
+
+    # Isolated notes for each color group (well spaced to pass same-lane & adjacent-lane isolation)
+    for i in range(5):
+        base = 1.15 + i * 2.5
+        _push(0, base)
+        _push(4, base + 0.45)
+        _push(1, base + 0.90)
+        _push(3, base + 1.35)
+        _push(2, base + 1.80)
+
+    # Add a simultaneous red+blue chord (35ms apart before calibration)
+    chord_t = 15.15
+    _push(1, chord_t)
+    _push(4, chord_t)
+    chord_ids = [n.id for n in notes[-2:]]
+
+    cal = _calibrate_with_receptor_flash(notes, rec, fps)
+    by_id = {n.id: n for n in cal}
+    for cid, t_true in truth.items():
+        assert abs(by_id[cid].time_sec - t_true) < 0.008, (
+            f"{cid}: got {by_id[cid].time_sec}, expected {t_true}"
+        )
+
+    chord_spread = abs(by_id[chord_ids[0]].time_sec - by_id[chord_ids[1]].time_sec)
+    assert chord_spread < 0.008, f"chord spread stayed {chord_spread*1000:.1f}ms"
+
+    # Graceful no-op fallback when no receptor flashes exist
+    uncal = _calibrate_with_receptor_flash(notes, np.zeros_like(rec), fps)
+    assert [(n.id, n.time_sec) for n in uncal] == [(n.id, n.time_sec) for n in notes]

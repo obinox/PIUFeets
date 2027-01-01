@@ -365,7 +365,7 @@ export function detectLayoutFromPacked({
     sampleIndices.push(idx);
     const fr = packedFrames[idx];
     for (let i = 0; i < nPixels; i++) {
-      if ((fr[i] & 63) > 12) litCounts[i]++;
+      if ((fr[i] >> 6) !== 0 && (fr[i] & 63) > 12) litCounts[i]++;
     }
   }
 

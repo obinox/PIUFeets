@@ -31,15 +31,18 @@ export function encodeRgbaToPacked(rgba, width, height, outPacked = null, outGra
       continue;
     }
     const minC = r < g ? (r < b ? r : b) : g < b ? g : b;
+    // Pure-white receptor flash core (min(R,G,B) > 199 => s < 0.22, disjoint from colored arrows)
+    // packed into unused class-0 bits 0..5.
+    const whiteScore = minC > 199 ? Math.min(63, Math.round(((minC - 199) / 51) * 63)) : 0;
     const delta = maxC - minC;
     if (delta === 0) {
-      packed[i] = 0;
+      packed[i] = whiteScore;
       continue;
     }
 
     const s = delta / maxC;
     if (s < 0.25) {
-      packed[i] = 0;
+      packed[i] = whiteScore;
       continue;
     }
 
@@ -58,7 +61,7 @@ export function encodeRgbaToPacked(rgba, width, height, outPacked = null, outGra
     const svGate =
       Math.min(1.0, (s - 0.25) / 0.42) * Math.min(1.0, (v - 0.20) / 0.45);
     if (svGate <= 0.02) {
-      packed[i] = 0;
+      packed[i] = whiteScore;
       continue;
     }
 
@@ -88,7 +91,7 @@ export function encodeRgbaToPacked(rgba, width, height, outPacked = null, outGra
       cls = 3;
     }
 
-    packed[i] = cls === 0 ? 0 : (cls << 6) | Math.min(63, Math.round(best * 63));
+    packed[i] = cls === 0 ? whiteScore : (cls << 6) | Math.min(63, Math.round(best * 63));
   }
   return packed;
 }
