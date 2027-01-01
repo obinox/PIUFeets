@@ -9,6 +9,30 @@ const IDB_STORE = "handles";
 const IDB_KEY = "root_dir";
 const VIDEO_EXT_RE = /\.(mp4|webm|m4v|mov|mkv)$/i;
 const YT_ID_RE = /^[A-Za-z0-9_-]{11}$/;
+const PREFIX_TAG_RE = /^\s*\[[^\]]+\]\s*/;
+const DIFF_TAG_RE = /\b([SD])(\d{1,2})\b/i;
+
+function compareVideoTitles(aTitle, bTitle) {
+  const parse = (t) => {
+    const stripped = (t || "").replace(PREFIX_TAG_RE, "").trim();
+    const m = DIFF_TAG_RE.exec(stripped);
+    if (m) {
+      return {
+        base: stripped.slice(0, m.index).trim(),
+        modeRank: m[1].toUpperCase() === "S" ? 0 : 1,
+        level: Number(m[2]),
+      };
+    }
+    return { base: stripped, modeRank: 2, level: 999 };
+  };
+  const pa = parse(aTitle);
+  const pb = parse(bTitle);
+  const baseCmp = pa.base.localeCompare(pb.base, "ko", { numeric: true, sensitivity: "base" });
+  if (baseCmp !== 0) return baseCmp;
+  if (pa.modeRank !== pb.modeRank) return pa.modeRank - pb.modeRank;
+  if (pa.level !== pb.level) return pa.level - pb.level;
+  return (aTitle || "").localeCompare(bTitle || "", "ko", { numeric: true, sensitivity: "base" });
+}
 
 export function supportsDirectoryPicker() {
   return typeof window !== "undefined" && typeof window.showDirectoryPicker === "function";
@@ -229,7 +253,7 @@ export async function scanLocalFolder(dirHandle) {
 
   entries.sort((a, b) => {
     if (a.hasChart !== b.hasChart) return a.hasChart ? -1 : 1;
-    return a.title.localeCompare(b.title, "ko");
+    return compareVideoTitles(a.title, b.title);
   });
   return entries;
 }
@@ -313,7 +337,7 @@ export async function scanFileListFallback(fileList) {
 
   entries.sort((a, b) => {
     if (a.hasChart !== b.hasChart) return a.hasChart ? -1 : 1;
-    return a.title.localeCompare(b.title, "ko");
+    return compareVideoTitles(a.title, b.title);
   });
   return entries;
 }

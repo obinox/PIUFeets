@@ -1,9 +1,29 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 from piufeets.models import ChartData, FootSide, LayoutData, VideoMeta
+
+_PREFIX_TAG_RE = re.compile(r"^\s*\[[^\]]+\]\s*")
+_DIFF_TAG_RE = re.compile(r"\b([SD])(\d{1,2})\b", re.IGNORECASE)
+
+
+def _video_sort_key(meta: VideoMeta) -> tuple[str, int, int, list[tuple[int, int | str]]]:
+    title = meta.title or meta.video_id
+    stripped = _PREFIX_TAG_RE.sub("", title).strip()
+    m = _DIFF_TAG_RE.search(stripped)
+    if m:
+        song_base = stripped[: m.start()].strip().lower()
+        mode_rank = 0 if m.group(1).upper() == "S" else 1
+        level_num = int(m.group(2))
+    else:
+        song_base = stripped.lower()
+        mode_rank = 2
+        level_num = 999
+    nat = [(0, int(p)) if p.isdigit() else (1, p) for p in re.split(r"(\d+)", title.lower()) if p]
+    return (song_base, mode_rank, level_num, nat)
 
 
 class CacheStorage:
@@ -98,5 +118,5 @@ class CacheStorage:
             meta = self.load_meta(child.name)
             if meta is not None and self.has_video(child.name):
                 items.append(meta)
-        items.sort(key=lambda m: m.created_at or "", reverse=True)
+        items.sort(key=_video_sort_key)
         return items
