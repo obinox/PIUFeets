@@ -43,8 +43,8 @@ FACINGS: tuple[int, ...] = (0, 45, 90, 135, 180, -135, -90, -45)
 # - Double center bridge (P1↗-P2↖, P1↘-P2↙) = 1.0
 MAX_BRACKET_DIST: float = 1.45
 
-# Max comfortable Euclidean grid span between Left and Right foot centroids.
-MAX_FOOT_SPAN: float = 3.65
+# Max comfortable Euclidean grid span between Left and Right foot centroids (covers full Double pad diagonal ~5.385).
+MAX_FOOT_SPAN: float = 5.45
 
 
 def lane_count_for_mode(mode: ModeType) -> int:

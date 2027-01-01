@@ -184,3 +184,26 @@ def test_impossible_5_note_chord_marks_unresolved_without_crashing() -> None:
     assert "UNRESOLVED" in plan.steps[1].tags
     assert len(plan.steps[0].assignments) == 1
     assert len(plan.steps[2].assignments) == 1
+
+
+def test_wide_double_splits_and_five_panel_hold_drop() -> None:
+    # Wide Double jump P1 UL(1) + P2 UR(8) (span=5.0) and wide 4-panel bracket (1,2)+(7,8) (span=4.0)
+    wide_chart = _make_chart(
+        [(1, 1.0), (8, 1.0), (1, 1.5), (2, 1.5), (7, 1.5), (8, 1.5)],
+        "double",
+    )
+    wide_plan = solve_footing(wide_chart, StyleConfig(preset="standard"))
+    assert wide_plan.summary.unresolved_count == 0
+    assert set(wide_plan.steps[0].left_panels) | set(wide_plan.steps[0].right_panels) == {1, 8}
+    assert set(wide_plan.steps[1].left_panels) | set(wide_plan.steps[1].right_panels) == {1, 2, 7, 8}
+
+    # 5-panel active hold+tap chord (holds 4,5,7 + taps 1,2): drops 1 hold instead of UNRESOLVED
+    hd_chart = _make_chart(
+        [(5, 1.0, 3.0), (7, 1.2, 3.0), (4, 1.4, 3.0), (1, 2.0), (2, 2.0)],
+        "double",
+    )
+    hd_plan = solve_footing(hd_chart, StyleConfig(preset="standard"))
+    assert hd_plan.summary.unresolved_count == 0
+    step_5 = hd_plan.steps[-1]
+    assert "HOLD_SWITCH" in step_5.tags
+    assert {1, 2}.issubset(set(step_5.left_panels) | set(step_5.right_panels))

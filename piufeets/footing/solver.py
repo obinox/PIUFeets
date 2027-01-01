@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from itertools import combinations
 import math
 from dataclasses import dataclass
 
@@ -111,27 +112,13 @@ def _valid_foot_subsets(lanes: list[int]) -> list[tuple[int, ...]]:
     return out
 
 
-def _generate_foot_splits(
-    event: _StepEvent,
-    overrides: dict[str, FootSide],
+def _partition_lanes(
+    req_lanes: list[int],
+    pinned_L: set[int],
+    pinned_R: set[int],
 ) -> list[tuple[tuple[int, ...], tuple[int, ...]]]:
-    """Partition all required lanes (pressed + active holds) between Left and Right feet."""
-    req_lanes = sorted({n.lane for n in event.pressed_notes} | {n.lane for n in event.active_hold_notes})
     if not req_lanes or len(req_lanes) > 4:
         return []
-
-    pinned_L: set[int] = set()
-    pinned_R: set[int] = set()
-    for n in event.pressed_notes:
-        ov = overrides.get(n.id)
-        if ov == "L":
-            pinned_L.add(n.lane)
-        elif ov == "R":
-            pinned_R.add(n.lane)
-
-    if pinned_L & pinned_R:
-        return []
-
     req_set = set(req_lanes)
     splits: list[tuple[tuple[int, ...], tuple[int, ...]]] = []
     for left_sub in _valid_foot_subsets(req_lanes):
@@ -149,6 +136,51 @@ def _generate_foot_splits(
             continue
         splits.append((left_sub, tuple(right_list)))
     return splits
+
+
+def _generate_foot_splits(
+    event: _StepEvent,
+    overrides: dict[str, FootSide],
+) -> list[tuple[tuple[int, ...], tuple[int, ...]]]:
+    """Partition required lanes (pressed + active holds) between Left and Right feet.
+    If pressed+holds is physically impossible for 2 feet (e.g. 5 simultaneous panels),
+    gracefully fall back to dropping the fewest active holds while covering all pressed notes.
+    """
+    pressed_lanes = {n.lane for n in event.pressed_notes}
+    hold_lanes = sorted({n.lane for n in event.active_hold_notes} - pressed_lanes)
+    req_lanes = sorted(pressed_lanes | set(hold_lanes))
+    if not req_lanes or len(pressed_lanes) > 4:
+        return []
+
+    pinned_L: set[int] = set()
+    pinned_R: set[int] = set()
+    for n in event.pressed_notes:
+        ov = overrides.get(n.id)
+        if ov == "L":
+            pinned_L.add(n.lane)
+        elif ov == "R":
+            pinned_R.add(n.lane)
+
+    if pinned_L & pinned_R:
+        return []
+
+    splits = _partition_lanes(req_lanes, pinned_L, pinned_R)
+    if splits or not hold_lanes:
+        return splits
+
+    # Fallback: keep all pressed notes, drop the fewest active holds needed to form valid 2-foot splits
+    for keep_k in range(len(hold_lanes) - 1, -1, -1):
+        seen: set[tuple[tuple[int, ...], tuple[int, ...]]] = set()
+        fb_splits: list[tuple[tuple[int, ...], tuple[int, ...]]] = []
+        for kept_holds in combinations(hold_lanes, keep_k):
+            cand_lanes = sorted(pressed_lanes | set(kept_holds))
+            for sp in _partition_lanes(cand_lanes, pinned_L, pinned_R):
+                if sp not in seen:
+                    seen.add(sp)
+                    fb_splits.append(sp)
+        if fb_splits:
+            return fb_splits
+    return []
 
 
 def _nearby_rest_panels(anchor_panels: tuple[int, ...], mode: ModeType) -> list[tuple[int, ...]]:
@@ -206,7 +238,8 @@ def _pose_cost(
             hip_angle_rad = math.atan2(abs(front_back), max(lateral, 1e-6))
             hip_deg = math.degrees(hip_angle_rad)
             if hip_deg > 20.0:
-                cost += ((hip_deg - 20.0) / 22.0) ** 2 * 1.9 * weights.front_back_cross
+                hip_scale = 0.95 if abs(facing) == 90 else 1.9
+                cost += ((hip_deg - 20.0) / 22.0) ** 2 * hip_scale * weights.front_back_cross
             else:
                 cost += (hip_deg / 45.0) * 0.20 * weights.front_back_cross
 
@@ -242,9 +275,11 @@ def _pose_cost(
         if r_pos[0] < mid_x:
             cost += weights.side_bias * (mid_x - r_pos[0])
 
-    # Slight stretch cost for wide Double splits
+    # Progressive stretch cost for wide Double splits (allows full pad when required)
     if span > 2.6:
         cost += (span - 2.6) * 0.9
+    if span > 3.65:
+        cost += (span - 3.65) * 1.8
 
     return cost
 
@@ -431,6 +466,7 @@ def _expand_initial_states(
     states: dict[_DPState, float] = {}
 
     for l_req, r_req in splits:
+        split_n_req = len(set(l_req) | set(r_req))
         l_cands = [l_req] if l_req else _nearby_rest_panels(r_req, mode)
         r_cands = [r_req] if r_req else _nearby_rest_panels(l_req, mode)
         p_l = tuple(p for p in l_req if p in pressed_lanes)
@@ -442,7 +478,7 @@ def _expand_initial_states(
                 if set(l_pan) & set(r_pan):
                     continue
                 for facing in FACINGS:
-                    pc = _pose_cost(l_pan, r_pan, facing, n_req, weights, mode)
+                    pc = _pose_cost(l_pan, r_pan, facing, split_n_req, weights, mode)
                     if pc is None:
                         continue
                     # Strongly prefer opening a chart near facing 0° unless forced
@@ -564,13 +600,14 @@ def solve_footing(
                 l_opts = [(l_req, False)] if l_req else _idle_options(prev_st.left_panels, r_req, chart.mode)
                 r_opts = [(r_req, False)] if r_req else _idle_options(prev_st.right_panels, l_req, chart.mode)
 
+                split_n_req = len(set(l_req) | set(r_req))
                 for l_pan, fs_l in l_opts:
                     for r_pan, fs_r in r_opts:
                         if set(l_pan) & set(r_pan):
                             continue
                         footswitched = fs_l or fs_r
 
-                        for facing, pc in _valid_facings_for(l_pan, r_pan, n_req):
+                        for facing, pc in _valid_facings_for(l_pan, r_pan, split_n_req):
                             # Standing backwards (>=135°) or back-diagonal (>105° disguised as ±90°) while holding a long note is awkward
                             hold_back_pen = 0.0
                             if has_hold_step:
@@ -588,9 +625,9 @@ def solve_footing(
                                 l_hold_br = len(l_pan) == 2 and bool(set(l_pan) & hold_lanes)
                                 r_hold_br = len(r_pan) == 2 and bool(set(r_pan) & hold_lanes)
                                 if l_hold_br or r_hold_br:
-                                    if n_req <= 2:
+                                    if split_n_req <= 2:
                                         hold_bracket_pen = weights.bracket * 1.4
-                                    elif n_req == 3:
+                                    elif split_n_req == 3:
                                         hold_bracket_pen = 6.5
                             delta = shortest_angle_diff(prev_st.facing, facing)
                             if delta > 0:
@@ -771,7 +808,12 @@ def solve_footing(
                 is_hold_continuation=False,
             )
         for note in event.active_hold_notes:
-            foot = "L" if note.lane in l_set else "R"
+            if note.lane in l_set:
+                foot = "L"
+            elif note.lane in r_set:
+                foot = "R"
+            else:
+                continue
             assignments[note.id] = FootAssignment(
                 foot=foot,
                 part=_part_for(foot, note.lane),  # type: ignore[arg-type]

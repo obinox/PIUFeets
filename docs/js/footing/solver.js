@@ -72,24 +72,8 @@ function validFootSubsets(lanes) {
   return out;
 }
 
-function generateFootSplits(event, overrides) {
-  const reqSet = new Set();
-  for (const n of event.pressedNotes) reqSet.add(n.lane);
-  for (const n of event.activeHoldNotes) reqSet.add(n.lane);
-  const reqLanes = Array.from(reqSet).sort((a, b) => a - b);
+function partitionLanes(reqLanes, pinnedL, pinnedR) {
   if (reqLanes.length === 0 || reqLanes.length > 4) return [];
-
-  const pinnedL = new Set();
-  const pinnedR = new Set();
-  for (const n of event.pressedNotes) {
-    const ov = overrides[n.id];
-    if (ov === "L") pinnedL.add(n.lane);
-    else if (ov === "R") pinnedR.add(n.lane);
-  }
-  for (const p of pinnedL) {
-    if (pinnedR.has(p)) return [];
-  }
-
   const splits = [];
   for (const leftSub of validFootSubsets(reqLanes)) {
     const leftSet = new Set(leftSub);
@@ -105,6 +89,67 @@ function generateFootSplits(event, overrides) {
     splits.push([leftSub, rightSub]);
   }
   return splits;
+}
+
+function combinationsOf(arr, k) {
+  const out = [];
+  const cur = [];
+  const dfs = (start) => {
+    if (cur.length === k) {
+      out.push([...cur]);
+      return;
+    }
+    for (let i = start; i <= arr.length - (k - cur.length); i++) {
+      cur.push(arr[i]);
+      dfs(i + 1);
+      cur.pop();
+    }
+  };
+  dfs(0);
+  return out;
+}
+
+function generateFootSplits(event, overrides) {
+  const pressedSet = new Set();
+  for (const n of event.pressedNotes) pressedSet.add(n.lane);
+  const holdSet = new Set();
+  for (const n of event.activeHoldNotes) {
+    if (!pressedSet.has(n.lane)) holdSet.add(n.lane);
+  }
+  const holdLanes = Array.from(holdSet).sort((a, b) => a - b);
+  const reqLanes = Array.from(new Set([...pressedSet, ...holdLanes])).sort((a, b) => a - b);
+  if (reqLanes.length === 0 || pressedSet.size > 4) return [];
+
+  const pinnedL = new Set();
+  const pinnedR = new Set();
+  for (const n of event.pressedNotes) {
+    const ov = overrides[n.id];
+    if (ov === "L") pinnedL.add(n.lane);
+    else if (ov === "R") pinnedR.add(n.lane);
+  }
+  for (const p of pinnedL) {
+    if (pinnedR.has(p)) return [];
+  }
+
+  const splits = partitionLanes(reqLanes, pinnedL, pinnedR);
+  if (splits.length > 0 || holdLanes.length === 0) return splits;
+
+  for (let keepK = holdLanes.length - 1; keepK >= 0; keepK--) {
+    const seen = new Set();
+    const fbSplits = [];
+    for (const kept of combinationsOf(holdLanes, keepK)) {
+      const candLanes = Array.from(new Set([...pressedSet, ...kept])).sort((a, b) => a - b);
+      for (const sp of partitionLanes(candLanes, pinnedL, pinnedR)) {
+        const key = `${sp[0].join(",")}|${sp[1].join(",")}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          fbSplits.push(sp);
+        }
+      }
+    }
+    if (fbSplits.length > 0) return fbSplits;
+  }
+  return [];
 }
 
 function nearbyRestPanels(anchorPanels, mode) {
@@ -154,7 +199,8 @@ function poseCost(leftPanels, rightPanels, facing, nRequired, weights, mode) {
       const hipDeg = (Math.atan2(Math.abs(frontBack), Math.max(lateral, 1e-6)) * 180) / Math.PI;
       if (hipDeg > 20.0) {
         const k = (hipDeg - 20.0) / 22.0;
-        cost += k * k * 1.9 * weights.front_back_cross;
+        const hipScale = Math.abs(facing) === 90 ? 0.95 : 1.9;
+        cost += k * k * hipScale * weights.front_back_cross;
       } else {
         cost += (hipDeg / 45.0) * 0.2 * weights.front_back_cross;
       }
@@ -191,6 +237,7 @@ function poseCost(leftPanels, rightPanels, facing, nRequired, weights, mode) {
     if (rPos[0] < midX) cost += weights.side_bias * (midX - rPos[0]);
   }
   if (span > 2.6) cost += (span - 2.6) * 0.9;
+  if (span > 3.65) cost += (span - 3.65) * 1.8;
   return cost;
 }
 
@@ -395,6 +442,7 @@ export function solveFooting(chart, style = null, overrides = null) {
     if (lastValidLayerIdx === null) {
       const init = new Map();
       for (const [lReq, rReq] of splits) {
+        const splitNReq = new Set([...lReq, ...rReq]).size;
         const lCands = lReq.length ? [lReq] : nearbyRestPanels(rReq, chart.mode);
         const rCands = rReq.length ? [rReq] : nearbyRestPanels(lReq, chart.mode);
         const pL = lReq.filter((p) => pressedLanes.has(p));
@@ -404,7 +452,7 @@ export function solveFooting(chart, style = null, overrides = null) {
         for (const lPan of lCands) {
           for (const rPan of rCands) {
             if (!panelsDisjoint(lPan, rPan)) continue;
-            for (const [facing, pc] of validFacingsFor(lPan, rPan, nReq)) {
+            for (const [facing, pc] of validFacingsFor(lPan, rPan, splitNReq)) {
               const initBias = facing === 0 ? 0 : (Math.abs(facing) / 90.0) * 1.2;
               const st = { leftPanels: lPan, rightPanels: rPan, facing, lastMoved: moved, rotDir: 0 };
               const k = stateKey(st);
@@ -474,11 +522,12 @@ export function solveFooting(chart, style = null, overrides = null) {
         const lOpts = lReq.length ? [[lReq, false]] : idleOptions(prevSt.leftPanels, rReq, chart.mode);
         const rOpts = rReq.length ? [[rReq, false]] : idleOptions(prevSt.rightPanels, lReq, chart.mode);
 
+        const splitNReq = new Set([...lReq, ...rReq]).size;
         for (const [lPan, fsL] of lOpts) {
           for (const [rPan, fsR] of rOpts) {
             if (!panelsDisjoint(lPan, rPan)) continue;
             const footswitched = fsL || fsR;
-            for (const [facing, pc] of validFacingsFor(lPan, rPan, nReq)) {
+            for (const [facing, pc] of validFacingsFor(lPan, rPan, splitNReq)) {
               let holdBackPen = 0;
               if (hasHoldStep) {
                 if (Math.abs(facing) >= 135) {
@@ -494,8 +543,8 @@ export function solveFooting(chart, style = null, overrides = null) {
                 const lHasHold = lPan.length === 2 && lPan.some((p) => holdLanes.has(p));
                 const rHasHold = rPan.length === 2 && rPan.some((p) => holdLanes.has(p));
                 if (lHasHold || rHasHold) {
-                  if (nReq <= 2) holdBracketPen = weights.bracket * 1.4;
-                  else if (nReq === 3) holdBracketPen = 6.5;
+                  if (splitNReq <= 2) holdBracketPen = weights.bracket * 1.4;
+                  else if (splitNReq === 3) holdBracketPen = 6.5;
                 }
               }
               const baseRelL = prevSt.leftPanels.some((p) => prevPressedLanes.has(p))
@@ -698,8 +747,12 @@ export function solveFooting(chart, style = null, overrides = null) {
         is_hold_continuation: false,
       };
     }
+    const rSet = new Set(st.rightPanels);
     for (const note of event.activeHoldNotes) {
-      const foot = lSet.has(note.lane) ? "L" : "R";
+      let foot;
+      if (lSet.has(note.lane)) foot = "L";
+      else if (rSet.has(note.lane)) foot = "R";
+      else continue;
       assignments[note.id] = {
         foot,
         part: partFor(foot, note.lane),

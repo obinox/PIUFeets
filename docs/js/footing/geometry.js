@@ -13,7 +13,7 @@ export const PANEL_COORDS = {
 
 export const FACINGS = [0, 45, 90, 135, 180, -135, -90, -45];
 export const MAX_BRACKET_DIST = 1.45;
-export const MAX_FOOT_SPAN = 3.65;
+export const MAX_FOOT_SPAN = 5.45;
 
 export function laneCountForMode(mode) {
   return mode === "single" ? 5 : 10;

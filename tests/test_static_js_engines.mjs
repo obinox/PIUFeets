@@ -89,6 +89,19 @@ test("JS footing solver: brackets with toe/heel, hold pinning, double 10-panel, 
   );
   assert.equal(imp.summary.unresolved_count, 1);
   assert.ok(imp.steps[1].tags.includes("UNRESOLVED"));
+
+  // Wide Double splits (span=5.0, span=4.0) + 5-panel hold+tap fallback
+  const wide = solveFooting(
+    makeChart([[1, 1.0], [8, 1.0], [1, 1.5], [2, 1.5], [7, 1.5], [8, 1.5]], "double"),
+    { preset: "standard" }
+  );
+  assert.equal(wide.summary.unresolved_count, 0);
+  const hd = solveFooting(
+    makeChart([[5, 1.0, 3.0], [7, 1.2, 3.0], [4, 1.4, 3.0], [1, 2.0], [2, 2.0]], "double"),
+    { preset: "standard" }
+  );
+  assert.equal(hd.summary.unresolved_count, 0);
+  assert.ok(hd.steps[hd.steps.length - 1].tags.includes("HOLD_SWITCH"));
 });
 
 test("JS vision pipeline: dual_single + irregular 2x tab-capture FPS resampling + taps & holds", () => {
