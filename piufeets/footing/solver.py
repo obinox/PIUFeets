@@ -273,10 +273,9 @@ def _transition_cost(
             or (cur.last_moved == "R" and cur.right_panels == prev.right_panels)
         )
         if is_same_panel_jack:
-            if safe_dt <= 0.15:
-                ds_mult = min(2.4, 0.28 / safe_dt)
-            else:
-                ds_mult = 0.35 * ((0.18 / safe_dt) ** 2.4)
+            # Smooth same-panel jack curve (no cliff at 0.15s): 2-hit jacks down to ~0.12s
+            # stay on the same foot rather than forcing unnatural same-panel footswitches.
+            ds_mult = min(1.8, 0.35 * ((0.18 / safe_dt) ** 2.2))
         else:
             if safe_dt <= 0.175:
                 ds_mult = min(2.4, 0.30 / safe_dt)

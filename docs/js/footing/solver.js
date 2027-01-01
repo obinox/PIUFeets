@@ -216,7 +216,7 @@ function transitionCost(
       (cur.lastMoved === "R" && cur.rightPanels.join(",") === prev.rightPanels.join(","));
     let dsMult;
     if (isSamePanelJack) {
-      dsMult = safeDt <= 0.15 ? Math.min(2.4, 0.28 / safeDt) : 0.35 * Math.pow(0.18 / safeDt, 2.4);
+      dsMult = Math.min(1.8, 0.35 * Math.pow(0.18 / safeDt, 2.2));
     } else {
       dsMult = safeDt <= 0.175 ? Math.min(2.4, 0.30 / safeDt) : 1.714 * Math.pow(0.175 / safeDt, 2.4);
     }
