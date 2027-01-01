@@ -120,6 +120,7 @@ const state = {
   calDraftLayout: null,
   calDrag: null,
   lastStepIdx: -999,
+  lastTagKey: "",
   changedStepTimes: [],
   getVisiblePlayfields() {
     if (!this.layout) return [];
@@ -858,10 +859,16 @@ window.addEventListener("keydown", (e) => {
   }
 });
 
-function updateStepTagsUI(step) {
+const TAG_HOLD_SEC = 0.9;
+
+function updateStepTagsUI(steps, stepIdx, tNow) {
+  const step = steps && stepIdx >= 0 ? steps[stepIdx] : null;
   if (!step) {
-    els.facingReadout.textContent = "0° · 정면";
-    els.stepTags.innerHTML = "";
+    if (state.lastTagKey !== "EMPTY") {
+      state.lastTagKey = "EMPTY";
+      els.facingReadout.textContent = "0° · 정면";
+      els.stepTags.innerHTML = "";
+    }
     return;
   }
   const f = step.facing_deg;
@@ -878,11 +885,28 @@ function updateStepTagsUI(step) {
     HOLD_SWITCH: ["홀드 전환", "warn"],
     UNRESOLVED: ["해석 불가", "danger"],
   };
+
+  const tagState = new Map();
+  for (const t of step.tags || []) tagState.set(t, "current");
+  for (let k = stepIdx - 1; k >= 0; k--) {
+    const s = steps[k];
+    if (tNow - s.time_sec > TAG_HOLD_SEC) break;
+    for (const t of s.tags || []) {
+      if (!tagState.has(t)) tagState.set(t, "recent");
+    }
+  }
+
+  const key = Array.from(tagState.entries())
+    .map(([t, st]) => `${t}:${st}`)
+    .join("|");
+  if (key === state.lastTagKey) return;
+  state.lastTagKey = key;
+
   els.stepTags.innerHTML = "";
-  for (const t of step.tags) {
+  for (const [t, mode] of tagState.entries()) {
     const [txt, cls] = labels[t] || [t, ""];
     const span = document.createElement("span");
-    span.className = `step-tag ${cls}`;
+    span.className = `step-tag ${cls}${mode === "recent" ? " recent" : ""}`;
     span.textContent = txt;
     els.stepTags.appendChild(span);
   }
@@ -919,10 +943,8 @@ function tick() {
     const inspFooting = state.footings[state.inspectorPfId];
     const inspChart = state.charts[state.inspectorPfId];
     const stepIdx = inspFooting ? findActiveStepIndex(inspFooting.steps, tNow) : -1;
-    if (stepIdx !== state.lastStepIdx) {
-      state.lastStepIdx = stepIdx;
-      updateStepTagsUI(inspFooting && stepIdx >= 0 ? inspFooting.steps[stepIdx] : null);
-    }
+    state.lastStepIdx = stepIdx;
+    updateStepTagsUI(inspFooting ? inspFooting.steps : null, stepIdx, tNow);
 
     timeline.render({
       duration: dur,

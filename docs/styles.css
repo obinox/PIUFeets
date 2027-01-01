@@ -482,6 +482,10 @@ body {
   background: var(--surface-2);
 }
 
+.step-tag.recent {
+  opacity: 0.55;
+}
+
 .step-tag.spin {
   border-color: var(--foot-l);
   color: var(--foot-l);
