@@ -279,3 +279,16 @@ def test_fast_single_to_chord_brackets_with_free_foot() -> None:
         st = trill_plan.steps[idx]
         assert st.right_panels == [2, 3], f"step {idx}: {st}"
         assert "BRACKET" in st.tags
+
+
+def test_hold_tail_chord_keeps_holding_foot_planted_and_brackets_with_free_foot() -> None:
+    # Re:End D25 8.9..9.4s: p1↗(3) -> p2↙(5) hold ending right when p1●(2)+p1↘(4) chord hits
+    chart = _make_chart(
+        [(3, 1.000), (5, 1.142, 1.425), (2, 1.425), (4, 1.425)],
+        "double",
+    )
+    plan = solve_footing(chart, StyleConfig(preset="standard"))
+    last = plan.steps[-1]
+    assert last.right_panels == [5], f"last={last}"
+    assert last.left_panels == [2, 4], f"last={last}"
+    assert "BRACKET" in last.tags

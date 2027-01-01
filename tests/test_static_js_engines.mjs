@@ -778,5 +778,15 @@ test("JS footing solver: fast single-to-chord brackets with free foot while rela
     assert.deepEqual(st.right_panels, [2, 3]);
     assert.ok(st.tags.includes("BRACKET"));
   }
+
+  // Re:End D25 8.9..9.4s: keep holding foot planted at hold end, bracket chord with free foot
+  const holdTailPlan = solveFooting(
+    makeChart([[3, 1.000], [5, 1.142, 1.425], [2, 1.425], [4, 1.425]], "double"),
+    { preset: "standard" }
+  );
+  const htLast = holdTailPlan.steps[holdTailPlan.steps.length - 1];
+  assert.deepEqual(htLast.right_panels, [5]);
+  assert.deepEqual(htLast.left_panels, [2, 4]);
+  assert.ok(htLast.tags.includes("BRACKET"));
 });
 

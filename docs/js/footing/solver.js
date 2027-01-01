@@ -552,6 +552,34 @@ export function solveFooting(chart, style = null, overrides = null) {
         const pR = rReq.filter((p) => pressedLanes.has(p));
         const moved = pL.length && pR.length ? "BOTH" : pL.length ? "L" : pR.length ? "R" : "NONE";
 
+        let earlyHoldRelPen = 0;
+        if (pL.length > 0 && pL.some((p) => !prevLSet.has(p))) {
+          let maxEnd = -Infinity;
+          for (const p of prevSt.leftPanels) {
+            const he = prevHoldEnds.get(p);
+            if (he != null && he > maxEnd) maxEnd = he;
+          }
+          if (maxEnd > -Infinity) {
+            const gapL = event.time_sec - maxEnd;
+            if (gapL < 0.08) {
+              earlyHoldRelPen += 9.0 * (1.0 - Math.max(0, gapL) / 0.08);
+            }
+          }
+        }
+        if (pR.length > 0 && pR.some((p) => !prevRSet.has(p))) {
+          let maxEnd = -Infinity;
+          for (const p of prevSt.rightPanels) {
+            const he = prevHoldEnds.get(p);
+            if (he != null && he > maxEnd) maxEnd = he;
+          }
+          if (maxEnd > -Infinity) {
+            const gapR = event.time_sec - maxEnd;
+            if (gapR < 0.08) {
+              earlyHoldRelPen += 9.0 * (1.0 - Math.max(0, gapR) / 0.08);
+            }
+          }
+        }
+
         const lOpts = lReq.length ? [[lReq, false]] : idleOptions(prevSt.leftPanels, rReq, chart.mode);
         const rOpts = rReq.length ? [[rReq, false]] : idleOptions(prevSt.rightPanels, lReq, chart.mode);
 
@@ -608,7 +636,7 @@ export function solveFooting(chart, style = null, overrides = null) {
                 holdSw,
                 footswitched
               );
-              const total = prevEntry.cost + pc + holdBackPen + holdBracketPen + tc;
+              const total = prevEntry.cost + pc + holdBackPen + holdBracketPen + earlyHoldRelPen + tc;
               const k = stateKey(curSt);
               const ex = nextLayer.get(k);
               if (!ex || total < ex.cost) {

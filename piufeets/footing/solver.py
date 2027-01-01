@@ -629,6 +629,22 @@ def solve_footing(
                 p_r = tuple(p for p in r_req if p in pressed_lanes)
                 moved = "BOTH" if (p_l and p_r) else ("L" if p_l else ("R" if p_r else "NONE"))
 
+                # PIU judges hold releases strictly: avoid lifting a holding foot off its panel
+                # at or right after hold.end_sec (<0.08s) when the free foot can cover or bracket.
+                early_hold_rel_pen = 0.0
+                if p_l and (set(p_l) - prev_l_set):
+                    hl_ends = [prev_hold_ends[p] for p in prev_st.left_panels if p in prev_hold_ends]
+                    if hl_ends:
+                        gap_l = event.time_sec - max(hl_ends)
+                        if gap_l < 0.08:
+                            early_hold_rel_pen += 9.0 * (1.0 - max(0.0, gap_l) / 0.08)
+                if p_r and (set(p_r) - prev_r_set):
+                    hr_ends = [prev_hold_ends[p] for p in prev_st.right_panels if p in prev_hold_ends]
+                    if hr_ends:
+                        gap_r = event.time_sec - max(hr_ends)
+                        if gap_r < 0.08:
+                            early_hold_rel_pen += 9.0 * (1.0 - max(0.0, gap_r) / 0.08)
+
                 l_opts = [(l_req, False)] if l_req else _idle_options(prev_st.left_panels, r_req, chart.mode)
                 r_opts = [(r_req, False)] if r_req else _idle_options(prev_st.right_panels, l_req, chart.mode)
 
@@ -698,7 +714,7 @@ def solve_footing(
                                 hold_switched,
                                 footswitched,
                             )
-                            total = prev_cost + pc + hold_back_pen + hold_bracket_pen + tc
+                            total = prev_cost + pc + hold_back_pen + hold_bracket_pen + early_hold_rel_pen + tc
                             existing = next_layer.get(cur_st)
                             if existing is None or total < existing[0]:
                                 next_layer[cur_st] = (total, prev_st, hold_switched)
