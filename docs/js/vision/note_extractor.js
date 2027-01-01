@@ -567,6 +567,104 @@ function alignChordsAndNumber(notes) {
   return aligned;
 }
 
+function quantizeNotes96th(notes) {
+  if (!notes || notes.length < 10) return notes;
+  const times = notes.map((n) => n.time_sec).sort((a, b) => a - b);
+  const ev = [];
+  for (let i = 0; i < times.length; i++) {
+    if (ev.length === 0 || times[i] - ev[ev.length - 1] > 0.022) ev.push(times[i]);
+  }
+  if (ev.length < 10) return notes;
+
+  const evalBpm = (bpm) => {
+    const k16 = (2 * Math.PI * bpm) / 15.0;
+    const k8 = (2 * Math.PI * bpm) / 30.0;
+    let c16 = 0, s16 = 0, c8 = 0, s8 = 0;
+    for (let i = 0; i < ev.length; i++) {
+      const t = ev[i];
+      c16 += Math.cos(k16 * t);
+      s16 += Math.sin(k16 * t);
+      c8 += Math.cos(k8 * t);
+      s8 += Math.sin(k8 * t);
+    }
+    const coh16 = Math.hypot(c16, s16) / ev.length;
+    const coh8 = Math.hypot(c8, s8) / ev.length;
+    return 0.75 * coh16 + 0.25 * coh8;
+  };
+
+  let bestBpm = 140.0;
+  let bestCoh = -1;
+  for (let b = 80.0; b <= 220.001; b += 0.2) {
+    const prior = b >= 100.0 && b <= 200.0 ? 1.0 : 0.92;
+    const sc = evalBpm(b) * prior;
+    if (sc > bestCoh) {
+      bestCoh = sc;
+      bestBpm = b;
+    }
+  }
+  const cBpm = bestBpm;
+  for (let b = cBpm - 0.3; b <= cBpm + 0.301; b += 0.01) {
+    const sc = evalBpm(b);
+    if (sc > bestCoh) {
+      bestCoh = sc;
+      bestBpm = b;
+    }
+  }
+
+  if (bestCoh < 0.45) return notes;
+
+  const beatSec = 60.0 / bestBpm;
+  const g16 = beatSec / 4.0;
+  let ps = 0, pc = 0;
+  for (let i = 0; i < ev.length; i++) {
+    const ang = (2 * Math.PI * (((ev[i] % g16) + g16) % g16)) / g16;
+    ps += Math.sin(ang);
+    pc += Math.cos(ang);
+  }
+  const p16 = (((Math.atan2(ps, pc) / (2 * Math.PI)) * g16) % g16 + g16) % g16;
+
+  let bestK = 0;
+  let bestHits = -1;
+  for (let k = 0; k < 4; k++) {
+    const ph = p16 + k * g16;
+    let hits = 0;
+    for (let i = 0; i < ev.length; i++) {
+      const rem = (((ev[i] - ph) % beatSec) + beatSec) % beatSec;
+      if (Math.min(rem, beatSec - rem) <= 0.02) hits++;
+    }
+    if (hits > bestHits) {
+      bestHits = hits;
+      bestK = k;
+    }
+  }
+  const phaseBeat = (((p16 + bestK * g16) % beatSec) + beatSec) % beatSec;
+  const tick96 = beatSec / 24.0;
+
+  const snap = (tVal) => {
+    const tf = (tVal - phaseBeat) / tick96;
+    const k6 = Math.round(tf / 6) * 6;
+    const t6 = phaseBeat + k6 * tick96;
+    if (Math.abs(tVal - t6) <= 0.022) return Number(t6.toFixed(4));
+    const k4 = Math.round(tf / 4) * 4;
+    const t4 = phaseBeat + k4 * tick96;
+    if (Math.abs(tVal - t4) <= 0.014) return Number(t4.toFixed(4));
+    const k3 = Math.round(tf / 3) * 3;
+    const t3 = phaseBeat + k3 * tick96;
+    if (Math.abs(tVal - t3) <= 0.01) return Number(t3.toFixed(4));
+    return Number(tVal.toFixed(4));
+  };
+
+  return notes.map((n) => {
+    const newT = snap(n.time_sec);
+    let newEnd = n.end_sec;
+    if (newEnd != null) {
+      const candEnd = snap(newEnd);
+      if (candEnd > newT + 0.04) newEnd = candEnd;
+    }
+    return { ...n, time_sec: newT, end_sec: newEnd };
+  });
+}
+
 export function extractChartsFromPacked({
   videoId,
   packedFrames,
@@ -602,9 +700,9 @@ export function extractChartsFromPacked({
 
     const minNoteT = (layout.play_start_sec || 0) + 0.40;
     const maxNoteT = (layout.play_end_sec || Infinity) + 0.15;
-    const aligned = alignChordsAndNumber(allNotes)
-      .filter((n) => n.time_sec >= minNoteT && n.time_sec <= maxNoteT)
-      .map((n, idx) => ({ ...n, id: `n_${String(idx + 1).padStart(4, "0")}` }));
+    const inWindow = allNotes.filter((n) => n.time_sec >= minNoteT && n.time_sec <= maxNoteT);
+    const quantized = quantizeNotes96th(inWindow);
+    const aligned = alignChordsAndNumber(quantized);
 
     charts[pf.id] = {
       video_id: videoId,

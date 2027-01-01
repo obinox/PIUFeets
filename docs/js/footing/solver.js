@@ -273,6 +273,14 @@ function transitionCost(
     cost += 2.6;
   }
 
+  // Hold + 2-note chord: prefer keeping the holding foot steady and bracketing the chord with the free foot
+  if (
+    (pressedR.length === 2 && pressedL.length === 0 && dtAvailL <= 0.045) ||
+    (pressedL.length === 2 && pressedR.length === 0 && dtAvailR <= 0.045)
+  ) {
+    cost -= 1.8;
+  }
+
   if (footswitched) cost += 3.0 * (0.5 + 0.5 * speedFactor);
   if (holdSwitched) cost += 35.0;
   return cost;

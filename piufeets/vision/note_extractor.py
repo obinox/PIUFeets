@@ -432,11 +432,103 @@ def _align_chords_and_number(notes: list[ChartNote]) -> list[ChartNote]:
     return aligned
 
 
+def _quantize_notes_96th(notes: list[ChartNote]) -> list[ChartNote]:
+    """
+    Soft hierarchical 96-tick (1 measure = 96 ticks, 1 beat = 24 ticks) quantization.
+    Estimates exact BPM & beat phase via Rayleigh circular coherence across event times,
+    then snaps notes in priority order: 16th (6-tick, ±22ms) -> 12/24th triplet (4-tick, ±14ms)
+    -> 32nd (3-tick, ±10ms). Notes outside tolerance (stops/BPM changes) keep raw timestamps.
+    """
+    if len(notes) < 10:
+        return notes
+
+    ev: list[float] = []
+    for t in sorted(n.time_sec for n in notes):
+        if not ev or t - ev[-1] > 0.022:
+            ev.append(t)
+    if len(ev) < 10:
+        return notes
+
+    t_arr = np.asarray(ev, dtype=np.float64)
+    # Vectorized coarse scan 80..220 BPM at 0.2 BPM step
+    bpms = np.arange(80.0, 220.01, 0.2)
+    ang16 = (2.0 * np.pi / 15.0) * np.outer(bpms, t_arr)  # 4*bpm/60 = bpm/15
+    coh16 = np.hypot(np.mean(np.cos(ang16), axis=1), np.mean(np.sin(ang16), axis=1))
+    ang8 = (2.0 * np.pi / 30.0) * np.outer(bpms, t_arr)   # 2*bpm/60 = bpm/30
+    coh8 = np.hypot(np.mean(np.cos(ang8), axis=1), np.mean(np.sin(ang8), axis=1))
+    prior = np.where((bpms >= 100.0) & (bpms <= 200.0), 1.0, 0.92)
+    scores = (0.75 * coh16 + 0.25 * coh8) * prior
+    best_i = int(np.argmax(scores))
+    best_bpm = float(bpms[best_i])
+    best_coh = float(scores[best_i])
+
+    # Fine refine ±0.30 BPM at 0.01 BPM step
+    fine_bpms = np.arange(best_bpm - 0.30, best_bpm + 0.301, 0.01)
+    f_ang16 = (2.0 * np.pi / 15.0) * np.outer(fine_bpms, t_arr)
+    f_coh16 = np.hypot(np.mean(np.cos(f_ang16), axis=1), np.mean(np.sin(f_ang16), axis=1))
+    f_ang8 = (2.0 * np.pi / 30.0) * np.outer(fine_bpms, t_arr)
+    f_coh8 = np.hypot(np.mean(np.cos(f_ang8), axis=1), np.mean(np.sin(f_ang8), axis=1))
+    f_scores = 0.75 * f_coh16 + 0.25 * f_coh8
+    f_best = int(np.argmax(f_scores))
+    best_bpm = float(fine_bpms[f_best])
+    best_coh = float(f_scores[f_best])
+
+    if best_coh < 0.45:
+        return notes
+
+    beat_sec = 60.0 / best_bpm
+    g16 = beat_sec / 4.0
+    p_ang = 2.0 * np.pi * ((t_arr % g16) / g16)
+    p16 = (float(np.arctan2(np.mean(np.sin(p_ang)), np.mean(np.cos(p_ang)))) / (2.0 * np.pi) * g16) % g16
+
+    best_k = 0
+    best_hits = -1
+    for k in range(4):
+        ph = p16 + k * g16
+        rem = (t_arr - ph) % beat_sec
+        d = np.minimum(rem, beat_sec - rem)
+        h = int(np.sum(d <= 0.020))
+        if h > best_hits:
+            best_hits = h
+            best_k = k
+    phase_beat = (p16 + best_k * g16) % beat_sec
+    tick96 = beat_sec / 24.0
+
+    def _snap(t_val: float) -> float:
+        tf = (t_val - phase_beat) / tick96
+        k6 = round(tf / 6.0) * 6
+        t6 = phase_beat + k6 * tick96
+        if abs(t_val - t6) <= 0.022:
+            return round(t6, 4)
+        k4 = round(tf / 4.0) * 4
+        t4 = phase_beat + k4 * tick96
+        if abs(t_val - t4) <= 0.014:
+            return round(t4, 4)
+        k3 = round(tf / 3.0) * 3
+        t3 = phase_beat + k3 * tick96
+        if abs(t_val - t3) <= 0.010:
+            return round(t3, 4)
+        return round(t_val, 4)
+
+    snapped: list[ChartNote] = []
+    for n in notes:
+        new_t = _snap(n.time_sec)
+        new_end = n.end_sec
+        if new_end is not None:
+            cand_end = _snap(new_end)
+            if cand_end > new_t + 0.04:
+                new_end = cand_end
+        snapped.append(n.model_copy(update={"time_sec": new_t, "end_sec": new_end}))
+    return snapped
+
+
 def extract_chart_for_playfield(
     video_id: str,
     pf: PlayfieldLayout,
     raw_strips: np.ndarray,
     fps: float,
+    min_note_t: float | None = None,
+    max_note_t: float | None = None,
 ) -> ChartData:
     """Run Pass 2 & Pass 3 on pre-extracted spacetime strips for one playfield."""
     v_arr, segments = _estimate_scroll_velocity(raw_strips, fps, pf)
@@ -445,7 +537,13 @@ def extract_chart_for_playfield(
         lane_notes = _extract_lane_notes(raw_strips[:, lane, :], v_arr, fps, pf, lane)
         all_notes.extend(lane_notes)
 
-    final_notes = _align_chords_and_number(all_notes)
+    if min_note_t is not None or max_note_t is not None:
+        lo = min_note_t if min_note_t is not None else -1e9
+        hi = max_note_t if max_note_t is not None else 1e9
+        all_notes = [n for n in all_notes if lo <= n.time_sec <= hi]
+
+    quantized = _quantize_notes_96th(all_notes)
+    final_notes = _align_chords_and_number(quantized)
     return ChartData(
         video_id=video_id,
         playfield_id=pf.id,
@@ -466,25 +564,22 @@ def extract_all_charts(
     strips_by_pf, fps = _extract_spacetime_strips(video_path, layout, progress_cb=progress_cb)
     charts: dict[str, ChartData] = {}
     n_pfs = max(1, len(layout.playfields))
+    min_note_t = layout.play_start_sec + 0.40
+    max_note_t = layout.play_end_sec + 0.15
     for i, pf in enumerate(layout.playfields):
         if progress_cb:
             progress_cb(
                 0.68 + 0.30 * (i / n_pfs),
                 f"{pf.label} 채보 궤적 추적 및 롱노트 분석 중...",
             )
-        chart = extract_chart_for_playfield(
+        charts[pf.id] = extract_chart_for_playfield(
             video_id=video_id,
             pf=pf,
             raw_strips=strips_by_pf[pf.id],
             fps=fps,
+            min_note_t=min_note_t,
+            max_note_t=max_note_t,
         )
-        # Drop any false detections from jacket intro or result screen outside gameplay window
-        min_note_t = layout.play_start_sec + 0.40
-        max_note_t = layout.play_end_sec + 0.15
-        filtered = [n for n in chart.notes if min_note_t <= n.time_sec <= max_note_t]
-        # Re-number cleanly after filtering
-        renumbered = [n.model_copy(update={"id": f"n_{idx:04d}"}) for idx, n in enumerate(filtered, 1)]
-        charts[pf.id] = chart.model_copy(update={"notes": renumbered})
     if progress_cb:
         progress_cb(1.0, "노트 추출 완료")
     return charts

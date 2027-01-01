@@ -345,6 +345,12 @@ def _transition_cost(
     if safe_dt >= 0.45 and abs(cur.facing) >= 90:
         cost += 2.6
 
+    # Hold + 2-note chord: prefer keeping the holding foot steady and bracketing the chord with the free foot
+    if (len(pressed_R) == 2 and not pressed_L and dt_avail_L <= 0.045) or (
+        len(pressed_L) == 2 and not pressed_R and dt_avail_R <= 0.045
+    ):
+        cost -= 1.8
+
     # 5. Footswitch & hold-switch penalties
     if footswitched:
         cost += 3.0 * (0.5 + 0.5 * speed_factor)
