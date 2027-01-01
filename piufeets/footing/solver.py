@@ -282,13 +282,16 @@ def _transition_cost(
                 ds_mult = min(2.4, 0.30 / safe_dt)
             else:
                 ds_mult = 1.714 * ((0.175 / safe_dt) ** 2.4)
-            # If the OTHER foot is currently pinned on an active hold (or just released <0.15s ago),
-            # continuing with the free foot is natural PIU technique rather than a forced double-step.
-            dt_other = dt_avail_R if cur.last_moved == "L" else dt_avail_L
-            if dt_other <= 0.045:
+        # If the OTHER foot is currently pinned on an active hold (or just released <0.15s ago),
+        # continuing (including same-panel or bracket jacks!) with the ONLY free foot is natural PIU technique.
+        dt_other = dt_avail_R if cur.last_moved == "L" else dt_avail_L
+        if dt_other <= 0.045:
+            if len(pressed_L) == 2 or len(pressed_R) == 2:
+                ds_mult = 0.0
+            else:
                 ds_mult *= 0.12
-            elif dt_other < 0.15 and safe_dt >= 0.16:
-                ds_mult *= 0.30
+        elif dt_other < 0.15 and safe_dt >= 0.16:
+            ds_mult *= 0.30
         cost += weights.double_step * ds_mult
 
     # 2. Foot travel distance / speed using actual post-hold available travel time per foot.
@@ -380,7 +383,7 @@ def _transition_cost(
     if (len(pressed_R) == 2 and not pressed_L and dt_avail_L <= 0.045) or (
         len(pressed_L) == 2 and not pressed_R and dt_avail_R <= 0.045
     ):
-        cost -= 1.8
+        cost -= 3.5
 
     # 5. Footswitch & hold-switch penalties
     if footswitched:
@@ -579,12 +582,16 @@ def solve_footing(
                                     if (rp_c[0] - lp_c[0]) < -0.25:
                                         hold_back_pen = 4.2 * weights.twist
                             # Avoid adding an unnecessary tap bracket onto a foot that is already pinned on a hold
+                            # (both on n_req<=2 AND on hold + 2-note chord where the free foot can bracket the chord!)
                             hold_bracket_pen = 0.0
-                            if n_req <= 2 and hold_lanes:
-                                if (len(l_pan) == 2 and (set(l_pan) & hold_lanes)) or (
-                                    len(r_pan) == 2 and (set(r_pan) & hold_lanes)
-                                ):
-                                    hold_bracket_pen = weights.bracket * 0.9
+                            if hold_lanes:
+                                l_hold_br = len(l_pan) == 2 and bool(set(l_pan) & hold_lanes)
+                                r_hold_br = len(r_pan) == 2 and bool(set(r_pan) & hold_lanes)
+                                if l_hold_br or r_hold_br:
+                                    if n_req <= 2:
+                                        hold_bracket_pen = weights.bracket * 0.9
+                                    elif n_req == 3:
+                                        hold_bracket_pen = 6.5
                             delta = shortest_angle_diff(prev_st.facing, facing)
                             if delta > 0:
                                 next_rot_dir = 1

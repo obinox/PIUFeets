@@ -219,10 +219,12 @@ function transitionCost(
       dsMult = safeDt <= 0.15 ? Math.min(2.4, 0.28 / safeDt) : 0.35 * Math.pow(0.18 / safeDt, 2.4);
     } else {
       dsMult = safeDt <= 0.175 ? Math.min(2.4, 0.30 / safeDt) : 1.714 * Math.pow(0.175 / safeDt, 2.4);
-      const dtOther = cur.lastMoved === "L" ? dtAvailR : dtAvailL;
-      if (dtOther <= 0.045) dsMult *= 0.12;
-      else if (dtOther < 0.15 && safeDt >= 0.16) dsMult *= 0.30;
     }
+    const dtOther = cur.lastMoved === "L" ? dtAvailR : dtAvailL;
+    if (dtOther <= 0.045) {
+      if (pressedL.length === 2 || pressedR.length === 2) dsMult = 0.0;
+      else dsMult *= 0.12;
+    } else if (dtOther < 0.15 && safeDt >= 0.16) dsMult *= 0.30;
     cost += weights.double_step * dsMult;
   }
 
@@ -315,7 +317,7 @@ function transitionCost(
     (pressedR.length === 2 && pressedL.length === 0 && dtAvailL <= 0.045) ||
     (pressedL.length === 2 && pressedR.length === 0 && dtAvailR <= 0.045)
   ) {
-    cost -= 1.8;
+    cost -= 3.5;
   }
 
   if (footswitched) cost += 3.0 * (0.5 + 0.5 * speedFactor);
@@ -485,10 +487,13 @@ export function solveFooting(chart, style = null, overrides = null) {
                 }
               }
               let holdBracketPen = 0;
-              if (nReq <= 2 && holdLanes.size > 0) {
+              if (holdLanes.size > 0) {
                 const lHasHold = lPan.length === 2 && lPan.some((p) => holdLanes.has(p));
                 const rHasHold = rPan.length === 2 && rPan.some((p) => holdLanes.has(p));
-                if (lHasHold || rHasHold) holdBracketPen = weights.bracket * 0.9;
+                if (lHasHold || rHasHold) {
+                  if (nReq <= 2) holdBracketPen = weights.bracket * 0.9;
+                  else if (nReq === 3) holdBracketPen = 6.5;
+                }
               }
               const baseRelL = prevSt.leftPanels.some((p) => prevPressedLanes.has(p))
                 ? prevEvent.time_sec
