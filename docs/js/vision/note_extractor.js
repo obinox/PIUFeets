@@ -552,7 +552,8 @@ function extractLaneNotesDirect(rawLane, timestamps, nRaw, stripH, vPerEval, t0,
   const notes = [];
   let activeHoldUntil = -1;
 
-  for (const pk of peaks) {
+  for (let pI = 0; pI < peaks.length; pI++) {
+    const pk = peaks[pI];
     const pkI = pk.idx;
     if (pkI <= activeHoldUntil) continue;
 
@@ -594,7 +595,25 @@ function extractLaneNotesDirect(rawLane, timestamps, nRaw, stripH, vPerEval, t0,
       Math.min(0.99, 0.35 + 0.45 * Math.min(1, snr / 4.0) + 0.20 * Math.min(1, pk.prom / 0.3))
     );
 
-    if (sustainedRows >= arrowHRows * 1.50 && sustained >= 4) {
+    let hasBridgedTail = false;
+    if (pI + 1 < peaks.length) {
+      const npk = peaks[pI + 1].idx;
+      if (npk > pkI && npk <= endIdx && cumY[npk] - cumY[pkI] >= arrowHRows * 0.85) {
+        let valleyMin = Infinity;
+        for (let f = pkI; f <= npk; f++) {
+          if (bodySig[f] < valleyMin) valleyMin = bodySig[f];
+        }
+        if (valleyMin >= Math.max(0.14, bodyFloor + 0.11)) {
+          hasBridgedTail = true;
+        }
+      }
+    }
+
+    const isHold =
+      (sustainedRows >= arrowHRows * 1.50 && sustained >= 4) ||
+      (hasBridgedTail && sustainedRows >= arrowHRows * 1.05 && sustained >= 3);
+
+    if (isHold) {
       const vEnd = Math.max(0.25, vPerEval[endIdx] > 0.2 ? vPerEval[endIdx] : medianV);
       const localTapEnd = Math.max(2.0, arrowHRows / vEnd);
       const tailFrame = Math.max(pkI + 2, endIdx - Math.round(localTapEnd * 0.35));

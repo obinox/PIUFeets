@@ -343,6 +343,19 @@ def _transition_cost(
             rec = 0.25 + 0.75 * ((dt_other - 0.045) / 0.205)
             ds_mult *= rec
         cost += weights.double_step * ds_mult
+    elif prev.last_moved in ("L", "R") and cur.last_moved == "BOTH" and safe_dt < 0.18:
+        # Fast single-step -> 2-foot jump where the just-used foot must relocate
+        # to a different panel (e.g. 1:L -> 7:L+5:R in 49ms): prefer bracketing
+        # the chord with the free foot (1:L, 75:R) when possible.
+        relocated = (
+            (prev.last_moved == "L" and cur.left_panels != prev.left_panels)
+            or (prev.last_moved == "R" and cur.right_panels != prev.right_panels)
+        )
+        if relocated:
+            dt_other = dt_avail_R if prev.last_moved == "L" else dt_avail_L
+            if dt_other > 0.045:
+                jump_ds = min(1.4, 0.70 * ((0.11 / safe_dt) ** 2.2))
+                cost += weights.double_step * jump_ds
 
     # 2. Foot travel distance / speed using actual post-hold available travel time per foot.
     #    On long pauses (dt_avail >= 0.4s), foot travel effort decays smoothly toward zero.

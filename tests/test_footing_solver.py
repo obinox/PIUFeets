@@ -235,3 +235,25 @@ def test_fast_zure_chord_bottom_arrow_lag_merges_and_slides() -> None:
     )
     roll_plan = solve_footing(roll_chart, StyleConfig(preset="standard"))
     assert len(roll_plan.steps) == 3
+
+
+def test_fast_single_to_chord_brackets_with_free_foot() -> None:
+    # Re:End S21 02:14.5: 3 -> 7 -> 9 -> 1(L) -> 7+5 chord (dt=50ms) -> right foot brackets 7+5
+    fast_chart = _make_chart(
+        [(4, 1.000), (1, 1.050), (3, 1.130), (0, 1.225), (1, 1.275), (2, 1.275)],
+        "single",
+    )
+    fast_plan = solve_footing(fast_chart, StyleConfig(preset="standard"))
+    assert fast_plan.summary.double_step_count == 0
+    last = fast_plan.steps[-1]
+    assert last.left_panels == [0]
+    assert last.right_panels == [1, 2]
+    assert "BRACKET" in last.tags
+
+    # Relaxed 8th-note jump (dt=200ms) keeps a normal 2-foot jump without forced bracket
+    relaxed_chart = _make_chart([(0, 1.000), (1, 1.200), (2, 1.200)], "single")
+    relaxed_plan = solve_footing(relaxed_chart, StyleConfig(preset="standard"))
+    rl = relaxed_plan.steps[-1]
+    assert rl.left_panels == [1]
+    assert rl.right_panels == [2]
+    assert "BRACKET" not in rl.tags

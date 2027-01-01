@@ -401,7 +401,8 @@ def _extract_lane_notes(
     # Since the peak sits near the arrow center, a single tap trails ~0.5 * tap_frames,
     # while even a short 16th-note hold trails >= ~1.4 * tap_frames (including tail cap).
     tap_frames = max(2.5, arrow_h_rows / max(0.5, median_v))
-    min_hold_frames = max(5, int(round(tap_frames * 1.25)))
+    min_hold_frames = max(3, int(round(fps * 0.075)))
+    min_bridged_frames = max(3, int(round(fps * 0.055)))
 
     active_hold_until = -1
     for p_i, pk in enumerate(peaks):
@@ -447,8 +448,21 @@ def _extract_lane_notes(
         snr = (pk_height - noise_med) / max(0.05, mad * 4.0)
         conf = float(np.clip(0.35 + 0.45 * min(1.0, snr / 4.0) + 0.20 * min(1.0, pk_prom / 0.3), 0.15, 0.99))
 
+        has_bridged_tail = False
+        if p_i + 1 < len(peaks):
+            npk = int(peaks[p_i + 1])
+            if pk_i < npk <= end_idx and float(cum_y[npk] - cum_y[pk_i]) >= arrow_h_rows * 0.85:
+                valley_min = float(np.min(body_signal[pk_i : npk + 1]))
+                if valley_min >= max(0.16, body_floor + 0.12):
+                    has_bridged_tail = True
+
+        is_hold = (
+            (sustained_rows >= arrow_h_rows * 1.50 and sustained >= min_hold_frames)
+            or (has_bridged_tail and sustained_rows >= arrow_h_rows * 1.05 and sustained >= min_bridged_frames)
+        )
+
         # Speed-invariant physical scroll distance check avoids fake holds during slowdowns
-        if sustained_rows >= arrow_h_rows * 1.50 and sustained >= 5:
+        if is_hold:
             v_end = max(0.25, float(v_arr[end_idx]) if v_arr[end_idx] > 0.15 else median_v)
             local_tap_end = max(2.5, arrow_h_rows / v_end)
             tail_frame = max(pk_i + 2, end_idx - int(round(local_tap_end * 0.35)))

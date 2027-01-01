@@ -292,6 +292,18 @@ function transitionCost(
       dsMult *= rec;
     }
     cost += weights.double_step * dsMult;
+  } else if ((prev.lastMoved === "L" || prev.lastMoved === "R") && cur.lastMoved === "BOTH" && safeDt < 0.18) {
+    const samePanels = (a, b) => a.length === b.length && a.every((v, idx) => v === b[idx]);
+    const relocated =
+      (prev.lastMoved === "L" && !samePanels(cur.leftPanels, prev.leftPanels)) ||
+      (prev.lastMoved === "R" && !samePanels(cur.rightPanels, prev.rightPanels));
+    if (relocated) {
+      const dtOther = prev.lastMoved === "L" ? dtAvailR : dtAvailL;
+      if (dtOther > 0.045) {
+        const jumpDs = Math.min(1.4, 0.70 * Math.pow(0.11 / safeDt, 2.2));
+        cost += weights.double_step * jumpDs;
+      }
+    }
   }
 
   const prevL = footCentroid(prev.leftPanels);

@@ -222,3 +222,63 @@ def test_receptor_flash_calibration_aligns_interlane_offsets_and_ignores_beat_pu
     # Graceful no-op fallback when no receptor flashes exist
     uncal = _calibrate_with_receptor_flash(notes, np.zeros_like(rec), fps)
     assert [(n.id, n.time_sec) for n in uncal] == [(n.id, n.time_sec) for n in notes]
+
+
+def test_short_hold_not_split_into_two_taps() -> None:
+    import numpy as np
+    from piufeets.models import PlayfieldLayout
+    from piufeets.vision.note_extractor import _extract_lane_notes
+
+    fps = 60.0
+    n_frames = 360
+    strip_h = 180
+    v = 5.0  # strip-rows per frame
+    # lane_width=0.064, scan span=0.78 -> arrow_h_rows ~= 0.064*(16/9)*0.72/0.78*180 ~= 19
+    pf = PlayfieldLayout(
+        id="p1",
+        label="S19",
+        mode="single",
+        receptor_y=0.14,
+        lane_x=[0.37, 0.435, 0.50, 0.565, 0.63],
+        lane_width=0.064,
+        scan_y_top=0.18,
+        scan_y_bottom=0.92,
+        confidence=1.0,
+    )
+    raw = np.zeros((n_frames, strip_h), dtype=np.float32)
+    v_arr = np.full(n_frames, v, dtype=np.float32)
+
+    def _draw_band(y_center: float, half_h: float, val: float, f: int) -> None:
+        r0 = max(0, int(round(y_center - half_h)))
+        r1 = min(strip_h, int(round(y_center + half_h)) + 1)
+        if r1 > r0:
+            raw[f, r0:r1] = np.maximum(raw[f, r0:r1], val)
+
+    # Short holds with bright head + translucent body + bright tail cap (sustained ~1.25-1.35 * arrow_h_rows)
+    short_holds = [(1.50, 0.095), (2.50, 0.105)]
+    taps = [3.60, 3.74]  # real 2-tap jack (dt=140ms) with empty 0.0 gap
+
+    for f in range(n_frames):
+        t = f / fps
+        for t0, dur in short_holds:
+            y_h = (t0 - t) * fps * v
+            y_t = (t0 + dur - t) * fps * v
+            if y_t >= 0 and y_h < strip_h:
+                r0 = max(0, int(round(y_h)))
+                r1 = min(strip_h, int(round(y_t)) + 1)
+                if r1 > r0:
+                    raw[f, r0:r1] = np.maximum(raw[f, r0:r1], 0.42)
+                _draw_band(y_h, 4.0, 0.95, f)
+                _draw_band(y_t, 3.5, 0.88, f)
+        for tt in taps:
+            y_h = (tt - t) * fps * v
+            if -6 <= y_h < strip_h + 6:
+                _draw_band(y_h, 4.0, 0.95, f)
+
+    notes = _extract_lane_notes(raw, v_arr, fps, pf, lane=1)
+    assert len(notes) == 4, f"notes={notes}"
+    assert [n.kind for n in notes] == ["hold", "hold", "tap", "tap"], f"notes={notes}"
+    assert abs(notes[0].time_sec - 1.50) < 0.05
+    assert abs(notes[1].time_sec - 2.50) < 0.05
+    assert abs(notes[2].time_sec - 3.60) < 0.05
+    assert abs(notes[3].time_sec - 3.74) < 0.05

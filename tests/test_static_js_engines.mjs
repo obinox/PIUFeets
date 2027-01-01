@@ -614,3 +614,144 @@ test("JS receptor flash calibration aligns inter-lane offsets and ignores beat p
   assert.deepEqual(uncal.map((n) => n.time_sec), notes.map((n) => n.time_sec));
 });
 
+test("JS vision pipeline: short holds are not split into 2 taps while real 2-tap jacks stay separate", () => {
+  const W = 320, H = 180;
+  const recY = Math.round(H * 0.14);
+  const lw = Math.round(W * 0.056);
+  const arrowR = Math.max(3, Math.round(lw * 0.38));
+  const xs = [0, 1, 2, 3, 4].map((k) => Math.round(W * 0.5 + (k - 2) * lw));
+  const LANE_RGB = [
+    [40, 210, 255],
+    [255, 70, 95],
+    [255, 225, 45],
+    [255, 70, 95],
+    [40, 210, 255],
+  ];
+
+  const duration = 4.6;
+  const fps = 30.0;
+  const vy = 1.45 * H;
+  const nF = Math.floor(duration * fps) + 1;
+  const timestamps = Array.from({ length: nF }, (_, i) => i / fps);
+
+  const expected = [
+    { lane: 0, t: 1.50, end: null },
+    { lane: 1, t: 1.90, end: 1.995 },
+    { lane: 3, t: 2.35, end: 2.455 },
+    { lane: 2, t: 2.95, end: null },
+    { lane: 2, t: 3.13, end: null },
+    { lane: 4, t: 3.55, end: null },
+  ];
+
+  const rgba = new Uint8Array(W * H * 4);
+  const fillRect = (x0, y0, x1, y1, rgb) => {
+    const lx0 = Math.max(0, Math.round(x0));
+    const ly0 = Math.max(0, Math.round(y0));
+    const lx1 = Math.min(W - 1, Math.round(x1));
+    const ly1 = Math.min(H - 1, Math.round(y1));
+    for (let y = ly0; y <= ly1; y++) {
+      let p = (y * W + lx0) * 4;
+      for (let x = lx0; x <= lx1; x++, p += 4) {
+        rgba[p] = rgb[0];
+        rgba[p + 1] = rgb[1];
+        rgba[p + 2] = rgb[2];
+        rgba[p + 3] = 255;
+      }
+    }
+  };
+
+  const packedFrames = [];
+  for (let f = 0; f < nF; f++) {
+    const t = timestamps[f];
+    rgba.fill(18);
+    for (const cx of xs) {
+      fillRect(cx - arrowR, recY - arrowR, cx + arrowR, recY + arrowR, [185, 185, 195]);
+      fillRect(cx - arrowR + 2, recY - arrowR + 2, cx + arrowR - 2, recY + arrowR - 2, [35, 35, 42]);
+    }
+    for (const n of expected) {
+      const yHead = recY + (n.t - t) * vy;
+      const cx = xs[n.lane];
+      if (n.end != null) {
+        const yTail = recY + (n.end - t) * vy;
+        const yStart = Math.max(recY, yHead);
+        const bodyRgb = LANE_RGB[n.lane].map((c) => Math.round(c * 0.60));
+        if (yTail > recY && yStart < H) {
+          fillRect(cx - arrowR * 0.65, yStart, cx + arrowR * 0.65, yTail, bodyRgb);
+        }
+        if (yTail >= recY - 4 && yTail <= H + arrowR) {
+          fillRect(cx - arrowR, yTail - arrowR, cx + arrowR, yTail + arrowR, LANE_RGB[n.lane]);
+        }
+      }
+      if (yHead >= recY - 4 && yHead <= H + arrowR) {
+        fillRect(cx - arrowR, yHead - arrowR, cx + arrowR, yHead + arrowR, LANE_RGB[n.lane]);
+      }
+    }
+    packedFrames.push(encodeRgbaToPacked(rgba, W, H));
+  }
+
+  const layout = {
+    video_id: "sh_syn",
+    layout_type: "single_solo",
+    width: W,
+    height: H,
+    fps,
+    duration_sec: duration,
+    play_start_sec: 0.0,
+    play_end_sec: duration,
+    playfields: [
+      {
+        id: "p1",
+        label: "S19",
+        mode: "single",
+        receptor_y: 0.14,
+        lane_x: xs.map((x) => x / W),
+        lane_width: lw / W,
+        scan_y_top: 0.18,
+        scan_y_bottom: 0.92,
+        confidence: 1.0,
+      },
+    ],
+  };
+
+  const charts = extractChartsFromPacked({
+    videoId: "sh_syn",
+    packedFrames,
+    timestamps,
+    width: W,
+    height: H,
+    layout,
+  });
+
+  const notes = charts.p1.notes;
+  const holds = notes.filter((n) => n.kind === "hold");
+  assert.deepEqual(holds.map((h) => h.lane), [1, 3], `notes=${JSON.stringify(notes)}`);
+  const jack = notes.filter((n) => n.lane === 2);
+  assert.equal(jack.length, 2, `jack=${JSON.stringify(jack)}`);
+  assert.ok(jack.every((n) => n.kind === "tap"), `jack=${JSON.stringify(jack)}`);
+  assert.equal(notes.length, expected.length, `notes=${JSON.stringify(notes)}`);
+});
+
+test("JS footing solver: fast single-to-chord brackets with free foot while relaxed jump splits normally", () => {
+  const fastPlan = solveFooting(
+    makeChart(
+      [[4, 1.000], [1, 1.050], [3, 1.130], [0, 1.225], [1, 1.275], [2, 1.275]],
+      "single"
+    ),
+    { preset: "standard" }
+  );
+  assert.equal(fastPlan.summary.double_step_count, 0);
+  const last = fastPlan.steps[fastPlan.steps.length - 1];
+  assert.deepEqual(last.left_panels, [0]);
+  assert.deepEqual(last.right_panels, [1, 2]);
+  assert.ok(last.tags.includes("BRACKET"));
+
+  const relaxedPlan = solveFooting(
+    makeChart([[0, 1.000], [1, 1.200], [2, 1.200]], "single"),
+    { preset: "standard" }
+  );
+  const rl = relaxedPlan.steps[relaxedPlan.steps.length - 1];
+  assert.deepEqual(rl.left_panels, [1]);
+  assert.deepEqual(rl.right_panels, [2]);
+  assert.ok(!rl.tags.includes("BRACKET"));
+});
+
