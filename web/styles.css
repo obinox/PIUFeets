@@ -363,6 +363,7 @@ body {
   display: block;
   object-fit: contain;
   background: #08080a;
+  z-index: 1;
 }
 
 #overlay-canvas {

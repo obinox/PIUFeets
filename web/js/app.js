@@ -103,7 +103,7 @@ const state = {
   },
 };
 
-const yt = new YouTubeController("yt-mount", {
+const yt = new YouTubeController("yt-player-slot", {
   onStateChange: () => syncPlayButtonUI(),
 });
 
@@ -130,7 +130,7 @@ new ResizeObserver(fitPlayerFrame16x9).observe(els.stageWrap);
 fitPlayerFrame16x9();
 
 function getMediaTime() {
-  if (state.mediaMode === "youtube") return yt.getCurrentTime();
+  if (state.mediaMode === "youtube") return yt.getSmoothTime();
   return els.player.currentTime || 0;
 }
 
@@ -156,7 +156,7 @@ function pauseMedia() {
 }
 
 function isMediaPaused() {
-  if (state.mediaMode === "youtube") return yt.isPaused();
+  if (state.mediaMode === "youtube") return !yt.isPlaying;
   return els.player.paused;
 }
 
