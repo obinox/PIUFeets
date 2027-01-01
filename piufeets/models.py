@@ -89,7 +89,7 @@ class StyleWeights(BaseModel):
 class StyleConfig(BaseModel):
     preset: PresetName = "standard"
     weights: StyleWeights | None = None
-    heel_toe: bool = False
+    heel_toe: bool = True
 
 
 class FootAssignment(BaseModel):

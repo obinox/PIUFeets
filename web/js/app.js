@@ -2,6 +2,7 @@ import {
   fetchVideoBundle,
   listVideos,
   recomputeFooting,
+  reanalyzeVideo,
   saveLayoutAndReextract,
   startAnalyzeUrl,
   subscribeJob,
@@ -22,6 +23,7 @@ const els = {
   fileInput: $("file-input"),
   historySelect: $("history-select"),
   pfSwitcher: $("pf-switcher"),
+  reanalyzeBtn: $("reanalyze-btn"),
   calibrateBtn: $("calibrate-btn"),
   jobBar: $("job-bar"),
   jobFill: $("job-fill"),
@@ -84,8 +86,8 @@ const state = {
   presets: {},
   activeView: "p1", // playfield_id or "both" (for dual_single)
   inspectorPfId: "p1",
-  style: { preset: "standard", weights: null, heel_toe: false },
-  showTrail: false,
+  style: { preset: "standard", weights: null, heel_toe: true },
+  showTrail: true,
   syncOffsetMs: 0,
   loopA: null,
   loopB: null,
@@ -226,6 +228,7 @@ async function refreshHistory() {
 
 function enablePlaybackControls(enabled) {
   for (const btn of [
+    els.reanalyzeBtn,
     els.calibrateBtn,
     els.playBtn,
     els.prevStepBtn,
@@ -236,7 +239,7 @@ function enablePlaybackControls(enabled) {
     els.syncMinusBtn,
     els.syncPlusBtn,
   ]) {
-    btn.disabled = !enabled;
+    if (btn) btn.disabled = !enabled;
   }
 }
 
@@ -337,7 +340,8 @@ async function loadVideo(videoId) {
   };
   setActivePresetButton("standard");
   syncSlidersToWeights(state.style.weights);
-  if (heelToe) {
+  const firstFooting = state.footings[state.inspectorPfId];
+  if (firstFooting && Boolean(firstFooting.style?.heel_toe) !== heelToe) {
     scheduleStyleRecalc();
   }
 
@@ -378,16 +382,19 @@ function trackJob(job) {
   if (state.unsubJob) state.unsubJob();
   setStatus(job.message || "분석 시작...", job.progress || 0.02, false);
   els.analyzeBtn.disabled = true;
+  if (els.reanalyzeBtn) els.reanalyzeBtn.disabled = true;
 
   state.unsubJob = subscribeJob(job.job_id, async (update) => {
     if (update.status === "failed") {
       els.analyzeBtn.disabled = false;
+      if (els.reanalyzeBtn) els.reanalyzeBtn.disabled = !state.videoId;
       setStatus(update.error || update.message || "분석에 실패했습니다.", null, true);
       return;
     }
     setStatus(update.message, update.progress, false);
     if (update.status === "completed" && update.video_id) {
       els.analyzeBtn.disabled = false;
+      if (els.reanalyzeBtn) els.reanalyzeBtn.disabled = false;
       try {
         await loadVideo(update.video_id);
       } catch (err) {
@@ -555,6 +562,20 @@ els.historySelect.addEventListener("change", () => {
   if (vid) loadVideo(vid).catch((err) => setStatus(err.message, null, true));
 });
 
+els.reanalyzeBtn?.addEventListener("click", async () => {
+  if (!state.videoId) return;
+  try {
+    toggleCalibration(false);
+    pauseMedia();
+    els.reanalyzeBtn.disabled = true;
+    const job = await reanalyzeVideo(state.videoId);
+    trackJob(job);
+  } catch (err) {
+    els.reanalyzeBtn.disabled = false;
+    setStatus(err.message, null, true);
+  }
+});
+
 els.calibrateBtn.addEventListener("click", () => toggleCalibration());
 els.calCancelBtn.addEventListener("click", () => toggleCalibration(false));
 els.calLayoutType.addEventListener("change", () => {
@@ -620,33 +641,6 @@ for (const [input, out, key, digits] of [
     scheduleStyleRecalc();
   });
 }
-
-// Pattern jump buttons
-document.querySelectorAll(".metric-cell[data-jump-tag]").forEach((btn) => {
-  btn.addEventListener("click", () => {
-    const tag = btn.dataset.jumpTag;
-    const footing = state.footings[state.inspectorPfId];
-    const chart = state.charts[state.inspectorPfId];
-    if (!footing || !chart) return;
-    const now = getMediaTime() + state.syncOffsetMs / 1000;
-
-    let targetSec = null;
-    if (tag === "LOW_CONF") {
-      const lows = chart.notes.filter((n) => n.confidence < 0.55);
-      if (!lows.length) return;
-      const next = lows.find((n) => n.time_sec > now + 0.05) || lows[0];
-      targetSec = next.time_sec;
-    } else {
-      const matches = footing.steps.filter((s) => s.tags.includes(tag));
-      if (!matches.length) return;
-      const next = matches.find((s) => s.time_sec > now + 0.05) || matches[0];
-      targetSec = next.time_sec;
-    }
-    if (targetSec != null) {
-      seekMedia(targetSec - state.syncOffsetMs / 1000);
-    }
-  });
-});
 
 // Transport controls
 function togglePlay() {

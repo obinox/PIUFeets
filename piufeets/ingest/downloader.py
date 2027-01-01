@@ -17,6 +17,7 @@ ProgressCallback = Callable[[float, str], None]
 
 _YT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
 _DIFF_RE = re.compile(r"(?<![A-Za-z0-9])([SDsd])(?:[Pp])?(\d{1,2})(?![A-Za-z0-9])")
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
 
 def extract_youtube_id(url: str) -> str:
@@ -118,12 +119,18 @@ def download_youtube_video(
         except Exception:
             ffmpeg_bin = None
 
+    js_runtimes: dict[str, dict[str, str]] = {}
+    for rt in ("deno", "node"):
+        rt_bin = shutil.which(rt)
+        if rt_bin:
+            js_runtimes[rt] = {"path": rt_bin}
+
     out_tmpl = str(storage.video_dir(video_id) / "video.%(ext)s")
     base_opts: dict = {
         "format": (
             "bestvideo[ext=mp4][vcodec^=avc1][height<=1080][fps>=50]+bestaudio[ext=m4a]/"
             "bestvideo[ext=mp4][height<=1080]+bestaudio[ext=m4a]/"
-            "best[ext=mp4][height<=1080]/best[ext=mp4]/best"
+            "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best"
         ),
         "merge_output_format": "mp4",
         "outtmpl": out_tmpl,
@@ -137,12 +144,15 @@ def download_youtube_video(
     }
     if ffmpeg_bin:
         base_opts["ffmpeg_location"] = ffmpeg_bin
+    if js_runtimes:
+        base_opts["js_runtimes"] = js_runtimes
+        base_opts["remote_components"] = ["ejs:github"]
 
-    # Try default client first, then fallback player clients on transient YouTube 403 errors
+    # Try default client with EJS solver first, then modern fallback player clients
     client_attempts: list[dict | None] = [
         None,
-        {"youtube": {"player_client": ["android", "web"]}},
-        {"youtube": {"player_client": ["tv_embedded", "web"]}},
+        {"youtube": {"player_client": ["web", "mweb"]}},
+        {"youtube": {"player_client": ["ios", "web"]}},
     ]
     info = None
     last_exc: Exception | None = None
@@ -162,9 +172,10 @@ def download_youtube_video(
             continue
 
     if info is None:
+        detail = _ANSI_RE.sub("", str(last_exc)).strip()
         raise RuntimeError(
             f"유튜브 영상을 다운로드할 수 없습니다. URL 공개 여부나 네트워크 상태를 확인하거나 "
-            f"로컬 MP4 업로드를 사용해 주세요. (상세: {last_exc})"
+            f"로컬 MP4 업로드를 사용해 주세요. (상세: {detail})"
         ) from last_exc
 
     if not target_mp4.exists():

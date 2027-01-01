@@ -26,6 +26,7 @@
 
         <div class="topbar-right">
           <div id="pf-switcher" class="segmented hidden" role="group" aria-label="플레이필드 선택"></div>
+          <button id="reanalyze-btn" type="button" class="btn" title="현재 로컬 영상 노트 다시 분석 (폴더 JSON 덮어쓰기)" disabled>재분석</button>
           <button id="calibrate-btn" type="button" class="btn" disabled>보정</button>
         </div>
 
@@ -96,22 +97,22 @@
               <span>발 배치 옵션</span>
             </div>
 
-            <div id="preset-group" class="segmented full" role="group">
-              <button type="button" data-preset="standard" class="active">정석 틀기</button>
-              <button type="button" data-preset="bracket">브라켓</button>
-              <button type="button" data-preset="low_twist">틀기 최소</button>
-              <button type="button" data-preset="custom">커스텀</button>
-            </div>
-
             <div class="toggle-grid">
               <label class="toggle-row">
-                <input id="opt-heel-toe" type="checkbox" />
+                <input id="opt-heel-toe" type="checkbox" checked />
                 <span>최소동선</span>
               </label>
               <label class="toggle-row">
-                <input id="opt-trail" type="checkbox" />
+                <input id="opt-trail" type="checkbox" checked />
                 <span>궤적</span>
               </label>
+            </div>
+
+            <div id="preset-group" class="segmented full" role="group">
+              <button type="button" data-preset="standard" class="active">기본</button>
+              <button type="button" data-preset="bracket">브라켓</button>
+              <button type="button" data-preset="low_twist">틀기 최소</button>
+              <button type="button" data-preset="custom">커스텀</button>
             </div>
 
             <div class="sliders">
@@ -140,34 +141,34 @@
 
           <div class="panel summary-panel">
             <div class="panel-head">
-              <span>패턴 요약 (클릭해 점프)</span>
+              <span>패턴 요약</span>
               <span id="step-count-readout" class="mono muted">0 steps</span>
             </div>
             <div class="metric-grid">
-              <button type="button" class="metric-cell" data-jump-tag="TWIST">
+              <div class="metric-cell">
                 <span class="metric-label">틀기</span>
                 <span id="cnt-twist" class="metric-val mono">0</span>
-              </button>
-              <button type="button" class="metric-cell" data-jump-tag="BACK_180">
+              </div>
+              <div class="metric-cell">
                 <span class="metric-label">180°</span>
                 <span id="cnt-back" class="metric-val mono">0</span>
-              </button>
-              <button type="button" class="metric-cell" data-jump-tag="SPIN_360">
+              </div>
+              <div class="metric-cell">
                 <span class="metric-label">360° 회전</span>
                 <span id="cnt-spin" class="metric-val mono">0</span>
-              </button>
-              <button type="button" class="metric-cell" data-jump-tag="BRACKET">
+              </div>
+              <div class="metric-cell">
                 <span class="metric-label">브라켓</span>
                 <span id="cnt-bracket" class="metric-val mono">0</span>
-              </button>
-              <button type="button" class="metric-cell" data-jump-tag="DOUBLE_STEP">
+              </div>
+              <div class="metric-cell">
                 <span class="metric-label">더블스텝</span>
                 <span id="cnt-double" class="metric-val mono">0</span>
-              </button>
-              <button type="button" class="metric-cell" data-jump-tag="LOW_CONF">
+              </div>
+              <div class="metric-cell">
                 <span class="metric-label">저신뢰도</span>
                 <span id="cnt-lowconf" class="metric-val mono">0</span>
-              </button>
+              </div>
             </div>
           </div>
         </aside>

@@ -224,7 +224,10 @@ function transitionCost(
     if (dtOther <= 0.045) {
       if (pressedL.length === 2 || pressedR.length === 2) dsMult = 0.0;
       else dsMult *= 0.12;
-    } else if (dtOther < 0.15 && safeDt >= 0.16) dsMult *= 0.30;
+    } else if (dtOther < 0.25 && safeDt >= 0.15) {
+      const rec = 0.25 + 0.75 * ((dtOther - 0.045) / 0.205);
+      dsMult *= rec;
+    }
     cost += weights.double_step * dsMult;
   }
 
@@ -491,7 +494,7 @@ export function solveFooting(chart, style = null, overrides = null) {
                 const lHasHold = lPan.length === 2 && lPan.some((p) => holdLanes.has(p));
                 const rHasHold = rPan.length === 2 && rPan.some((p) => holdLanes.has(p));
                 if (lHasHold || rHasHold) {
-                  if (nReq <= 2) holdBracketPen = weights.bracket * 0.9;
+                  if (nReq <= 2) holdBracketPen = weights.bracket * 1.4;
                   else if (nReq === 3) holdBracketPen = 6.5;
                 }
               }

@@ -32,6 +32,7 @@ const els = {
   uploadBtn: $("upload-btn"),
   fileInput: $("file-input"),
   pfSwitcher: $("pf-switcher"),
+  reanalyzeBtn: $("reanalyze-btn"),
   calibrateBtn: $("calibrate-btn"),
   jobBar: $("job-bar"),
   jobFill: $("job-fill"),
@@ -139,6 +140,7 @@ const state = {
   sourceType: null, // "youtube" | "local"
   videoId: null,
   localObjectUrl: null,
+  activeLocalFile: null,
   title: "",
   durationSec: 0,
   isScanning: false,
@@ -154,8 +156,8 @@ const state = {
   overrides: {},
   activeView: "p1",
   inspectorPfId: "p1",
-  style: { preset: "standard", weights: { ...PRESET_WEIGHTS.standard }, heel_toe: false },
-  showTrail: false,
+  style: { preset: "standard", weights: { ...PRESET_WEIGHTS.standard }, heel_toe: true },
+  showTrail: true,
   syncOffsetMs: 0,
   loopA: null,
   loopB: null,
@@ -583,6 +585,7 @@ async function openFolderEntry(entry) {
     }
 
     state.sourceType = "local";
+    state.activeLocalFile = videoFile;
     state.localObjectUrl = URL.createObjectURL(videoFile);
     els.emptyState.classList.add("hidden");
     els.localVideo.classList.remove("hidden");
@@ -593,6 +596,7 @@ async function openFolderEntry(entry) {
       els.localVideo.onerror = () => reject(new Error("로컬 영상 파일을 열 수 없습니다."));
     });
     state.durationSec = els.localVideo.duration || meta?.duration_sec || 0;
+    if (els.reanalyzeBtn) els.reanalyzeBtn.disabled = false;
 
     if (layout && charts && Object.keys(charts).length > 0) {
       const footings = {};
@@ -617,6 +621,7 @@ async function openFolderEntry(entry) {
     els.cancelScanBtn.classList.remove("hidden");
     els.uploadBtn.disabled = true;
     els.folderBtn.disabled = true;
+    if (els.reanalyzeBtn) els.reanalyzeBtn.disabled = true;
     try {
       const hints = parseDifficultyHints(state.title);
       await scanAndAnalyzeLocalFile(videoFile, hints, state.scanAbort.signal);
@@ -626,6 +631,7 @@ async function openFolderEntry(entry) {
       els.cancelScanBtn.classList.add("hidden");
       els.uploadBtn.disabled = false;
       els.folderBtn.disabled = false;
+      if (els.reanalyzeBtn) els.reanalyzeBtn.disabled = !state.activeLocalFile;
       syncPlayButtonUI();
     }
   } catch (err) {
@@ -698,6 +704,32 @@ if (PAGE_MODE === "local") {
   });
 
   // --- Local MP4 Direct Browser Scan ---
+  els.reanalyzeBtn?.addEventListener("click", async () => {
+    if (!state.activeLocalFile || state.isScanning) return;
+    toggleCalibration(false);
+    pauseMedia();
+    state.isScanning = true;
+    state.scanAbort = new AbortController();
+    els.cancelScanBtn.classList.remove("hidden");
+    els.uploadBtn.disabled = true;
+    els.folderBtn.disabled = true;
+    els.reanalyzeBtn.disabled = true;
+    try {
+      const hints = parseDifficultyHints(state.title);
+      await scanAndAnalyzeLocalFile(state.activeLocalFile, hints, state.scanAbort.signal);
+    } catch (err) {
+      setStatus(err.message || "노트 재분석에 실패했습니다.", null, true);
+    } finally {
+      state.isScanning = false;
+      state.scanAbort = null;
+      els.cancelScanBtn.classList.add("hidden");
+      els.uploadBtn.disabled = false;
+      els.folderBtn.disabled = false;
+      els.reanalyzeBtn.disabled = !state.activeLocalFile;
+      syncPlayButtonUI();
+    }
+  });
+
   els.uploadBtn.addEventListener("click", () => els.fileInput.click());
   els.fileInput.addEventListener("change", async () => {
     const file = els.fileInput.files?.[0];
@@ -707,6 +739,7 @@ if (PAGE_MODE === "local") {
     pauseMedia();
     if (state.localObjectUrl) URL.revokeObjectURL(state.localObjectUrl);
     state.localObjectUrl = URL.createObjectURL(file);
+    state.activeLocalFile = file;
     state.activeFolderEntry = null;
     state.sourceType = "local";
     state.videoId = `local_${Date.now().toString(36)}`;
@@ -736,6 +769,7 @@ if (PAGE_MODE === "local") {
     els.cancelScanBtn.classList.remove("hidden");
     els.uploadBtn.disabled = true;
     els.folderBtn.disabled = true;
+    if (els.reanalyzeBtn) els.reanalyzeBtn.disabled = true;
 
     try {
       const hints = parseDifficultyHints(file.name);
@@ -748,6 +782,7 @@ if (PAGE_MODE === "local") {
       els.cancelScanBtn.classList.add("hidden");
       els.uploadBtn.disabled = false;
       els.folderBtn.disabled = false;
+      if (els.reanalyzeBtn) els.reanalyzeBtn.disabled = !state.activeLocalFile;
       syncPlayButtonUI();
     }
   });
@@ -1028,33 +1063,6 @@ for (const [input, out, key, digits] of [
     scheduleStyleRecalc();
   });
 }
-
-// Pattern jump buttons
-document.querySelectorAll(".metric-cell[data-jump-tag]").forEach((btn) => {
-  btn.addEventListener("click", () => {
-    const tag = btn.dataset.jumpTag;
-    const footing = state.footings[state.inspectorPfId];
-    const chart = state.charts[state.inspectorPfId];
-    if (!footing || !chart) return;
-    const now = getMediaTime() + state.syncOffsetMs / 1000;
-
-    let targetSec = null;
-    if (tag === "LOW_CONF") {
-      const lows = chart.notes.filter((n) => n.confidence < 0.55);
-      if (!lows.length) return;
-      const next = lows.find((n) => n.time_sec > now + 0.05) || lows[0];
-      targetSec = next.time_sec;
-    } else {
-      const matches = footing.steps.filter((s) => s.tags.includes(tag));
-      if (!matches.length) return;
-      const next = matches.find((s) => s.time_sec > now + 0.05) || matches[0];
-      targetSec = next.time_sec;
-    }
-    if (targetSec != null) {
-      seekMedia(Math.max(0, targetSec - state.syncOffsetMs / 1000));
-    }
-  });
-});
 
 // Transport
 function jumpStep(delta) {

@@ -51,6 +51,13 @@ def create_app(
     jobs = JobManager(cache)
     static_root = Path(web_dir) if web_dir is not None else DEFAULT_WEB_DIR
 
+    @app.middleware("http")
+    async def disable_static_cache(request: Request, call_next):
+        response = await call_next(request)
+        if not request.url.path.startswith("/api/"):
+            response.headers["Cache-Control"] = "no-cache"
+        return response
+
     @app.get("/api/presets")
     def get_presets() -> dict:
         return {name: w.model_dump() for name, w in PRESET_WEIGHTS.items()}
@@ -177,9 +184,18 @@ def create_app(
 
     @app.post("/api/videos/{video_id}/layout")
     def update_layout_and_reextract(video_id: str, layout: LayoutData) -> dict:
-        if not cache.has_video(video_id):
+        meta = cache.load_meta(video_id)
+        if meta is None or (not cache.has_video(video_id) and meta.source_type != "youtube"):
             raise HTTPException(status_code=404, detail="캐시된 영상을 찾을 수 없습니다.")
         job = jobs.start_reextract_job(video_id, layout)
+        return job.model_dump()
+
+    @app.post("/api/videos/{video_id}/reanalyze")
+    def reanalyze_video(video_id: str) -> dict:
+        meta = cache.load_meta(video_id)
+        if meta is None or (not cache.has_video(video_id) and meta.source_type != "youtube"):
+            raise HTTPException(status_code=404, detail="캐시된 영상을 찾을 수 없습니다.")
+        job = jobs.start_reanalyze_job(video_id)
         return job.model_dump()
 
     @app.post("/api/videos/{video_id}/footing")

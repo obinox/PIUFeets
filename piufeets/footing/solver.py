@@ -289,8 +289,9 @@ def _transition_cost(
                 ds_mult = 0.0
             else:
                 ds_mult *= 0.12
-        elif dt_other < 0.15 and safe_dt >= 0.16:
-            ds_mult *= 0.30
+        elif dt_other < 0.25 and safe_dt >= 0.15:
+            rec = 0.25 + 0.75 * ((dt_other - 0.045) / 0.205)
+            ds_mult *= rec
         cost += weights.double_step * ds_mult
 
     # 2. Foot travel distance / speed using actual post-hold available travel time per foot.
@@ -588,7 +589,7 @@ def solve_footing(
                                 r_hold_br = len(r_pan) == 2 and bool(set(r_pan) & hold_lanes)
                                 if l_hold_br or r_hold_br:
                                     if n_req <= 2:
-                                        hold_bracket_pen = weights.bracket * 0.9
+                                        hold_bracket_pen = weights.bracket * 1.4
                                     elif n_req == 3:
                                         hold_bracket_pen = 6.5
                             delta = shortest_angle_diff(prev_st.facing, facing)

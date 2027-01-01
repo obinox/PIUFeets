@@ -548,7 +548,7 @@ body {
   display: grid;
   grid-template-columns: 1fr 1fr;
   gap: 6px;
-  margin-top: 8px;
+  margin-bottom: 8px;
 }
 
 .toggle-row {
@@ -622,14 +622,8 @@ body {
   align-items: flex-start;
   padding: 7px 8px;
   background: var(--surface-2);
-  border: none;
   color: var(--text);
-  cursor: pointer;
   text-align: left;
-}
-
-.metric-cell:hover {
-  background: var(--btn-hover);
 }
 
 .metric-label {

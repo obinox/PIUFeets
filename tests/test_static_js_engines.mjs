@@ -375,3 +375,126 @@ test("JS MP4 demuxer: synthetic avc1 + ctts v1 + buffered reader & real asset ch
   }
 });
 
+test("JS vision pipeline: preserves SV slowdown+accel segments and does not fake holds on slowdown taps", () => {
+  const W = 320;
+  const H = 180;
+  const LANE_RGB = [
+    [30, 185, 245],
+    [240, 50, 75],
+    [245, 200, 35],
+    [240, 50, 75],
+    [30, 185, 245],
+  ];
+  const recY = Math.round(H * 0.14);
+  const lw = Math.round(W * 0.062);
+  const arrowR = Math.max(4, Math.round(lw * 0.34));
+  const xs = [0, 1, 2, 3, 4].map((k) => Math.round(W * 0.5) + (k - 2) * lw);
+
+  // Piece-wise scroll speed curve: 0..3.5s normal (1.15), 3.5..6.5s half-speed slowdown (0.58),
+  // 6.5..9.0s smooth ramp back to 1.15, 9.0..12.0s normal (1.15)
+  const duration = 12.0;
+  const fps = 30.0;
+  const dt = 1.0 / fps;
+  const vyAt = (t) => {
+    if (t < 3.5) return 1.15;
+    if (t < 6.5) return 0.58;
+    if (t < 9.0) return 0.58 + (1.15 - 0.58) * ((t - 6.5) / 2.5);
+    return 1.15;
+  };
+  const nF = Math.floor(duration * fps) + 1;
+  const timestamps = Array.from({ length: nF }, (_, i) => i * dt);
+  const cumNormY = new Float64Array(nF);
+  for (let i = 1; i < nF; i++) cumNormY[i] = cumNormY[i - 1] + vyAt(timestamps[i - 1]) * dt;
+  const sampleCum = (t) => {
+    const f = Math.max(0, Math.min(nF - 1.001, t * fps));
+    const i0 = Math.floor(f);
+    const a = f - i0;
+    return cumNormY[i0] * (1 - a) + cumNormY[i0 + 1] * a;
+  };
+
+  // All TAP notes across normal, slowdown, accel, and recovery sections
+  const expected = [];
+  for (let i = 0; i < 34; i++) {
+    const t = 1.2 + i * 0.28;
+    if (t > 10.6) break;
+    expected.push({ lane: [0, 2, 4, 3, 1][i % 5], t });
+  }
+
+  const packedFrames = [];
+  const rgba = new Uint8Array(W * H * 4);
+  const fillRect = (x0, y0, x1, y1, rgb) => {
+    const lx0 = Math.max(0, Math.round(x0));
+    const ly0 = Math.max(0, Math.round(y0));
+    const lx1 = Math.min(W - 1, Math.round(x1));
+    const ly1 = Math.min(H - 1, Math.round(y1));
+    for (let y = ly0; y <= ly1; y++) {
+      let p = (y * W + lx0) * 4;
+      for (let x = lx0; x <= lx1; x++, p += 4) {
+        rgba[p] = rgb[0];
+        rgba[p + 1] = rgb[1];
+        rgba[p + 2] = rgb[2];
+        rgba[p + 3] = 255;
+      }
+    }
+  };
+
+  for (let f = 0; f < nF; f++) {
+    const t = timestamps[f];
+    const cy = cumNormY[f];
+    rgba.fill(18);
+    for (const cx of xs) {
+      fillRect(cx - arrowR, recY - arrowR, cx + arrowR, recY + arrowR, [185, 185, 195]);
+      fillRect(cx - arrowR + 2, recY - arrowR + 2, cx + arrowR - 2, recY + arrowR - 2, [35, 35, 42]);
+    }
+    for (const n of expected) {
+      const yHead = recY + (sampleCum(n.t) - cy) * H;
+      if (yHead >= recY - 4 && yHead <= H + arrowR) {
+        const cx = xs[n.lane];
+        fillRect(cx - arrowR, yHead - arrowR, cx + arrowR, yHead + arrowR, LANE_RGB[n.lane]);
+      }
+    }
+    packedFrames.push(encodeRgbaToPacked(rgba, W, H));
+  }
+
+  const layout = {
+    video_id: "sv_syn",
+    layout_type: "single_solo",
+    width: W,
+    height: H,
+    fps,
+    duration_sec: duration,
+    play_start_sec: 0.0,
+    play_end_sec: duration,
+    playfields: [
+      {
+        id: "p1",
+        label: "S18",
+        mode: "single",
+        receptor_y: 0.14,
+        lane_x: xs.map((x) => x / W),
+        lane_width: lw / W,
+        scan_y_top: 0.18,
+        scan_y_bottom: 0.92,
+        confidence: 1.0,
+      },
+    ],
+  };
+
+  const charts = extractChartsFromPacked({
+    videoId: "sv_syn",
+    packedFrames,
+    timestamps,
+    width: W,
+    height: H,
+    layout,
+  });
+
+  const ch = charts.p1;
+  assert.ok(ch.scroll_segments.length >= 3, `expected >=3 SV segments, got ${JSON.stringify(ch.scroll_segments)}`);
+  const minVy = Math.min(...ch.scroll_segments.map((s) => s.norm_vy_per_sec));
+  assert.ok(minVy < 0.78, `slowdown segment was wiped out: ${JSON.stringify(ch.scroll_segments)}`);
+  const fakeHolds = ch.notes.filter((n) => n.kind === "hold");
+  assert.equal(fakeHolds.length, 0, `slowdown taps misclassified as holds: ${JSON.stringify(fakeHolds)}`);
+  assert.ok(ch.notes.length >= expected.length - 1, `missing notes: got ${ch.notes.length} of ${expected.length}`);
+});
+

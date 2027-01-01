@@ -87,6 +87,13 @@ def test_upload_analyze_stream_and_recompute_footing(tmp_path: Path) -> None:
     re_job = _wait_job(client, re_res.json()["job_id"])
     assert re_job["status"] == "completed", re_job
 
+    # 6. Full re-analyze endpoint (404 on unknown id, completes on cached local video)
+    assert client.post("/api/videos/nonexistent/reanalyze").status_code == 404
+    ra_res = client.post(f"/api/videos/{video_id}/reanalyze")
+    assert ra_res.status_code == 200
+    ra_job = _wait_job(client, ra_res.json()["job_id"])
+    assert ra_job["status"] == "completed", ra_job
+
 
 def test_static_vanilla_web_assets_served(tmp_path: Path) -> None:
     app = create_app(storage=CacheStorage(tmp_path / "cache"))

@@ -81,3 +81,14 @@ export async function saveLayoutAndReextract(videoId, layout) {
   }
   return res.json();
 }
+
+export async function reanalyzeVideo(videoId) {
+  const res = await fetch(`/api/videos/${encodeURIComponent(videoId)}/reanalyze`, {
+    method: "POST",
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || "노트 재분석 시작에 실패했습니다.");
+  }
+  return res.json();
+}

@@ -14,7 +14,8 @@ from piufeets.vision.color_masks import compute_hsv_color_maps, lane_color_name
 ProgressCallback = Callable[[float, str], None]
 
 STRIP_HEIGHT = 180  # vertical samples from receptor_y down to scan_y_bottom
-CHORD_ALIGN_SEC = 0.018
+CHORD_ALIGN_SEC = 0.022
+CHORD_ALIGN_MIX_SEC = 0.032
 LANE_SAMPLE_W = 4  # horizontal samples per lane inside inner 60% width (25x faster than full-res HSV)
 
 
@@ -115,62 +116,86 @@ def _estimate_scroll_velocity(
         span_y = max(0.1, pf.scan_y_bottom - pf.receptor_y)
         return v, [ScrollSegment(start_sec=0.0, end_sec=n_frames / fps, norm_vy_per_sec=float(v[0] * fps * span_y / strip_h))]
 
-    # Multi-frame lag correlation on positive temporal onset eliminates static BGA,
-    # flat hold interiors, AND 1-frame quantization bias!
+    # Dual-lag spatial-edge correlation:
+    # 1) Spatial leading+trailing edge suppresses stationary vertical hold-body flicker.
+    # 2) Dual-lag (0.05s + 0.10s) overlap-weighted correlation eliminates 2x/3x stream aliasing.
+    span_y = max(0.05, pf.scan_y_bottom - pf.receptor_y)
+    arrow_h_norm = pf.lane_width * (16.0 / 9.0) * 0.72
+    arrow_h_rows = max(4, int(round(arrow_h_norm / span_y * strip_h)))
+    above_shift = max(3, int(round(arrow_h_rows * 0.85)))
+
     y_lo = int(round(strip_h * 0.14))
     y_hi = int(round(strip_h * 0.94))
     sub = raw_strips[:, :, y_lo:y_hi]  # (T, L, H_sub)
-    # Remove low-percentile static background per row, then compute 2-frame leading-edge onset
     row_bg = np.percentile(sub, 15, axis=0, keepdims=True)
     fg = np.maximum(0.0, sub - row_bg)
-    motion = np.maximum(0.0, fg[2:] - fg[:-2])  # (T-2, L, H_sub)
+    fg_ab = np.zeros_like(fg)
+    fg_ab[:, :, above_shift:] = fg[:, :, :-above_shift]
+    fg_bl = np.zeros_like(fg)
+    fg_bl[:, :, :-above_shift] = fg[:, :, above_shift:]
+    sp_edge = np.maximum(
+        np.maximum(0.0, fg - 0.75 * fg_ab),
+        np.maximum(0.0, fg - 0.75 * fg_bl),
+    )
+    motion = np.maximum(0.0, sp_edge[2:] - sp_edge[:-2])  # (T-2, L, H_sub)
     edge = motion.max(axis=1)  # (T-2, H_sub)
 
-    lag = 5  # 5-frame displacement (~15-25 strip rows -> <1% sub-pixel precision!)
-    max_dy_lag = max(25, int(round(strip_h * 0.42)))
-    win_frames = max(18, int(round(fps * 0.60)))
-    hop = max(6, win_frames // 2)
+    h_sub = edge.shape[1]
+    n_m = edge.shape[0]
+    lag1 = max(2, int(round(fps * 0.05)))
+    lag2 = max(4, int(round(fps * 0.10)))
+    win_frames = max(14, int(round(fps * 0.45)))
+    hop = max(6, int(round(fps * 0.22)))
+
+    min_v_rpf = (0.22 / span_y) * strip_h / fps
+    max_v_rpf = (2.80 / span_y) * strip_h / fps
+    min_dy2 = max(3, int(round(min_v_rpf * lag2)))
+    max_dy2 = min(h_sub - 6, max(min_dy2 + 4, int(round(max_v_rpf * lag2))))
 
     centers: list[int] = []
     vel_samples: list[float] = []
 
-    h_sub = edge.shape[1]
-    n_m = edge.shape[0]
-    for start in range(0, n_m - lag - 2, hop):
-        end = min(n_m - lag, start + win_frames)
+    for start in range(0, n_m - lag2 - 2, hop):
+        end = min(n_m - lag2, start + win_frames)
         if end - start < 6:
             continue
         cur = edge[start:end]
-        nxt = edge[start + lag : end + lag]
         energy = float(np.sum(cur * cur))
-        if energy < 0.20:
+        if energy < 0.12:
             continue
+        nxt1 = edge[start + lag1 : end + lag1]
+        nxt2 = edge[start + lag2 : end + lag2]
 
-        best_dy = float(lag)
+        best_dy = float(min_dy2)
         best_corr = -1.0
-        scores = np.zeros(max_dy_lag + 1, dtype=np.float32)
-        for dy in range(lag, min(max_dy_lag, h_sub - 6) + 1):
-            a = cur[:, dy:]
-            b = nxt[:, : h_sub - dy]
-            denom = float(np.sqrt(np.sum(a * a) * np.sum(b * b))) + 1e-6
-            c = float(np.sum(a * b)) / denom
-            scores[dy] = c
+        scores = np.zeros(max_dy2 + 1, dtype=np.float32)
+        for dy2 in range(min_dy2, max_dy2 + 1):
+            a2 = cur[:, dy2:]
+            b2 = nxt2[:, : h_sub - dy2]
+            c2 = float(np.sum(a2 * b2)) / (float(np.sqrt(np.sum(a2 * a2) * np.sum(b2 * b2))) + 1e-6)
+            dy1 = max(1, int(round(dy2 * (lag1 / lag2))))
+            a1 = cur[:, dy1:]
+            b1 = nxt1[:, : h_sub - dy1]
+            c1 = float(np.sum(a1 * b1)) / (float(np.sqrt(np.sum(a1 * a1) * np.sum(b1 * b1))) + 1e-6)
+            ov = float(np.sqrt((h_sub - dy2) / float(h_sub)))
+            c = (0.65 * c2 + 0.35 * c1) * ov
+            scores[dy2] = c
             if c > best_corr:
                 best_corr = c
-                best_dy = float(dy)
+                best_dy = float(dy2)
 
-        # Sub-pixel parabolic refinement around best integer dy
+        # Sub-pixel parabolic refinement around best integer dy2
         bi = int(best_dy)
-        if lag < bi < min(max_dy_lag, h_sub - 6) and scores[bi] > 0.22:
+        if min_dy2 < bi < max_dy2 and scores[bi] > 0.22:
             y_l, y_c, y_r = float(scores[bi - 1]), float(scores[bi]), float(scores[bi + 1])
             denom_p = y_l - 2.0 * y_c + y_r
             if abs(denom_p) > 1e-6:
                 offset = np.clip(0.5 * (y_l - y_r) / denom_p, -0.5, 0.5)
                 best_dy = bi + float(offset)
 
-        if best_corr > 0.22:
+        if best_corr > 0.24:
             centers.append((start + end) // 2 + 1)
-            vel_samples.append(best_dy / float(lag))
+            vel_samples.append(best_dy / float(lag2))
 
     if not vel_samples:
         default_v = strip_h * 0.72 / fps  # reasonable ~0.72 screen-heights/sec fallback
@@ -178,14 +203,24 @@ def _estimate_scroll_velocity(
     else:
         vs = np.array(vel_samples, dtype=np.float32)
         if len(vs) >= 3:
-            vs = median_filter(vs, size=min(7, len(vs) | 1))
-        # Constant-speed consensus: if >=75% of windows agree within ±12% of the global median,
-        # snap isolated noisy windows to the clean global median (preserves true sustained SV gimmicks!)
+            vs = median_filter(vs, size=3)
+        # Preserve sustained SV gimmicks (>= 3 contiguous outlier windows deviating >12% from median);
+        # only flatten the whole track when outliers are isolated noise.
         v_med = float(np.median(vs))
-        inliers = np.abs(vs - v_med) <= max(0.25, 0.12 * v_med)
-        if len(vs) >= 5 and float(inliers.mean()) >= 0.75:
-            clean_med = float(np.median(vs[inliers]))
+        tol = max(0.20, 0.12 * v_med)
+        is_out = np.abs(vs - v_med) > tol
+        max_run = 0
+        cur_run = 0
+        for flag in is_out:
+            cur_run = cur_run + 1 if flag else 0
+            if cur_run > max_run:
+                max_run = cur_run
+        clean_med = float(np.median(vs[~is_out])) if np.any(~is_out) else v_med
+        if max_run < 3 and len(vs) >= 5:
             vs = np.full_like(vs, clean_med)
+        else:
+            small_jitter = np.abs(vs - clean_med) <= max(0.12, 0.06 * clean_med)
+            vs[small_jitter] = clean_med
         v_arr = np.interp(
             np.arange(n_frames, dtype=np.float32),
             np.array(centers, dtype=np.float32),
@@ -194,7 +229,6 @@ def _estimate_scroll_velocity(
         v_arr = np.maximum(0.0, v_arr)
 
     # Compress v_arr into piecewise-constant ScrollSegments for ChartData
-    span_y = max(0.05, pf.scan_y_bottom - pf.receptor_y)
     norm_vy = v_arr * (fps * span_y / strip_h)
     segments: list[ScrollSegment] = []
     seg_start = 0
@@ -253,7 +287,7 @@ def _extract_lane_notes(
     above = np.zeros_like(clean_color)
     above[:, above_shift:] = clean_color[:, :-above_shift]
     lead_edge = np.maximum(0.0, clean_color - 0.75 * above)
-    head_map = 0.55 * clean_color + 0.85 * lead_edge
+    head_map = 0.35 * clean_color + 1.0 * lead_edge
 
     # Vertical row weights: skip receptor explosion halo near y=0, down-weight center PERFECT/combo zone
     row_weights = np.ones(strip_h, dtype=np.float32)
@@ -267,9 +301,15 @@ def _extract_lane_notes(
 
     # Cumulative upward travel distance in strip rows
     cum_y = np.concatenate([[0.0], np.cumsum(v_arr[:-1])]).astype(np.float64)
-    median_v = max(0.5, float(np.median(v_arr[v_arr > 0.1])) if np.any(v_arr > 0.1) else 2.5)
-    # Maximum lookback frames for a note to travel from scan_y_bottom to receptor_y
-    max_lookback = min(n_frames - 1, max(15, int(round(strip_h / max(0.4, median_v) * 1.35))))
+    pos_v = v_arr[v_arr > 0.1]
+    median_v = max(0.5, float(np.median(pos_v)) if len(pos_v) else 2.5)
+    min_v = max(0.25 * median_v, float(np.percentile(pos_v, 2)) if len(pos_v) else 0.5)
+    # Maximum lookback frames for a note to travel from scan_y_bottom to receptor_y (extended for slowdowns)
+    max_lookback = min(
+        n_frames - 1,
+        int(round(fps * 4.5)),
+        max(15, int(round(strip_h / max(0.25, min_v) * 1.35))),
+    )
 
     # Integrate head_map and clean_color along exact scroll trajectories y(tau) = cum_y[t] - cum_y[tau]
     hit_signal = np.zeros(n_frames, dtype=np.float32)
@@ -321,6 +361,7 @@ def _extract_lane_notes(
     notes: list[ChartNote] = []
     body_floor = float(np.percentile(body_signal[valid_t], 25)) if np.any(valid_t) else 0.0
     body_thresh = max(0.24, body_floor + 0.20)
+    hard_break_thresh = body_floor + 0.08
     # Expected temporal duration of a single tap arrow crossing a point.
     # Since the peak sits near the arrow center, a single tap trails ~0.5 * tap_frames,
     # while even a short 16th-note hold trails >= ~1.4 * tap_frames (including tail cap).
@@ -342,8 +383,8 @@ def _extract_lane_notes(
                 sub_pk += float(np.clip(0.5 * (y_l - y_r) / denom, -0.5, 0.5))
 
         # Note hit occurs when arrow center reaches receptor_y.
-        v_here = max(0.5, float(v_arr[pk_i]) if v_arr[pk_i] > 0.3 else median_v)
-        center_offset_frames = (arrow_h_rows * 0.10) / v_here
+        v_here = max(0.25, float(v_arr[pk_i]) if v_arr[pk_i] > 0.15 else median_v)
+        center_offset_frames = min(fps * 0.035, (arrow_h_rows * 0.10) / v_here)
         hit_t = (sub_pk + center_offset_frames) / fps
 
         # Check trailing body_signal after pk_i to classify tap vs hold
@@ -352,9 +393,12 @@ def _extract_lane_notes(
         gap_used = 0
         scan_t = pk_i + 1
         while scan_t < n_frames:
-            if body_signal[scan_t] >= body_thresh:
+            val = body_signal[scan_t]
+            if val >= body_thresh:
                 end_idx = scan_t
                 gap_used = 0
+            elif val < hard_break_thresh:
+                break
             else:
                 gap_used += 1
                 if gap_used > gap_allow:
@@ -362,14 +406,17 @@ def _extract_lane_notes(
             scan_t += 1
 
         sustained = end_idx - pk_i
+        sustained_rows = float(cum_y[end_idx] - cum_y[pk_i])
         pk_height = float(props["peak_heights"][p_i])
         pk_prom = float(props["prominences"][p_i])
         snr = (pk_height - noise_med) / max(0.05, mad * 4.0)
         conf = float(np.clip(0.35 + 0.45 * min(1.0, snr / 4.0) + 0.20 * min(1.0, pk_prom / 0.3), 0.15, 0.99))
 
-        if sustained >= min_hold_frames:
-            # Subtract ~half arrow-head trail so end_sec matches tail release
-            tail_frame = max(pk_i + 2, end_idx - int(round(tap_frames * 0.35)))
+        # Speed-invariant physical scroll distance check avoids fake holds during slowdowns
+        if sustained_rows >= arrow_h_rows * 1.50 and sustained >= 5:
+            v_end = max(0.25, float(v_arr[end_idx]) if v_arr[end_idx] > 0.15 else median_v)
+            local_tap_end = max(2.5, arrow_h_rows / v_end)
+            tail_frame = max(pk_i + 2, end_idx - int(round(local_tap_end * 0.35)))
             end_sec = round(tail_frame / fps, 4)
             active_hold_until = end_idx + 1
             notes.append(
@@ -400,17 +447,25 @@ def _extract_lane_notes(
 
 
 def _align_chords_and_number(notes: list[ChartNote]) -> list[ChartNote]:
-    """Snap near-simultaneous notes across lanes within ±18ms to a shared chord timestamp."""
+    """Snap near-simultaneous notes across distinct lanes to a shared chord timestamp."""
     if not notes:
         return []
     notes.sort(key=lambda n: (n.time_sec, n.lane))
 
     groups: list[list[ChartNote]] = []
     for n in notes:
-        if not groups or (n.time_sec - groups[-1][0].time_sec) > CHORD_ALIGN_SEC:
+        if not groups:
+            groups.append([n])
+            continue
+        grp = groups[-1]
+        dt = n.time_sec - grp[0].time_sec
+        same_lane = any(g.lane == n.lane for g in grp)
+        has_mix = any(g.kind != n.kind for g in grp)
+        tol = CHORD_ALIGN_MIX_SEC if has_mix else CHORD_ALIGN_SEC
+        if same_lane or dt > tol:
             groups.append([n])
         else:
-            groups[-1].append(n)
+            grp.append(n)
 
     aligned: list[ChartNote] = []
     counter = 1
@@ -432,15 +487,40 @@ def _align_chords_and_number(notes: list[ChartNote]) -> list[ChartNote]:
     return aligned
 
 
-def _quantize_notes_96th(notes: list[ChartNote]) -> list[ChartNote]:
+def _quantize_notes_96th(
+    notes: list[ChartNote],
+    v_arr: np.ndarray | None = None,
+    fps: float = 60.0,
+) -> list[ChartNote]:
     """
     Soft hierarchical 96-tick (1 measure = 96 ticks, 1 beat = 24 ticks) quantization.
     Estimates exact BPM & beat phase via Rayleigh circular coherence across event times,
     then snaps notes in priority order: 16th (6-tick, ±22ms) -> 12/24th triplet (4-tick, ±14ms)
-    -> 32nd (3-tick, ±10ms). Notes outside tolerance (stops/BPM changes) keep raw timestamps.
+    -> 32nd (3-tick, ±10ms). Notes inside/near scroll-speed changes (SV) keep raw timestamps.
     """
     if len(notes) < 10:
         return notes
+
+    sv_mask: np.ndarray | None = None
+    if v_arr is not None and len(v_arr) > 0:
+        pos_v = v_arr[v_arr > 0.1]
+        if len(pos_v) > 0:
+            v_main = float(np.median(pos_v))
+            raw_sv = np.abs(v_arr - v_main) > 0.08 * v_main
+            if np.any(raw_sv):
+                pad = max(1, int(round(fps * 0.50)))
+                kernel = np.ones(2 * pad + 1, dtype=np.int32)
+                sv_mask = np.convolve(raw_sv.astype(np.int32), kernel, mode="same") > 0
+
+    def _in_sv(t_val: float) -> bool:
+        if sv_mask is None:
+            return False
+        idx = int(round(t_val * fps))
+        if idx < 0:
+            idx = 0
+        elif idx >= len(sv_mask):
+            idx = len(sv_mask) - 1
+        return bool(sv_mask[idx])
 
     ev: list[float] = []
     for t in sorted(n.time_sec for n in notes):
@@ -512,10 +592,10 @@ def _quantize_notes_96th(notes: list[ChartNote]) -> list[ChartNote]:
 
     snapped: list[ChartNote] = []
     for n in notes:
-        new_t = _snap(n.time_sec)
+        new_t = round(n.time_sec, 4) if _in_sv(n.time_sec) else _snap(n.time_sec)
         new_end = n.end_sec
         if new_end is not None:
-            cand_end = _snap(new_end)
+            cand_end = round(new_end, 4) if _in_sv(new_end) else _snap(new_end)
             if cand_end > new_t + 0.04:
                 new_end = cand_end
         snapped.append(n.model_copy(update={"time_sec": new_t, "end_sec": new_end}))
@@ -542,7 +622,7 @@ def extract_chart_for_playfield(
         hi = max_note_t if max_note_t is not None else 1e9
         all_notes = [n for n in all_notes if lo <= n.time_sec <= hi]
 
-    quantized = _quantize_notes_96th(all_notes)
+    quantized = _quantize_notes_96th(all_notes, v_arr=v_arr, fps=fps)
     final_notes = _align_chords_and_number(quantized)
     return ChartData(
         video_id=video_id,
