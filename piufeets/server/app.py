@@ -130,6 +130,7 @@ def create_app(
             "footings": footings,
             "overrides": overrides,
             "presets": {name: w.model_dump() for name, w in PRESET_WEIGHTS.items()},
+            "has_local_video": cache.has_video(video_id),
         }
 
     @app.get("/api/videos/{video_id}/media")

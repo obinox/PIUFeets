@@ -10,6 +10,7 @@ import {
 import { MinimapRenderer, findActiveStepIndex } from "./minimap.js";
 import { OverlayRenderer, getVideoContentRect } from "./overlay.js";
 import { TimelineRenderer } from "./timeline.js";
+import { YouTubeController } from "./youtube.js";
 
 const $ = (id) => document.getElementById(id);
 
@@ -31,7 +32,10 @@ const els = {
   calLayoutType: $("cal-layout-type"),
   calApplyBtn: $("cal-apply-btn"),
   calCancelBtn: $("cal-cancel-btn"),
+  stageWrap: $("stage-wrap"),
+  playerFrame: $("player-frame"),
   player: $("player"),
+  ytMount: $("yt-mount"),
   overlayCanvas: $("overlay-canvas"),
   emptyState: $("empty-state"),
   minimapCanvas: $("minimap-canvas"),
@@ -71,6 +75,7 @@ const els = {
 
 const state = {
   videoId: null,
+  mediaMode: "local", // "local" | "youtube"
   meta: null,
   layout: null,
   charts: {},
@@ -98,12 +103,71 @@ const state = {
   },
 };
 
+const yt = new YouTubeController("yt-mount", {
+  onStateChange: () => syncPlayButtonUI(),
+});
+
 const overlay = new OverlayRenderer(els.overlayCanvas, els.player);
 const minimap = new MinimapRenderer(els.minimapCanvas);
-const timeline = new TimelineRenderer(els.timelineCanvas, (sec) => {
-  if (!state.videoId) return;
-  els.player.currentTime = sec;
-});
+const timeline = new TimelineRenderer(els.timelineCanvas, (sec) => seekMedia(sec));
+
+function fitPlayerFrame16x9() {
+  const sw = els.stageWrap.clientWidth;
+  const sh = els.stageWrap.clientHeight;
+  if (sw <= 0 || sh <= 0) return;
+  const targetRatio = 16 / 9;
+  let w = sw;
+  let h = sw / targetRatio;
+  if (h > sh) {
+    h = sh;
+    w = sh * targetRatio;
+  }
+  els.playerFrame.style.width = `${Math.floor(w)}px`;
+  els.playerFrame.style.height = `${Math.floor(h)}px`;
+}
+window.addEventListener("resize", fitPlayerFrame16x9);
+new ResizeObserver(fitPlayerFrame16x9).observe(els.stageWrap);
+fitPlayerFrame16x9();
+
+function getMediaTime() {
+  if (state.mediaMode === "youtube") return yt.getCurrentTime();
+  return els.player.currentTime || 0;
+}
+
+function getMediaDuration() {
+  if (state.mediaMode === "youtube") return yt.getDuration() || state.meta?.duration_sec || 0;
+  return els.player.duration || state.meta?.duration_sec || 0;
+}
+
+function seekMedia(sec) {
+  const target = Math.max(0, sec);
+  if (state.mediaMode === "youtube") yt.seekTo(target);
+  else els.player.currentTime = target;
+}
+
+function playMedia() {
+  if (state.mediaMode === "youtube") yt.play();
+  else els.player.play();
+}
+
+function pauseMedia() {
+  if (state.mediaMode === "youtube") yt.pause();
+  else els.player.pause();
+}
+
+function isMediaPaused() {
+  if (state.mediaMode === "youtube") return yt.isPaused();
+  return els.player.paused;
+}
+
+function setMediaRate(rate) {
+  if (state.mediaMode === "youtube") yt.setPlaybackRate(rate);
+  else els.player.playbackRate = rate;
+}
+
+function syncPlayButtonUI() {
+  els.playBtn.textContent = isMediaPaused() ? "재생" : "정지";
+}
 
 function formatTime(sec) {
   if (!Number.isFinite(sec) || sec < 0) return "00:00.000";
@@ -150,7 +214,8 @@ async function refreshHistory() {
     for (const v of videos) {
       const opt = document.createElement("option");
       opt.value = v.video_id;
-      opt.textContent = v.title.slice(0, 42);
+      opt.textContent = v.title.replace(/^\s*\[[^\]]+\]\s*/, "");
+      opt.title = v.title;
       if (v.video_id === state.videoId) opt.selected = true;
       els.historySelect.appendChild(opt);
     }
@@ -276,10 +341,24 @@ async function loadVideo(videoId) {
     scheduleStyleRecalc();
   }
 
+  pauseMedia();
   els.emptyState.classList.add("hidden");
-  els.player.src = `/api/videos/${encodeURIComponent(videoId)}/media?t=${Date.now()}`;
-  els.player.load();
+  if (bundle.has_local_video) {
+    state.mediaMode = "local";
+    els.ytMount.classList.add("hidden");
+    els.player.classList.remove("hidden");
+    els.player.src = `/api/videos/${encodeURIComponent(videoId)}/media?t=${Date.now()}`;
+    els.player.load();
+  } else {
+    state.mediaMode = "youtube";
+    els.player.classList.add("hidden");
+    els.player.removeAttribute("src");
+    els.player.load();
+    els.ytMount.classList.remove("hidden");
+    await yt.load(videoId);
+  }
   enablePlaybackControls(true);
+  syncPlayButtonUI();
   buildPlayfieldSwitcher();
   updateSummaryPanel();
   updateOverrideResetVisibility();
@@ -435,13 +514,14 @@ function toggleCalibration(forceOn = null) {
   els.calBar.classList.toggle("hidden", !next);
   els.calibrateBtn.classList.toggle("active-toggle", next);
   if (next) {
-    els.player.pause();
+    pauseMedia();
     state.calDraftLayout = structuredClone(state.layout);
     els.calLayoutType.value = state.calDraftLayout.layout_type;
   } else {
     state.calDraftLayout = null;
     state.calDrag = null;
   }
+  els.overlayCanvas.style.cursor = next ? "crosshair" : "pointer";
 }
 
 // --- Event Listeners ---
@@ -524,7 +604,7 @@ for (const [input, out, key, digits] of [
   [els.wBracket, els.valBracket, "bracket", 1],
 ]) {
   input.addEventListener("input", () => {
-    if (state.videoId && !els.player.paused) els.player.pause();
+    if (state.videoId && !isMediaPaused()) pauseMedia();
     const val = Number(input.value);
     out.textContent = val.toFixed(digits);
     if (!state.style.weights) {
@@ -548,7 +628,7 @@ document.querySelectorAll(".metric-cell[data-jump-tag]").forEach((btn) => {
     const footing = state.footings[state.inspectorPfId];
     const chart = state.charts[state.inspectorPfId];
     if (!footing || !chart) return;
-    const now = els.player.currentTime + state.syncOffsetMs / 1000;
+    const now = getMediaTime() + state.syncOffsetMs / 1000;
 
     let targetSec = null;
     if (tag === "LOW_CONF") {
@@ -563,7 +643,7 @@ document.querySelectorAll(".metric-cell[data-jump-tag]").forEach((btn) => {
       targetSec = next.time_sec;
     }
     if (targetSec != null) {
-      els.player.currentTime = Math.max(0, targetSec - state.syncOffsetMs / 1000);
+      seekMedia(targetSec - state.syncOffsetMs / 1000);
     }
   });
 });
@@ -571,47 +651,43 @@ document.querySelectorAll(".metric-cell[data-jump-tag]").forEach((btn) => {
 // Transport controls
 function togglePlay() {
   if (!state.videoId) return;
-  if (els.player.paused) els.player.play();
-  else els.player.pause();
+  if (isMediaPaused()) playMedia();
+  else pauseMedia();
 }
 
 function jumpStep(delta) {
   const footing = state.footings[state.inspectorPfId];
   if (!footing || !footing.steps.length) return;
-  const tNow = els.player.currentTime + state.syncOffsetMs / 1000;
+  const tNow = getMediaTime() + state.syncOffsetMs / 1000;
   let idx = findActiveStepIndex(footing.steps, tNow);
   idx = Math.max(0, Math.min(footing.steps.length - 1, idx + delta));
-  els.player.pause();
-  els.player.currentTime = Math.max(0, footing.steps[idx].time_sec - state.syncOffsetMs / 1000);
+  pauseMedia();
+  seekMedia(footing.steps[idx].time_sec - state.syncOffsetMs / 1000);
 }
 
 els.playBtn.addEventListener("click", togglePlay);
 els.prevStepBtn.addEventListener("click", () => jumpStep(-1));
 els.nextStepBtn.addEventListener("click", () => jumpStep(1));
 
-els.player.addEventListener("play", () => {
-  els.playBtn.textContent = "정지";
-});
-els.player.addEventListener("pause", () => {
-  els.playBtn.textContent = "재생";
-});
+els.player.addEventListener("play", syncPlayButtonUI);
+els.player.addEventListener("pause", syncPlayButtonUI);
 
 els.speedGroup.addEventListener("click", (e) => {
   const btn = e.target.closest("button[data-rate]");
   if (!btn) return;
-  els.player.playbackRate = Number(btn.dataset.rate);
+  setMediaRate(Number(btn.dataset.rate));
   for (const b of els.speedGroup.querySelectorAll("button")) {
     b.classList.toggle("active", b === btn);
   }
 });
 
 els.loopABtn.addEventListener("click", () => {
-  state.loopA = els.player.currentTime;
+  state.loopA = getMediaTime();
   if (state.loopB != null && state.loopB <= state.loopA) state.loopB = null;
   els.loopABtn.classList.add("active-toggle");
 });
 els.loopBBtn.addEventListener("click", () => {
-  state.loopB = els.player.currentTime;
+  state.loopB = getMediaTime();
   if (state.loopA == null || state.loopB <= state.loopA) {
     state.loopA = Math.max(0, state.loopB - 3);
     els.loopABtn.classList.add("active-toggle");
@@ -756,8 +832,8 @@ function updateStepTagsUI(steps, stepIdx, tNow) {
 // 60fps synchronization loop
 function tick() {
   if (state.videoId) {
-    const rawT = els.player.currentTime || 0;
-    const dur = els.player.duration || state.meta?.duration_sec || 0;
+    const rawT = getMediaTime();
+    const dur = getMediaDuration();
 
     // A-B loop enforcement
     if (
@@ -766,7 +842,7 @@ function tick() {
       state.loopB > state.loopA &&
       rawT >= state.loopB
     ) {
-      els.player.currentTime = state.loopA;
+      seekMedia(state.loopA);
     }
 
     const tNow = rawT + state.syncOffsetMs / 1000;

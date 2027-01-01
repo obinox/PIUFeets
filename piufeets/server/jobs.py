@@ -101,7 +101,13 @@ class JobManager:
                 ),
             )
             self._update(job.job_id, video_id=meta.video_id)
-            self._run_vision(job.job_id, meta.video_id, meta.difficulty_hints, override_layout=None)
+            self._run_vision(
+                job.job_id,
+                meta.video_id,
+                meta.difficulty_hints,
+                override_layout=None,
+                cleanup_video=True,
+            )
 
         self._executor.submit(self._run_wrapper, job.job_id, _task)
         return job
@@ -123,11 +129,30 @@ class JobManager:
 
         def _task() -> None:
             meta = self.storage.load_meta(video_id)
-            if meta is None or not self.storage.has_video(video_id):
-                raise RuntimeError("캐시된 영상을 찾을 수 없습니다.")
+            if meta is None:
+                raise RuntimeError("캐시된 메타데이터를 찾을 수 없습니다.")
+            cleanup_after = False
+            if not self.storage.has_video(video_id):
+                if meta.source_type == "youtube":
+                    download_youtube_video(
+                        meta.source_url or video_id,
+                        self.storage,
+                        progress_cb=lambda p, msg: self._update(
+                            job.job_id, stage="download", progress=0.02 + 0.30 * p, message=msg
+                        ),
+                    )
+                    cleanup_after = True
+                else:
+                    raise RuntimeError("로컬 영상 파일을 찾을 수 없습니다.")
             self.storage.save_layout(video_id, layout)
             self.storage.clear_charts(video_id)
-            self._run_vision(job.job_id, video_id, meta.difficulty_hints, override_layout=layout)
+            self._run_vision(
+                job.job_id,
+                video_id,
+                meta.difficulty_hints,
+                override_layout=layout,
+                cleanup_video=cleanup_after,
+            )
 
         self._executor.submit(self._run_wrapper, job.job_id, _task)
         return job
@@ -138,6 +163,7 @@ class JobManager:
         video_id: str,
         difficulty_hints: list[str],
         override_layout: LayoutData | None,
+        cleanup_video: bool = False,
     ) -> None:
         video_path = self.storage.video_path(video_id)
 
@@ -159,6 +185,8 @@ class JobManager:
         self.storage.clear_charts(video_id)
         for chart in charts.values():
             self.storage.save_chart(chart)
+        if cleanup_video:
+            self.storage.delete_video_file(video_id)
 
         self._update(
             job_id,

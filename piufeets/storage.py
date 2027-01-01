@@ -45,6 +45,19 @@ class CacheStorage:
         p = self.base_dir / video_id / "video.mp4"
         return p.exists() and p.stat().st_size > 0
 
+    def has_charts(self, video_id: str) -> bool:
+        d = self.base_dir / video_id
+        if not (d / "layout.json").exists():
+            return False
+        return any(d.glob("chart_*.json"))
+
+    def delete_video_file(self, video_id: str) -> bool:
+        p = self.base_dir / video_id / "video.mp4"
+        if p.exists():
+            p.unlink(missing_ok=True)
+            return True
+        return False
+
     def save_meta(self, meta: VideoMeta) -> None:
         p = self.video_dir(meta.video_id) / "meta.json"
         p.write_text(meta.model_dump_json(indent=2), encoding="utf-8")
@@ -116,7 +129,7 @@ class CacheStorage:
             if not child.is_dir():
                 continue
             meta = self.load_meta(child.name)
-            if meta is not None and self.has_video(child.name):
+            if meta is not None and (self.has_video(child.name) or self.has_charts(child.name)):
                 items.append(meta)
         items.sort(key=_video_sort_key)
         return items

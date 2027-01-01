@@ -65,17 +65,20 @@
       <main class="workspace">
         <section class="stage-pane">
           <div id="stage-wrap" class="stage-wrap">
-            <video id="player" playsinline preload="auto"></video>
-            <canvas id="overlay-canvas"></canvas>
+            <div id="player-frame" class="player-frame">
+              <video id="player" class="local-video" playsinline preload="auto"></video>
+              <div id="yt-mount" class="yt-mount hidden"></div>
+              <canvas id="overlay-canvas"></canvas>
 
-            <div id="empty-state" class="empty-state">
-              <div class="empty-title">채보 영상을 불러오세요</div>
-              <p class="empty-desc">
-                상단에 공식 Pump It Up 유튜브 URL을 입력하거나 로컬 MP4 파일을 열면<br />
-                싱글 · 듀얼 싱글(P1/P2) · 더블을 자동 판별해 발 배치를 계산합니다.
-              </p>
-              <div class="empty-keys mono">
-                Space / 영상 클릭 재생·정지 · ←/→ 스텝 이동 · [ / ] 구간반복 A/B
+              <div id="empty-state" class="empty-state">
+                <div class="empty-title">채보 영상을 불러오세요</div>
+                <p class="empty-desc">
+                  상단에 공식 Pump It Up 유튜브 URL을 입력하거나 로컬 MP4 파일을 열면<br />
+                  싱글 · 듀얼 싱글(P1/P2) · 더블을 자동 판별해 발 배치를 계산합니다.
+                </p>
+                <div class="empty-keys mono">
+                  Space / 영상 클릭 재생·정지 · ←/→ 스텝 이동 · [ / ] 구간반복 A/B
+                </div>
               </div>
             </div>
           </div>
