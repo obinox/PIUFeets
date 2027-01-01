@@ -25,7 +25,10 @@
           </select>
           <button id="scan-btn" type="button" class="btn primary" disabled>스캔</button>
           <button id="cancel-scan-btn" type="button" class="btn hidden">중단</button>
-          <button id="upload-btn" type="button" class="btn" title="로컬 MP4 직접 스캔 (탭 공유 불필요)">MP4</button>
+          <button id="folder-btn" type="button" class="btn" title="로컬 영상/채보 폴더 연결 (복사 없이 링크, 채보 JSON 폴더에 직접 저장)">폴더 연결</button>
+          <select id="folder-select" class="select folder-select hidden" title="연결된 로컬 폴더 곡 선택"></select>
+          <input id="folder-input" type="file" webkitdirectory multiple hidden />
+          <button id="upload-btn" type="button" class="btn" title="단일 MP4 열기">MP4</button>
           <input id="file-input" type="file" accept="video/mp4,video/*" hidden />
         </form>
 
@@ -72,9 +75,10 @@
               <canvas id="overlay-canvas"></canvas>
 
               <div id="empty-state" class="empty-state">
-                <div class="empty-title">공식 PIU 유튜브 URL을 열거나 MP4를 선택하세요</div>
+                <div class="empty-title">폴더를 연결하거나 유튜브 URL / MP4를 여세요</div>
                 <p class="empty-desc">
-                  유튜브 영상 열기 → <strong>스캔</strong> 클릭 → 현재 탭 공유 허용 시 영상을 스캔해 발 배치를 계산합니다.
+                  <strong>폴더 연결</strong>로 로컬 영상·채보 폴더를 복사 없이 바로 불러오거나,<br />
+                  유튜브 URL 열기 → <strong>스캔</strong>으로 분석해 채보 JSON을 로컬 폴더에 저장할 수 있습니다.
                 </p>
                 <div class="empty-keys mono">
                   Space / 영상 클릭 재생·정지 · ←/→ 스텝 이동 · [ / ] 구간반복 A/B

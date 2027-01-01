@@ -132,6 +132,16 @@ body {
   height: 24px;
 }
 
+.select.folder-select {
+  max-width: 196px;
+  text-overflow: ellipsis;
+}
+
+.btn.connected {
+  border-color: #2dd4bf;
+  color: #2dd4bf;
+}
+
 .btn {
   height: 28px;
   padding: 0 10px;
