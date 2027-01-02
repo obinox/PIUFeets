@@ -160,6 +160,42 @@ def _extract_spacetime_strips(
         cap.release()
 
 
+def _compress_velocity_segments(
+    v_arr: np.ndarray,
+    fps: float,
+    span_y: float,
+    strip_h: int,
+) -> list[ScrollSegment]:
+    n_frames = v_arr.shape[0]
+    if n_frames == 0:
+        return [ScrollSegment(start_sec=0.0, end_sec=1.0, norm_vy_per_sec=0.72)]
+    norm_vy = v_arr * (fps * span_y / max(1, strip_h))
+    segments: list[ScrollSegment] = []
+    seg_start = 0
+    seg_val = float(norm_vy[0])
+    for t in range(1, n_frames):
+        cur_v = float(norm_vy[t])
+        if abs(cur_v - seg_val) > max(0.04, 0.10 * max(seg_val, 0.2)):
+            if t - seg_start >= max(2, int(fps * 0.1)):
+                segments.append(
+                    ScrollSegment(
+                        start_sec=round(seg_start / fps, 3),
+                        end_sec=round(t / fps, 3),
+                        norm_vy_per_sec=round(float(norm_vy[seg_start:t].mean()), 4),
+                    )
+                )
+                seg_start = t
+                seg_val = cur_v
+    segments.append(
+        ScrollSegment(
+            start_sec=round(seg_start / fps, 3),
+            end_sec=round(n_frames / fps, 3),
+            norm_vy_per_sec=round(float(norm_vy[seg_start:].mean()), 4),
+        )
+    )
+    return segments
+
+
 def _estimate_scroll_velocity(
     raw_strips: np.ndarray,
     fps: float,
@@ -287,32 +323,7 @@ def _estimate_scroll_velocity(
         ).astype(np.float32)
         v_arr = np.maximum(0.0, v_arr)
 
-    # Compress v_arr into piecewise-constant ScrollSegments for ChartData
-    norm_vy = v_arr * (fps * span_y / strip_h)
-    segments: list[ScrollSegment] = []
-    seg_start = 0
-    seg_val = float(norm_vy[0])
-    for t in range(1, n_frames):
-        cur_v = float(norm_vy[t])
-        if abs(cur_v - seg_val) > max(0.04, 0.10 * max(seg_val, 0.2)):
-            if t - seg_start >= max(2, int(fps * 0.1)):
-                segments.append(
-                    ScrollSegment(
-                        start_sec=round(seg_start / fps, 3),
-                        end_sec=round(t / fps, 3),
-                        norm_vy_per_sec=round(float(norm_vy[seg_start:t].mean()), 4),
-                    )
-                )
-                seg_start = t
-                seg_val = cur_v
-    segments.append(
-        ScrollSegment(
-            start_sec=round(seg_start / fps, 3),
-            end_sec=round(n_frames / fps, 3),
-            norm_vy_per_sec=round(float(norm_vy[seg_start:].mean()), 4),
-        )
-    )
-    return v_arr, segments
+    return v_arr, _compress_velocity_segments(v_arr, fps, span_y, strip_h)
 
 
 def _extract_lane_notes(
@@ -887,26 +898,26 @@ def extract_chart_for_playfield(
     )
 
 
-def extract_all_charts(
+def extract_strips_and_velocities(
     video_path: Path,
-    video_id: str,
     layout: LayoutData,
     progress_cb: ProgressCallback | None = None,
-) -> dict[str, ChartData]:
-    """Decode video once and extract ChartData for every playfield in layout."""
+) -> tuple[
+    dict[str, np.ndarray],
+    dict[str, np.ndarray],
+    dict[str, np.ndarray],
+    float,
+    tuple[np.ndarray, list[ScrollSegment]] | None,
+]:
+    """Decode video once, returning spacetime strips, receptor flashes, and per-playfield velocities."""
     strips_by_pf, receptor_by_pf, fps = _extract_spacetime_strips(
         video_path, layout, progress_cb=progress_cb
     )
-    charts: dict[str, ChartData] = {}
-    n_pfs = max(1, len(layout.playfields))
-    min_note_t = layout.play_start_sec + 0.40
-    max_note_t = layout.play_end_sec + 0.15
-
-    # CO-OP players share the exact same scrolling pad: pool all players' strips to estimate one scroll velocity
     shared_velocity: tuple[np.ndarray, list[ScrollSegment]] | None = None
     is_coop = layout.layout_type in ("coop_2", "coop_3") or (
         len(layout.playfields) >= 2 and all(pf.color_channel is not None for pf in layout.playfields)
     )
+    vel_by_pf: dict[str, np.ndarray] = {}
     if is_coop and layout.playfields:
         valid_strips = [strips_by_pf[pf.id] for pf in layout.playfields if strips_by_pf[pf.id].shape[0] > 0]
         if valid_strips:
@@ -914,6 +925,30 @@ def extract_all_charts(
             if progress_cb:
                 progress_cb(0.67, "CO-OP 공용 스크롤 속도 추정 중...")
             shared_velocity = _estimate_scroll_velocity(combined, fps, layout.playfields[0])
+            for pf in layout.playfields:
+                vel_by_pf[pf.id] = shared_velocity[0]
+    else:
+        for pf in layout.playfields:
+            v_arr, _ = _estimate_scroll_velocity(strips_by_pf[pf.id], fps, pf)
+            vel_by_pf[pf.id] = v_arr
+    return strips_by_pf, receptor_by_pf, vel_by_pf, fps, shared_velocity
+
+
+def extract_charts_from_strips(
+    strips_by_pf: dict[str, np.ndarray],
+    receptor_by_pf: dict[str, np.ndarray],
+    fps: float,
+    video_id: str,
+    layout: LayoutData,
+    shared_velocity: tuple[np.ndarray, list[ScrollSegment]] | None = None,
+    vel_by_pf: dict[str, np.ndarray] | None = None,
+    progress_cb: ProgressCallback | None = None,
+) -> dict[str, ChartData]:
+    """Run Pass 2 & Pass 3 note extraction on already-decoded spacetime strips."""
+    charts: dict[str, ChartData] = {}
+    n_pfs = max(1, len(layout.playfields))
+    min_note_t = layout.play_start_sec + 0.40
+    max_note_t = layout.play_end_sec + 0.15
 
     for i, pf in enumerate(layout.playfields):
         if progress_cb:
@@ -921,6 +956,12 @@ def extract_all_charts(
                 0.68 + 0.30 * (i / n_pfs),
                 f"{pf.label} 채보 궤적 추적 및 롱노트 분석 중...",
             )
+        pf_vel: tuple[np.ndarray, list[ScrollSegment]] | None = shared_velocity
+        if pf_vel is None and vel_by_pf is not None and pf.id in vel_by_pf:
+            v_arr = vel_by_pf[pf.id]
+            span_y = max(0.05, pf.scan_y_bottom - pf.receptor_y)
+            segs = _compress_velocity_segments(v_arr, fps, span_y, strips_by_pf[pf.id].shape[2])
+            pf_vel = (v_arr, segs)
         charts[pf.id] = extract_chart_for_playfield(
             video_id=video_id,
             pf=pf,
@@ -929,8 +970,30 @@ def extract_all_charts(
             min_note_t=min_note_t,
             max_note_t=max_note_t,
             receptor_flash=receptor_by_pf[pf.id],
-            shared_velocity=shared_velocity,
+            shared_velocity=pf_vel,
         )
     if progress_cb:
         progress_cb(1.0, "노트 추출 완료")
     return charts
+
+
+def extract_all_charts(
+    video_path: Path,
+    video_id: str,
+    layout: LayoutData,
+    progress_cb: ProgressCallback | None = None,
+) -> dict[str, ChartData]:
+    """Decode video once and extract ChartData for every playfield in layout."""
+    strips_by_pf, receptor_by_pf, vel_by_pf, fps, shared_velocity = extract_strips_and_velocities(
+        video_path, layout, progress_cb=progress_cb
+    )
+    return extract_charts_from_strips(
+        strips_by_pf=strips_by_pf,
+        receptor_by_pf=receptor_by_pf,
+        fps=fps,
+        video_id=video_id,
+        layout=layout,
+        shared_velocity=shared_velocity,
+        vel_by_pf=vel_by_pf,
+        progress_cb=progress_cb,
+    )

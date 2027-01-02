@@ -1,4 +1,11 @@
 import { PRESET_WEIGHTS } from "./footing/presets.js";
+import {
+  fetchSscText,
+  loadSimfileIndex,
+  matchVideoToSimfile,
+  searchSongs,
+} from "./simfiles/catalog.js";
+import { parseSscHeader } from "./simfiles/parser.js";
 import { MinimapRenderer, findActiveStepIndex } from "./minimap.js";
 import { OverlayRenderer } from "./overlay.js";
 import {
@@ -34,6 +41,20 @@ const els = {
   pfSwitcher: $("pf-switcher"),
   reanalyzeBtn: $("reanalyze-btn"),
   calibrateBtn: $("calibrate-btn"),
+  simfileBtn: $("simfile-btn"),
+  simfileModal: $("simfile-modal"),
+  simfileCurrentBadge: $("simfile-current-badge"),
+  simfileCloseBtn: $("simfile-close-btn"),
+  simfileSearch: $("simfile-search"),
+  simfileIncludeUcs: $("simfile-include-ucs"),
+  simfileSongList: $("simfile-song-list"),
+  simfileChartAssign: $("simfile-chart-assign"),
+  simfileSpeedScale: $("simfile-speed-scale"),
+  simfileSpeedVal: $("simfile-speed-val"),
+  simfileUploadBtn: $("simfile-upload-btn"),
+  simfileFileInput: $("simfile-file-input"),
+  simfileRevertBtn: $("simfile-revert-btn"),
+  simfileApplyBtn: $("simfile-apply-btn"),
   jobBar: $("job-bar"),
   jobFill: $("job-fill"),
   statusStrip: $("status-strip"),
@@ -414,6 +435,7 @@ function applyAnalysisResult({ layout, charts, footings }) {
   state.lastStepIdx = -999;
 
   buildPlayfieldSwitcher();
+  updateSimfileBadge();
   updateSummaryPanel();
   updateOverrideResetVisibility();
   enablePlaybackControls(true);
@@ -425,11 +447,39 @@ function applyAnalysisResult({ layout, charts, footings }) {
     toggleCalibration(true);
   } else {
     const totalNotes = Object.values(charts).reduce((s, c) => s + c.notes.length, 0);
-    setStatus(`분석 완료 (${layout.layout_type} · ${totalNotes}노트 추출)`, null, false, 3000);
+    const hasSsc = Object.values(charts).some((c) => c && c.chart_source === "simfile");
+    setStatus(
+      hasSsc
+        ? `SSC 채보 자동 싱크 완료 (${layout.layout_type} · ${totalNotes}노트)`
+        : `분석 완료 (${layout.layout_type} · ${totalNotes}노트 추출)`,
+      null,
+      false,
+      3000
+    );
   }
 }
 
-async function runWorkerOnScan(scanData, difficultyHints) {
+async function resolveSimfileCandidateForTitle(title, difficultyHints) {
+  try {
+    const index = await loadSimfileIndex();
+    if (!index) return null;
+    const match = matchVideoToSimfile(index, title, difficultyHints, null);
+    if (!match) return null;
+    const sscText = await fetchSscText(match.song.path, index);
+    return {
+      song: match.song,
+      chartAssignments: match.chart_assignments,
+      sscText,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function runWorkerOnScan(scanData, difficultyHints, forceVision = false) {
+  const simfileCandidate = forceVision
+    ? null
+    : await resolveSimfileCandidateForTitle(state.title, difficultyHints);
   const transfer = [
     ...scanData.packedFrames.map((a) => a.buffer),
     ...scanData.grayThumbnails.map((a) => a.buffer),
@@ -446,6 +496,8 @@ async function runWorkerOnScan(scanData, difficultyHints) {
       durationSec: scanData.durationSec,
       difficultyHints,
       style: state.style,
+      simfileCandidate,
+      forceVision,
     },
     {
       transfer,
@@ -456,7 +508,10 @@ async function runWorkerOnScan(scanData, difficultyHints) {
   await persistCurrentChartToFolder();
 }
 
-async function scanAndAnalyzeLocalFile(file, difficultyHints, signal) {
+async function scanAndAnalyzeLocalFile(file, difficultyHints, signal, forceVision = false) {
+  const simfileCandidate = forceVision
+    ? null
+    : await resolveSimfileCandidateForTitle(state.title, difficultyHints);
   try {
     const res = await callWorker(
       "analyze_local_mp4",
@@ -466,6 +521,8 @@ async function scanAndAnalyzeLocalFile(file, difficultyHints, signal) {
         durationSec: state.durationSec,
         difficultyHints,
         style: state.style,
+        simfileCandidate,
+        forceVision,
       },
       {
         signal,
@@ -486,7 +543,7 @@ async function scanAndAnalyzeLocalFile(file, difficultyHints, signal) {
       signal,
       onProgress: (p, m) => setStatus(m, 0.04 + 0.68 * p, false),
     });
-    await runWorkerOnScan(scanData, difficultyHints);
+    await runWorkerOnScan(scanData, difficultyHints, forceVision);
   }
 }
 
@@ -1358,6 +1415,270 @@ function updateStepTagsUI(entries, tNow) {
   }
 }
 
+function getActiveSimfileRef() {
+  if (!state.charts) return null;
+  for (const ch of Object.values(state.charts)) {
+    if (ch && ch.chart_source === "simfile" && ch.simfile_ref) return ch.simfile_ref;
+  }
+  return null;
+}
+
+function updateSimfileBadge() {
+  if (!els.simfileBtn) return;
+  els.simfileBtn.disabled = !state.layout;
+  const ref = getActiveSimfileRef();
+  if (ref) {
+    els.simfileBtn.textContent = "SSC";
+    els.simfileBtn.classList.add("is-simfile");
+    els.simfileBtn.title = `SSC 적용됨: ${ref.title} · ${ref.chart_desc} (싱크 ${ref.sync_offset_sec >= 0 ? "+" : ""}${Math.round(ref.sync_offset_sec * 1000)}ms, Z=${ref.sync_confidence})`;
+  } else {
+    els.simfileBtn.textContent = "비전";
+    els.simfileBtn.classList.remove("is-simfile");
+    els.simfileBtn.title = "비전 추출 채보 — 클릭해 SSC 공식 채보 선택";
+  }
+}
+
+const simfileModalState = {
+  index: null,
+  selectedSong: null,
+  customSscText: null,
+  assignments: {},
+};
+
+function renderSimfileChartSelectors() {
+  const box = els.simfileChartAssign;
+  if (!box) return;
+  const song = simfileModalState.selectedSong;
+  if (!song || !state.layout) {
+    box.classList.add("hidden");
+    box.innerHTML = "";
+    if (els.simfileApplyBtn) els.simfileApplyBtn.disabled = true;
+    return;
+  }
+  const includeUcs = Boolean(els.simfileIncludeUcs?.checked);
+  const allCharts = song.charts || [];
+  const filteredCharts = includeUcs ? allCharts : allCharts.filter((c) => c.o === 1);
+  const usable = filteredCharts.length ? filteredCharts : allCharts;
+  const isCoop = state.layout.layout_type === "coop_2" || state.layout.layout_type === "coop_3";
+  const rows = isCoop
+    ? [{ key: "coop", label: `CO-OP (${state.layout.playfields.length}P)` }]
+    : state.layout.playfields.map((pf) => ({ key: pf.id, label: `${pf.label || pf.id.toUpperCase()} (${pf.mode})` }));
+
+  box.classList.remove("hidden");
+  box.innerHTML = "";
+  simfileModalState.assignments = {};
+  for (const row of rows) {
+    const wrap = document.createElement("div");
+    wrap.className = "simfile-assign-row";
+    const lbl = document.createElement("span");
+    lbl.textContent = row.label;
+    const sel = document.createElement("select");
+    sel.className = "select compact";
+
+    const matching = isCoop
+      ? usable.filter((c) => c.t === (state.layout.layout_type === "coop_3" ? "c3" : "c2"))
+      : state.layout.layout_type === "double"
+        ? usable.filter((c) => c.t === "d" || c.t === "hd")
+        : usable.filter((c) => c.t === "s");
+    const list = matching.length ? matching : usable;
+    for (const c of list) {
+      const opt = document.createElement("option");
+      opt.value = String(c.i);
+      opt.textContent = `${c.l}${c.d && c.d !== c.l ? ` (${c.d})` : ""}${c.o ? "" : " · 비공식"}`;
+      sel.appendChild(opt);
+    }
+    if (list.length) {
+      simfileModalState.assignments[row.key] = list[0].i;
+    }
+    sel.addEventListener("change", () => {
+      simfileModalState.assignments[row.key] = Number(sel.value);
+    });
+    wrap.appendChild(lbl);
+    wrap.appendChild(sel);
+    box.appendChild(wrap);
+  }
+  if (els.simfileApplyBtn) els.simfileApplyBtn.disabled = Object.keys(simfileModalState.assignments).length === 0;
+}
+
+async function runSimfileSearch(query) {
+  if (!els.simfileSongList) return;
+  if (!simfileModalState.index) {
+    els.simfileSongList.innerHTML = '<div class="simfile-empty">카탈로그 불러오는 중...</div>';
+    simfileModalState.index = await loadSimfileIndex();
+  }
+  if (!simfileModalState.index) {
+    els.simfileSongList.innerHTML =
+      '<div class="simfile-empty">simfiles_index.json을 불러오지 못했습니다. .ssc 파일 첨부는 가능합니다.</div>';
+    return;
+  }
+  const mode =
+    state.layout?.layout_type === "coop_2" || state.layout?.layout_type === "coop_3"
+      ? "coop"
+      : state.layout?.layout_type === "double"
+        ? "double"
+        : "single";
+  const songs = searchSongs(simfileModalState.index, query, query.trim() ? null : mode, 30);
+  if (!songs.length) {
+    els.simfileSongList.innerHTML = '<div class="simfile-empty">일치하는 곡이 없습니다.</div>';
+    return;
+  }
+  els.simfileSongList.innerHTML = "";
+  for (const song of songs) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "simfile-song-item";
+    if (simfileModalState.selectedSong?.path === song.path) btn.classList.add("active");
+    const titleEl = document.createElement("span");
+    titleEl.textContent = song.title;
+    const metaEl = document.createElement("span");
+    metaEl.className = "simfile-song-meta mono";
+    metaEl.textContent = `${song.artist || ""} · ${song.series}`;
+    btn.appendChild(titleEl);
+    btn.appendChild(metaEl);
+    btn.addEventListener("click", () => {
+      simfileModalState.selectedSong = song;
+      simfileModalState.customSscText = null;
+      for (const el of els.simfileSongList.querySelectorAll(".simfile-song-item")) {
+        el.classList.toggle("active", el === btn);
+      }
+      renderSimfileChartSelectors();
+    });
+    els.simfileSongList.appendChild(btn);
+  }
+}
+
+function openSimfileModal() {
+  if (!els.simfileModal || !state.layout) return;
+  const ref = getActiveSimfileRef();
+  if (els.simfileCurrentBadge) {
+    els.simfileCurrentBadge.classList.toggle("is-simfile", Boolean(ref));
+    els.simfileCurrentBadge.textContent = ref
+      ? `${ref.title} · ${ref.chart_desc} (Z=${ref.sync_confidence})`
+      : "비전 추출";
+  }
+  const initScale = ref?.speed_scale || 1.0;
+  if (els.simfileSpeedScale) els.simfileSpeedScale.value = String(initScale);
+  if (els.simfileSpeedVal) els.simfileSpeedVal.textContent = `${Number(initScale).toFixed(2)}x`;
+  if (els.simfileSearch) {
+    els.simfileSearch.value = ref?.title || (state.title || "").replace(/\[[^\]]*\]/g, "").replace(/\([^)]*\)/g, "").replace(/\b[SD]\d{1,2}\b|CO-OPx?\d?/gi, "").trim();
+  }
+  simfileModalState.selectedSong = null;
+  simfileModalState.customSscText = null;
+  renderSimfileChartSelectors();
+  els.simfileModal.classList.remove("hidden");
+  runSimfileSearch(els.simfileSearch?.value || "");
+}
+
+function closeSimfileModal() {
+  els.simfileModal?.classList.add("hidden");
+}
+
+els.simfileBtn?.addEventListener("click", openSimfileModal);
+els.simfileCloseBtn?.addEventListener("click", closeSimfileModal);
+els.simfileModal?.addEventListener("click", (ev) => {
+  if (ev.target === els.simfileModal) closeSimfileModal();
+});
+els.simfileIncludeUcs?.addEventListener("change", renderSimfileChartSelectors);
+els.simfileSpeedScale?.addEventListener("input", () => {
+  if (els.simfileSpeedVal) {
+    els.simfileSpeedVal.textContent = `${Number(els.simfileSpeedScale.value).toFixed(2)}x`;
+  }
+});
+els.simfileSearch?.addEventListener("input", () => {
+  runSimfileSearch(els.simfileSearch.value);
+});
+els.simfileUploadBtn?.addEventListener("click", () => els.simfileFileInput?.click());
+els.simfileFileInput?.addEventListener("change", async () => {
+  const file = els.simfileFileInput.files?.[0];
+  if (!file) return;
+  const text = await file.text();
+  const hdr = parseSscHeader(text);
+  const charts = hdr.charts.map((c) => ({
+    i: c.index,
+    t: c.chart_type,
+    m: c.meter,
+    l: c.label,
+    d: c.desc,
+    o: c.is_official ? 1 : 0,
+  }));
+  simfileModalState.customSscText = text;
+  simfileModalState.selectedSong = {
+    id: "custom",
+    path: file.name,
+    title: hdr.title || file.name,
+    artist: hdr.artist || "로컬 파일",
+    series: "첨부",
+    charts,
+  };
+  renderSimfileChartSelectors();
+  els.simfileFileInput.value = "";
+});
+els.simfileApplyBtn?.addEventListener("click", async () => {
+  if (!state.layout || !simfileModalState.selectedSong) return;
+  try {
+    els.simfileApplyBtn.disabled = true;
+    setStatus("SSC 채보 불러오는 중...", null, false);
+    const sscText =
+      simfileModalState.customSscText ||
+      (await fetchSscText(simfileModalState.selectedSong.path, simfileModalState.index));
+    const speedScale = Number(els.simfileSpeedScale?.value || 1.0);
+    const res = await callWorker("apply_simfile", {
+      videoId: state.videoId,
+      layout: state.layout,
+      existingCharts: state.charts,
+      sscText,
+      songMeta: simfileModalState.selectedSong,
+      chartAssignments: simfileModalState.assignments,
+      speedScale,
+      style: state.style,
+    });
+    state.charts = res.charts;
+    state.footings = res.footings;
+    state.overrides = {};
+    state.lastStepIdx = -999;
+    updateSimfileBadge();
+    updateSummaryPanel();
+    await persistCurrentChartToFolder();
+    closeSimfileModal();
+    setStatus(`SSC 채보 적용 완료 (${simfileModalState.selectedSong.title})`, null, false, 3000);
+  } catch (err) {
+    setStatus(err.message, null, true);
+  } finally {
+    els.simfileApplyBtn.disabled = false;
+  }
+});
+els.simfileRevertBtn?.addEventListener("click", async () => {
+  closeSimfileModal();
+  if (!state.layout) return;
+  if (PAGE_MODE === "local" && state.activeLocalFile) {
+    state.isScanning = true;
+    state.scanAbort = new AbortController();
+    try {
+      const hints = parseDifficultyHints(state.title);
+      await scanAndAnalyzeLocalFile(state.activeLocalFile, hints, state.scanAbort.signal, true);
+    } catch (err) {
+      setStatus(err.message, null, true);
+    } finally {
+      state.isScanning = false;
+      state.scanAbort = null;
+      syncPlayButtonUI();
+    }
+  } else {
+    try {
+      setStatus("비전으로 노트 재추출 중...", 0.2, false);
+      const res = await callWorker(
+        "reextract_layout",
+        { layout: state.layout, style: state.style },
+        { onProgress: (p, msg) => setStatus(msg, p, false) }
+      );
+      applyAnalysisResult(res);
+      await persistCurrentChartToFolder();
+    } catch (err) {
+      setStatus(err.message, null, true);
+    }
+  }
+});
+
 // 60fps render loop
 function tick() {
   if (state.sourceType && !state.isScanning) {
@@ -1424,4 +1745,5 @@ function tick() {
 if (PAGE_MODE === "local") {
   initSavedFolder();
 }
+loadSimfileIndex().catch(() => null);
 requestAnimationFrame(tick);

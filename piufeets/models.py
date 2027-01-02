@@ -65,7 +65,19 @@ class ChartNote(BaseModel):
     end_sec: float | None = None
     kind: NoteKind = "tap"
     confidence: float = 1.0
-    source: Literal["auto", "manual"] = "auto"
+    source: Literal["auto", "manual", "simfile"] = "auto"
+
+
+class SimfileChartRef(BaseModel):
+    song_id: str
+    path: str
+    title: str
+    chart_index: int
+    chart_desc: str
+    sync_offset_sec: float = 0.0
+    base_vy: float = 0.72
+    speed_scale: float = 1.0
+    sync_confidence: float = 0.0
 
 
 class ChartData(BaseModel):
@@ -75,6 +87,27 @@ class ChartData(BaseModel):
     mode: ModeType
     scroll_segments: list[ScrollSegment] = Field(default_factory=list)
     notes: list[ChartNote] = Field(default_factory=list)
+    chart_source: Literal["vision", "simfile"] = "vision"
+    simfile_ref: SimfileChartRef | None = None
+
+
+class SyncTracePlayfield(BaseModel):
+    playfield_id: str
+    n_lanes: int
+    n_samples: int
+    sample_hz: float = 100.0
+    t_start_sec: float = 0.0
+    onsets_b64: str
+    vel_times: list[float] = Field(default_factory=list)
+    vel_norm_vy: list[float] = Field(default_factory=list)
+    median_vy: float = 0.72
+
+
+class SyncTrace(BaseModel):
+    video_id: str
+    duration_sec: float = 0.0
+    sample_hz: float = 100.0
+    playfields: dict[str, SyncTracePlayfield] = Field(default_factory=dict)
 
 
 class StyleWeights(BaseModel):

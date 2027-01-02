@@ -14,7 +14,9 @@ from piufeets.ingest.downloader import (
 )
 from piufeets.models import JobStatus, LayoutData, QueueState
 from piufeets.storage import CacheStorage
-from piufeets.vision.pipeline import analyze_video
+from piufeets.vision.pipeline import analyze_video, analyze_video_hybrid
+
+_DEFAULT_ANALYZE_VIDEO = analyze_video
 
 
 class JobCancelledError(Exception):
@@ -506,7 +508,7 @@ class JobManager:
             message="보정된 레이아웃 재추출 대기 중...",
         )
 
-    def start_reanalyze_job(self, video_id: str) -> JobStatus:
+    def start_reanalyze_job(self, video_id: str, source_mode: str = "auto") -> JobStatus:
         meta_init = self.storage.load_meta(video_id)
         init_title = meta_init.title if meta_init else video_id
 
@@ -538,6 +540,7 @@ class JobManager:
                 override_layout=None,
                 cleanup_video=cleanup_after,
                 cancel_event=cancel_event,
+                source_mode=source_mode,
             )
 
         return self._enqueue_job(
@@ -598,9 +601,12 @@ class JobManager:
         override_layout: LayoutData | None,
         cleanup_video: bool = False,
         cancel_event: threading.Event | None = None,
+        source_mode: str = "auto",
     ) -> None:
         ev = cancel_event or threading.Event()
         video_path = self.storage.video_path(video_id)
+        meta = self.storage.load_meta(video_id)
+        title = meta.title if meta is not None else ""
 
         def _stage_cb(stage: str, p: float, msg: str) -> None:
             if ev.is_set():
@@ -611,13 +617,25 @@ class JobManager:
                 total_p = 0.55 + 0.42 * p
             self._update(job_id, stage=stage, progress=total_p, message=msg)
 
-        layout, charts = analyze_video(
-            video_path=video_path,
-            video_id=video_id,
-            difficulty_hints=difficulty_hints,
-            override_layout=override_layout,
-            progress_cb=_stage_cb,
-        )
+        sync_trace = None
+        if analyze_video is _DEFAULT_ANALYZE_VIDEO:
+            layout, charts, sync_trace = analyze_video_hybrid(
+                video_path=video_path,
+                video_id=video_id,
+                title=title,
+                difficulty_hints=difficulty_hints,
+                override_layout=override_layout,
+                source_mode=source_mode,
+                progress_cb=_stage_cb,
+            )
+        else:
+            layout, charts = analyze_video(
+                video_path=video_path,
+                video_id=video_id,
+                difficulty_hints=difficulty_hints,
+                override_layout=override_layout,
+                progress_cb=_stage_cb,
+            )
         if ev.is_set():
             if cleanup_video:
                 self.storage.delete_video_file(video_id)
@@ -627,6 +645,8 @@ class JobManager:
         self.storage.clear_charts(video_id)
         for chart in charts.values():
             self.storage.save_chart(chart)
+        if sync_trace is not None:
+            self.storage.save_sync_trace(video_id, sync_trace)
         if cleanup_video:
             self.storage.delete_video_file(video_id)
 

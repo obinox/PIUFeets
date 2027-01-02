@@ -4,7 +4,7 @@ import json
 import re
 from pathlib import Path
 
-from piufeets.models import ChartData, FootSide, LayoutData, VideoMeta
+from piufeets.models import ChartData, FootSide, LayoutData, SyncTrace, VideoMeta
 
 _PREFIX_TAG_RE = re.compile(r"^\s*\[[^\]]+\]\s*")
 _DIFF_TAG_RE = re.compile(r"\b([SD])(\d{1,2})\b", re.IGNORECASE)
@@ -120,6 +120,16 @@ class CacheStorage:
             pf: {nid: ("L" if foot == "L" else "R") for nid, foot in mapping.items()}
             for pf, mapping in raw.items()
         }
+
+    def save_sync_trace(self, video_id: str, trace: SyncTrace) -> None:
+        p = self.video_dir(video_id) / "sync_trace.json"
+        p.write_text(trace.model_dump_json(), encoding="utf-8")
+
+    def load_sync_trace(self, video_id: str) -> SyncTrace | None:
+        p = self.base_dir / video_id / "sync_trace.json"
+        if not p.exists():
+            return None
+        return SyncTrace.model_validate_json(p.read_text(encoding="utf-8"))
 
     def list_videos(self) -> list[VideoMeta]:
         items: list[VideoMeta] = []

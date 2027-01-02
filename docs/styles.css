@@ -758,3 +758,189 @@ body {
   display: block;
   cursor: pointer;
 }
+
+/* SSC Simfile Badge & Picker Modal */
+.simfile-btn.is-simfile {
+  color: #34d399;
+  border-color: rgba(52, 211, 153, 0.55);
+  background: rgba(16, 185, 129, 0.14);
+}
+
+.simfile-btn.is-simfile:hover:not(:disabled) {
+  background: rgba(16, 185, 129, 0.24);
+}
+
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  background: rgba(6, 6, 8, 0.76);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+
+.modal-card {
+  width: min(620px, 100%);
+  max-height: min(680px, 88vh);
+  display: flex;
+  flex-direction: column;
+  background: var(--surface, #161619);
+  border: 1px solid var(--border, #2b2b30);
+  border-radius: 10px;
+  overflow: hidden;
+  box-shadow: 0 22px 60px rgba(0, 0, 0, 0.55);
+}
+
+.modal-head,
+.modal-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 14px;
+  background: var(--surface-2, #1c1c21);
+  border-bottom: 1px solid var(--border, #2b2b30);
+}
+
+.modal-foot {
+  border-bottom: none;
+  border-top: 1px solid var(--border, #2b2b30);
+}
+
+.modal-foot-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.modal-title-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.modal-title {
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.simfile-status-pill {
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  background: #25252b;
+  color: #a1a1aa;
+}
+
+.simfile-status-pill.is-simfile {
+  background: rgba(16, 185, 129, 0.18);
+  color: #34d399;
+}
+
+.modal-body {
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  overflow-y: auto;
+}
+
+.simfile-search-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.simfile-search-row input[type="text"] {
+  flex: 1;
+  min-width: 0;
+  height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--border, #2b2b30);
+  border-radius: 6px;
+  background: #101013;
+  color: #e6e6e8;
+  font-size: 12px;
+}
+
+.simfile-ucs-toggle {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.simfile-song-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 250px;
+  overflow-y: auto;
+  border: 1px solid var(--border, #2b2b30);
+  border-radius: 6px;
+  padding: 6px;
+  background: #101013;
+}
+
+.simfile-song-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 9px;
+  border-radius: 5px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: #e6e6e8;
+  text-align: left;
+  cursor: pointer;
+  font-size: 12px;
+}
+
+.simfile-song-item:hover {
+  background: #1c1c22;
+}
+
+.simfile-song-item.active {
+  background: rgba(16, 185, 129, 0.14);
+  border-color: rgba(52, 211, 153, 0.45);
+}
+
+.simfile-song-meta {
+  font-size: 11px;
+  color: #8b8b96;
+}
+
+.simfile-chart-assign {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 10px;
+  background: #101013;
+  border: 1px solid var(--border, #2b2b30);
+  border-radius: 6px;
+}
+
+.simfile-assign-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12px;
+}
+
+.simfile-assign-row select {
+  flex: 1;
+  max-width: 340px;
+}
+
+.simfile-speed-row {
+  padding-top: 4px;
+}
+
+.simfile-empty {
+  padding: 16px;
+  text-align: center;
+  font-size: 12px;
+  color: #8b8b96;
+}

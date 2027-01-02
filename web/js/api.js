@@ -82,13 +82,36 @@ export async function saveLayoutAndReextract(videoId, layout) {
   return res.json();
 }
 
-export async function reanalyzeVideo(videoId) {
+export async function reanalyzeVideo(videoId, source = "auto") {
   const res = await fetch(`/api/videos/${encodeURIComponent(videoId)}/reanalyze`, {
     method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ source }),
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
     throw new Error(err.detail || "노트 재분석 시작에 실패했습니다.");
+  }
+  return res.json();
+}
+
+export async function searchSimfiles(q = "", mode = null, limit = 30) {
+  const params = new URLSearchParams({ q, limit: String(limit) });
+  if (mode) params.set("mode", mode);
+  const res = await fetch(`/api/simfiles/search?${params.toString()}`);
+  if (!res.ok) throw new Error("SSC 채보 검색에 실패했습니다.");
+  return res.json();
+}
+
+export async function applySimfile(videoId, payload) {
+  const res = await fetch(`/api/videos/${encodeURIComponent(videoId)}/apply-simfile`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || "SSC 채보 적용에 실패했습니다.");
   }
   return res.json();
 }

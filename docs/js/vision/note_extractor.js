@@ -1077,29 +1077,24 @@ export function calibrateWithReceptorFlash(
   });
 }
 
-export function extractChartsFromPacked({
-  videoId,
+export function extractStripsAndVelocitiesFromPacked({
   packedFrames,
   timestamps,
   width,
   height,
   layout,
-  onProgress = null,
 }) {
-  const charts = {};
-  const totalPfs = Math.max(1, layout.playfields.length);
   const isCoop =
     layout.layout_type === "coop_2" ||
     layout.layout_type === "coop_3" ||
     (layout.playfields.length >= 2 && layout.playfields.every((pf) => pf.color_channel));
-
-  // Pre-extract raw strips for CO-OP so all players share one scroll velocity estimate
   const stripMap = {};
+  const velMap = {};
+  for (const pf of layout.playfields) {
+    stripMap[pf.id] = extractRawPlayfieldStrips(packedFrames, width, height, pf);
+  }
   let sharedVel = null;
   if (isCoop && layout.playfields.length > 0) {
-    for (const pf of layout.playfields) {
-      stripMap[pf.id] = extractRawPlayfieldStrips(packedFrames, width, height, pf);
-    }
     const first = stripMap[layout.playfields[0].id];
     const combinedStrips = first.strips.map((laneArr) => new Float32Array(laneArr));
     for (let i = 1; i < layout.playfields.length; i++) {
@@ -1120,7 +1115,30 @@ export function extractChartsFromPacked({
       first.stripH,
       layout.playfields[0]
     );
+    for (const pf of layout.playfields) velMap[pf.id] = sharedVel;
+  } else {
+    for (const pf of layout.playfields) {
+      const { strips, nRaw, stripH } = stripMap[pf.id];
+      velMap[pf.id] = estimateScrollVelocityDirect(strips, timestamps, nRaw, stripH, pf);
+    }
   }
+  return { stripMap, velMap, sharedVel };
+}
+
+export function extractChartsFromPrebuiltStrips({
+  videoId,
+  packedFrames,
+  timestamps,
+  width,
+  height,
+  layout,
+  stripMap,
+  velMap,
+  sharedVel = null,
+  onProgress = null,
+}) {
+  const charts = {};
+  const totalPfs = Math.max(1, layout.playfields.length);
 
   for (let i = 0; i < layout.playfields.length; i++) {
     const pf = layout.playfields[i];
@@ -1130,7 +1148,7 @@ export function extractChartsFromPacked({
     const { strips, nRaw, stripH } =
       stripMap[pf.id] || extractRawPlayfieldStrips(packedFrames, width, height, pf);
     const { vPerEval, t0, nEval, segments } =
-      sharedVel || estimateScrollVelocityDirect(strips, timestamps, nRaw, stripH, pf);
+      sharedVel || velMap[pf.id] || estimateScrollVelocityDirect(strips, timestamps, nRaw, stripH, pf);
 
     const allNotes = [];
     for (let lane = 0; lane < strips.length; lane++) {
@@ -1162,9 +1180,41 @@ export function extractChartsFromPacked({
       mode: pf.mode,
       scroll_segments: segments,
       notes: aligned,
+      chart_source: "vision",
+      simfile_ref: null,
     };
   }
 
   if (onProgress) onProgress(1.0, "노트 추출 완료");
   return charts;
+}
+
+export function extractChartsFromPacked({
+  videoId,
+  packedFrames,
+  timestamps,
+  width,
+  height,
+  layout,
+  onProgress = null,
+}) {
+  const { stripMap, velMap, sharedVel } = extractStripsAndVelocitiesFromPacked({
+    packedFrames,
+    timestamps,
+    width,
+    height,
+    layout,
+  });
+  return extractChartsFromPrebuiltStrips({
+    videoId,
+    packedFrames,
+    timestamps,
+    width,
+    height,
+    layout,
+    stripMap,
+    velMap,
+    sharedVel,
+    onProgress,
+  });
 }

@@ -27,6 +27,7 @@
           <input id="file-input" type="file" accept="video/mp4,video/*" hidden />
           <button id="reanalyze-btn" type="button" class="btn" title="현재 영상 노트 다시 분석" disabled>재분석</button>
           <button id="calibrate-btn" type="button" class="btn" disabled>보정</button>
+          <button id="simfile-btn" type="button" class="btn simfile-btn" title="SSC 공식 채보 선택 및 싱크 설정" disabled>SSC</button>
         </form>
 
         <div class="topbar-right">
@@ -226,6 +227,46 @@
           <canvas id="timeline-canvas"></canvas>
         </div>
       </footer>
+    </div>
+
+    <div id="simfile-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="simfile-modal-title">
+      <div class="modal-card">
+        <div class="modal-head">
+          <div class="modal-title-row">
+            <span id="simfile-modal-title" class="modal-title">SSC 채보 선택</span>
+            <span id="simfile-current-badge" class="simfile-status-pill mono">비전</span>
+          </div>
+          <button id="simfile-close-btn" type="button" class="btn">닫기</button>
+        </div>
+
+        <div class="modal-body">
+          <div class="simfile-search-row">
+            <input id="simfile-search" type="text" placeholder="곡명 · 아티스트 · 시리즈 검색 (예: Euphorianic, Tropicanic)" spellcheck="false" autocomplete="off" />
+            <label class="toggle-row simfile-ucs-toggle">
+              <input id="simfile-include-ucs" type="checkbox" />
+              <span>UCS/퀘스트 포함</span>
+            </label>
+          </div>
+          <div id="simfile-song-list" class="simfile-song-list"></div>
+
+          <div id="simfile-chart-assign" class="simfile-chart-assign hidden"></div>
+
+          <label class="slider-row simfile-speed-row">
+            <span>배속 미세조정</span>
+            <input id="simfile-speed-scale" type="range" min="0.85" max="1.15" step="0.01" value="1.00" />
+            <output id="simfile-speed-val" class="mono">1.00x</output>
+          </label>
+        </div>
+
+        <div class="modal-foot">
+          <div class="modal-foot-left">
+            <button id="simfile-upload-btn" type="button" class="btn">.ssc 파일 첨부</button>
+            <input id="simfile-file-input" type="file" accept=".ssc" hidden />
+            <button id="simfile-revert-btn" type="button" class="btn">비전으로 되돌리기</button>
+          </div>
+          <button id="simfile-apply-btn" type="button" class="btn primary" disabled>적용</button>
+        </div>
+      </div>
     </div>
 
     <script type="module" src="/js/app.js"></script>

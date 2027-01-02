@@ -1,8 +1,17 @@
 import { resolveCoopSpacing, solveFooting } from "./footing/solver.js";
+import {
+  buildSyncTraceFromCharts,
+  buildSyncTraceFromRawStrips,
+  syncSimfileForLayout,
+} from "./simfiles/sync.js";
 import { encodeRgbaToPacked } from "./vision/color_masks.js";
 import { detectLayoutFromPacked } from "./vision/layout_detector.js";
 import { createBufferedSliceReader, parseMp4VideoTrack } from "./vision/mp4_demuxer.js";
-import { extractChartsFromPacked } from "./vision/note_extractor.js";
+import {
+  extractChartsFromPacked,
+  extractChartsFromPrebuiltStrips,
+  extractStripsAndVelocitiesFromPacked,
+} from "./vision/note_extractor.js";
 
 const SCAN_W = 320;
 const SCAN_H = 180;
@@ -13,6 +22,7 @@ const cancelledIds = new Set();
 // Retain last scan buffers in worker RAM so Layout Calibration -> Re-extract
 // finishes in ~2s without forcing the user to re-scan the video.
 let lastScan = null;
+let lastSyncTrace = null;
 
 function waitForQueueDrain(decoder, maxQueue = 12) {
   if (decoder.decodeQueueSize < maxQueue) return Promise.resolve();
@@ -219,6 +229,8 @@ function runAnalysisPipeline({
   durationSec,
   difficultyHints,
   style,
+  simfileCandidate = null,
+  forceVision = false,
   progressBase = 0.0,
   progressSpan = 1.0,
 }) {
@@ -249,22 +261,63 @@ function runAnalysisPipeline({
     difficultyHints,
   });
 
-  const charts = extractChartsFromPacked({
-    videoId,
+  const { stripMap, velMap, sharedVel } = extractStripsAndVelocitiesFromPacked({
     packedFrames,
     timestamps,
     width,
     height,
     layout,
-    onProgress: (p, msg) => {
-      self.postMessage({
-        id,
-        type: "progress",
-        progress: progressBase + progressSpan * (0.30 + 0.55 * p),
-        message: msg,
-      });
-    },
   });
+  lastSyncTrace = buildSyncTraceFromRawStrips(videoId, stripMap, velMap, timestamps, layout);
+
+  let charts = null;
+  if (!forceVision && simfileCandidate && simfileCandidate.sscText && simfileCandidate.song) {
+    self.postMessage({
+      id,
+      type: "progress",
+      progress: progressBase + progressSpan * 0.55,
+      message: `SSC 채보(${simfileCandidate.song.title}) 자동 싱크 정렬 중...`,
+    });
+    try {
+      const synced = syncSimfileForLayout({
+        sscText: simfileCandidate.sscText,
+        songMeta: simfileCandidate.song,
+        chartAssignments: simfileCandidate.chartAssignments,
+        layout,
+        trace: lastSyncTrace,
+        videoId,
+        speedScale: 1.0,
+        strict: true,
+      });
+      if (synced && synced.charts) {
+        charts = synced.charts;
+      }
+    } catch {
+      charts = null;
+    }
+  }
+
+  if (!charts) {
+    charts = extractChartsFromPrebuiltStrips({
+      videoId,
+      packedFrames,
+      timestamps,
+      width,
+      height,
+      layout,
+      stripMap,
+      velMap,
+      sharedVel,
+      onProgress: (p, msg) => {
+        self.postMessage({
+          id,
+          type: "progress",
+          progress: progressBase + progressSpan * (0.30 + 0.55 * p),
+          message: msg,
+        });
+      },
+    });
+  }
 
   self.postMessage({
     id,
@@ -286,7 +339,7 @@ self.onmessage = async (ev) => {
 
   try {
     if (type === "analyze_local_mp4") {
-      const { file, videoId, durationSec, difficultyHints, style } = payload;
+      const { file, videoId, durationSec, difficultyHints, style, simfileCandidate, forceVision } = payload;
       const scanData = await scanLocalMp4Fast({
         id,
         file,
@@ -309,6 +362,8 @@ self.onmessage = async (ev) => {
         durationSec: scanData.durationSec,
         difficultyHints,
         style,
+        simfileCandidate: simfileCandidate || null,
+        forceVision: Boolean(forceVision),
         progressBase: 0.72,
         progressSpan: 0.28,
       });
@@ -348,6 +403,30 @@ self.onmessage = async (ev) => {
       const footings = solveAllFootings(layout, charts, style || { preset: "standard" }, {});
 
       self.postMessage({ id, type: "result", result: { layout, charts, footings } });
+      return;
+    }
+
+    if (type === "apply_simfile") {
+      const { videoId, layout, existingCharts, sscText, songMeta, chartAssignments, speedScale, style } = payload;
+      const trace =
+        lastSyncTrace && lastSyncTrace.video_id === videoId
+          ? lastSyncTrace
+          : buildSyncTraceFromCharts(videoId, existingCharts || {}, layout);
+      const synced = syncSimfileForLayout({
+        sscText,
+        songMeta,
+        chartAssignments,
+        layout,
+        trace,
+        videoId,
+        speedScale: speedScale ?? 1.0,
+        strict: false,
+      });
+      if (!synced || !synced.charts) {
+        throw new Error(`SSC 싱크 정렬 실패: ${synced?.info?.reason || "unknown"}`);
+      }
+      const footings = solveAllFootings(layout, synced.charts, style || { preset: "standard" }, {});
+      self.postMessage({ id, type: "result", result: { charts: synced.charts, footings, syncInfo: synced.info } });
       return;
     }
 

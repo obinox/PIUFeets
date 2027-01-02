@@ -15,6 +15,8 @@ from piufeets.footing.solver import resolve_coop_spacing, solve_footing
 from piufeets.ingest.downloader import expand_youtube_playlist
 from piufeets.models import ChartData, ChartNote, FootSide, FootingPlan, LayoutData, StyleConfig
 from piufeets.server.jobs import JobManager
+from piufeets.simfiles.catalog import get_simfiles_dir, load_local_index, search_songs
+from piufeets.simfiles.sync import build_sync_trace_from_charts, sync_simfile_for_layout
 from piufeets.storage import CacheStorage
 
 DEFAULT_WEB_DIR = Path(__file__).resolve().parent.parent.parent / "web"
@@ -48,6 +50,17 @@ class FootingRequest(BaseModel):
     style: StyleConfig = Field(default_factory=lambda: StyleConfig(preset="standard"))
     overrides: dict[str, FootSide] | None = None
     notes: list[ChartNote] | None = None
+
+
+class ReanalyzeRequest(BaseModel):
+    source: str = "auto"  # "auto" | "vision"
+
+
+class ApplySimfileRequest(BaseModel):
+    song_path: str | None = None
+    ssc_text: str | None = None
+    chart_assignments: dict[str, int]
+    speed_scale: float = 1.0
 
 
 def _file_chunk_iterator(path: Path, start: int, end: int, chunk_size: int = 1024 * 256) -> Iterator[bytes]:
@@ -106,6 +119,18 @@ def create_app(
     @app.get("/api/presets")
     def get_presets() -> dict:
         return {name: w.model_dump() for name, w in PRESET_WEIGHTS.items()}
+
+    @app.get("/api/simfiles/search")
+    def api_search_simfiles(q: str = "", mode: str | None = None, limit: int = 25) -> dict:
+        index = load_local_index()
+        if index is None:
+            return {"available": False, "total_songs": 0, "songs": []}
+        songs = search_songs(index, query=q, mode=mode, limit=max(1, min(60, limit)))
+        return {
+            "available": True,
+            "total_songs": len(index.get("songs", [])),
+            "songs": songs,
+        }
 
     @app.get("/api/videos")
     def list_videos() -> list[dict]:
@@ -332,12 +357,79 @@ def create_app(
         return jobs.start_reanalyze_batch(req.video_ids)
 
     @app.post("/api/videos/{video_id}/reanalyze")
-    def reanalyze_video(video_id: str) -> dict:
+    async def reanalyze_video(video_id: str, request: Request) -> dict:
         meta = cache.load_meta(video_id)
         if meta is None or (not cache.has_video(video_id) and meta.source_type != "youtube"):
             raise HTTPException(status_code=404, detail="캐시된 영상을 찾을 수 없습니다.")
-        job = jobs.start_reanalyze_job(video_id)
+        source_mode = "auto"
+        try:
+            body = await request.body()
+            if body:
+                parsed = ReanalyzeRequest.model_validate_json(body)
+                if parsed.source in ("auto", "vision"):
+                    source_mode = parsed.source
+        except Exception:
+            pass
+        job = jobs.start_reanalyze_job(video_id, source_mode=source_mode)
         return job.model_dump()
+
+    @app.post("/api/videos/{video_id}/apply-simfile")
+    def apply_simfile(video_id: str, req: ApplySimfileRequest) -> dict:
+        layout = cache.load_layout(video_id)
+        if layout is None:
+            raise HTTPException(status_code=404, detail="분석된 영상 데이터를 찾을 수 없습니다.")
+        ssc_text = req.ssc_text
+        song_meta: dict = {"id": "custom", "path": req.song_path or "custom.ssc", "title": "Custom SSC"}
+        if not ssc_text:
+            if not req.song_path:
+                raise HTTPException(status_code=400, detail="song_path 또는 ssc_text가 필요합니다.")
+            sim_root = get_simfiles_dir().resolve()
+            ssc_file = (sim_root / req.song_path).resolve()
+            if sim_root not in ssc_file.parents and ssc_file != sim_root:
+                raise HTTPException(status_code=400, detail="잘못된 채보 경로입니다.")
+            if not ssc_file.exists():
+                raise HTTPException(status_code=404, detail="지정한 .ssc 파일을 찾을 수 없습니다.")
+            ssc_text = ssc_file.read_text(encoding="utf-8", errors="replace")
+            index = load_local_index()
+            if index:
+                found = next((s for s in index.get("songs", []) if s.get("path") == req.song_path), None)
+                if found:
+                    song_meta = found
+
+        sync_trace = cache.load_sync_trace(video_id)
+        if sync_trace is None:
+            existing_charts = cache.load_all_charts(video_id)
+            if not existing_charts:
+                raise HTTPException(status_code=404, detail="싱크 기준 채보 또는 트레이스를 찾을 수 없습니다.")
+            sync_trace = build_sync_trace_from_charts(video_id, existing_charts, layout)
+
+        speed_scale = max(0.85, min(1.15, float(req.speed_scale or 1.0)))
+        charts, sync_info = sync_simfile_for_layout(
+            ssc_text=ssc_text,
+            song_meta=song_meta,
+            chart_assignments=req.chart_assignments,
+            layout=layout,
+            trace=sync_trace,
+            video_id=video_id,
+            speed_scale=speed_scale,
+            strict=False,
+        )
+        if charts is None:
+            raise HTTPException(status_code=400, detail=f"SSC 싱크 정렬에 실패했습니다: {sync_info}")
+
+        cache.clear_charts(video_id)
+        for ch in charts.values():
+            cache.save_chart(ch)
+        overrides: dict[str, dict[str, FootSide]] = {}
+        cache.save_overrides(video_id, overrides)
+
+        plans = _solve_all_footings(layout, charts, overrides, StyleConfig(preset="standard"))
+        return {
+            "charts": {k: v.model_dump() for k, v in charts.items()},
+            "footings": {k: v.model_dump() for k, v in plans.items()},
+            "overrides": overrides,
+            "sync_info": sync_info,
+        }
 
     @app.post("/api/videos/{video_id}/footing")
     def recompute_footing(video_id: str, req: FootingRequest) -> dict:

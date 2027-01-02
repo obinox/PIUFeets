@@ -4,6 +4,9 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { resolveCoopSpacing, solveFooting } from "../docs/js/footing/solver.js";
+import { matchVideoToSimfile, searchSongs } from "../docs/js/simfiles/catalog.js";
+import { parseSscChart, parseSscHeader, unescapeSsc } from "../docs/js/simfiles/parser.js";
+import { SYNC_SAMPLE_HZ, alignSscToTrace } from "../docs/js/simfiles/sync.js";
 import { encodeRgbaToPacked } from "../docs/js/vision/color_masks.js";
 import { detectLayoutFromPacked } from "../docs/js/vision/layout_detector.js";
 import { createBufferedSliceReader, parseMp4VideoTrack } from "../docs/js/vision/mp4_demuxer.js";
@@ -1048,3 +1051,123 @@ test("JS footing solver: CO-OP idle-foot evasion and breathing-room spacing", ()
   assert.ok(coopPlans.p2.steps[0].left_pos[0] > indep2.steps[0].left_pos[0]);
 });
 
+
+test("JS simfiles: SSC parser, split timing, CO-OP X/Y/Z, title matching, and FFT cross-correlation sync", () => {
+  const sampleSsc = `#TITLE:Re \\: End of a Dream;
+#ARTIST:uma vs. Morimori Atsushi;
+#OFFSET:-0.100;
+#BPMS:0.000=120.000;
+#NOTEDATA:;
+#STEPSTYPE:pump-single;
+#METER:19;
+#DESCRIPTION:S19;
+#OFFSET:0.000;
+#BPMS:0.000=120.000,4.000=240.000;
+#STOPS:2.000=0.500;
+#DELAYS:3.000=0.250;
+#WARPS:6.000=1.000;
+#SPEEDS:0.000=1.000=0.000=0,4.000=0.500=0.000=0;
+#NOTES:
+10000
+01000
+00200
+{1|f}0001
+,
+00300
+00001
+00010
+00000
+;
+#NOTEDATA:;
+#STEPSTYPE:pump-double;
+#METER:99;
+#DESCRIPTION:DP99 COOP 3P;
+#OFFSET:0.000;
+#BPMS:0.000=120.000;
+#NOTES:
+X000000000
+0Y00000000
+00Z0000000
+00x0000y0z
+,
+0030000303
+0000000000
+0000000000
+0000000000
+;
+`;
+  assert.equal(unescapeSsc("Re \\: End of a Dream"), "Re : End of a Dream");
+  const hdr = parseSscHeader(sampleSsc);
+  assert.equal(hdr.title, "Re : End of a Dream");
+  assert.equal(hdr.charts.length, 2);
+  assert.equal(hdr.charts[0].chart_type, "s");
+  assert.equal(hdr.charts[1].chart_type, "c3");
+  assert.equal(hdr.charts[1].is_official, true);
+
+  const s19 = parseSscChart(sampleSsc, 0);
+  const notes = s19.notes_by_player.main;
+  assert.equal(notes.length, 6);
+  assert.ok(Math.abs(notes[2].time_sec - 1.0) < 1e-3);
+  assert.ok(Math.abs(notes[2].end_sec - 2.75) < 1e-3);
+  assert.ok(Math.abs(notes[3].time_sec - 2.25) < 1e-3);
+  assert.ok(Math.abs(notes[4].time_sec - 3.0) < 1e-3);
+  assert.ok(s19.rel_scroll_segments.some(([, , r]) => r < 0.7));
+
+  const coop = parseSscChart(sampleSsc, 1);
+  assert.equal(coop.coop_players, 3);
+  assert.deepEqual(Object.keys(coop.notes_by_player).sort(), ["p1", "p2", "p3"]);
+
+  const index = JSON.parse(fs.readFileSync(path.resolve("docs/simfiles_index.json"), "utf8"));
+  assert.ok(index.songs.length > 1000);
+  const m1 = matchVideoToSimfile(index, "[PUMP IT UP PHOENIX] Euphorianic (유포리아닉) S16, S19", ["S16", "S19"]);
+  assert.ok(m1 && m1.song.title === "Euphorianic");
+  const m2 = matchVideoToSimfile(index, "[PUMP IT UP PHOENIX] Tropicanic (트로피카닉) CO-OPx3", ["COOP3"]);
+  assert.ok(m2 && m2.song.title === "Tropicanic" && m2.chart_assignments.coop !== undefined);
+  const mBad = matchVideoToSimfile(index, "Beethoven Virus (EZ2ON SHD15) S24 [FEFEMZ*]", ["S24"]);
+  assert.equal(mBad, null);
+  assert.ok(searchSongs(index, "euphor").length > 0);
+
+  // Synthetic FFT cross-correlation alignment test (+4.37s shift)
+  const rows = [];
+  for (let i = 0; i < 40; i++) {
+    const row = ["0", "0", "0", "0", "0"];
+    row[(i * 7 + (i >> 2)) % 5] = "1";
+    rows.push(row.join(""));
+  }
+  const measures = [];
+  for (let i = 0; i < rows.length; i += 4) measures.push(rows.slice(i, i + 4).join("\n"));
+  const syncSsc = `#TITLE:SyncTest;\n#OFFSET:0;\n#BPMS:0=120;\n#NOTEDATA:;\n#STEPSTYPE:pump-single;\n#METER:15;\n#DESCRIPTION:S15;\n#NOTES:\n${measures.join("\n,\n")}\n;\n`;
+  const parsed = parseSscChart(syncSsc, 0);
+  const trueDelta = 4.37;
+  const dur = 30.0;
+  const nSamples = Math.ceil(dur * SYNC_SAMPLE_HZ);
+  const onsets = Array.from({ length: 5 }, () => new Float32Array(nSamples));
+  for (const n of parsed.notes_by_player.main) {
+    const idx = Math.round((n.time_sec + trueDelta) * SYNC_SAMPLE_HZ);
+    if (idx >= 0 && idx < nSamples) onsets[n.lane][idx] = 1.0;
+  }
+  const tracePf = {
+    playfield_id: "p1",
+    n_lanes: 5,
+    n_samples: nSamples,
+    sample_hz: SYNC_SAMPLE_HZ,
+    onsets,
+    vel_times: [0, 5, 10, 15, 20],
+    vel_norm_vy: [0.9, 0.9, 0.9, 0.9, 0.9],
+    median_vy: 0.9,
+  };
+  const aligned = alignSscToTrace({
+    parsedChart: parsed,
+    tracePf,
+    durationSec: dur,
+    videoId: "syn",
+    songMeta: { id: "syn", path: "syn.ssc", title: "SyncTest" },
+    chartIndex: 0,
+    pfSpecs: [["p1", "S15", "single"]],
+    playerKeys: ["main"],
+    strict: true,
+  });
+  assert.ok(aligned.charts && aligned.info.ok);
+  assert.ok(Math.abs(aligned.info.delta_t - trueDelta) <= 0.015, `got ${aligned.info.delta_t}`);
+  assert.equal(aligned.charts.p1.chart_source, "simfile");
+});
