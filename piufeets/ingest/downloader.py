@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import re
 import shutil
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
@@ -19,6 +20,10 @@ _YT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
 _DIFF_RE = re.compile(r"(?<![A-Za-z0-9])([SDsd])(?:[Pp])?(\d{1,2})(?![A-Za-z0-9])")
 _COOP_RE = re.compile(r"(?<![A-Za-z0-9])CO[\s-]?OP\s*[xX×]?\s*([23])(?![A-Za-z0-9])", re.IGNORECASE)
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+
+class DownloadCancelledError(Exception):
+    """Raised when a YouTube download is cancelled cooperatively."""
 
 
 def extract_youtube_id(url: str) -> str:
@@ -83,12 +88,76 @@ def probe_video_properties(video_path: Path) -> tuple[int, int, float, float]:
         cap.release()
 
 
+def expand_youtube_playlist(url: str) -> tuple[str, list[dict]]:
+    """Expand a YouTube playlist (or single video) URL into (title, items) without downloading."""
+    target = (url or "").strip()
+    if not target:
+        raise ValueError("유효한 유튜브 URL 또는 재생목록 URL을 입력해 주세요.")
+
+    try:
+        import yt_dlp
+    except ImportError as exc:
+        raise RuntimeError("yt-dlp가 설치되어 있지 않습니다. `pip install yt-dlp`를 실행해 주세요.") from exc
+
+    opts = {
+        "extract_flat": "in_playlist",
+        "skip_download": True,
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": False,
+    }
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(target, download=False)
+    except Exception as exc:
+        detail = _ANSI_RE.sub("", str(exc)).strip()
+        raise RuntimeError(f"유튜브 재생목록 정보를 가져올 수 없습니다. (상세: {detail})") from exc
+
+    if not info:
+        raise RuntimeError("유튜브 재생목록 정보를 찾을 수 없습니다.")
+
+    playlist_title = str(info.get("title") or target)
+    raw_entries = info.get("entries")
+    candidates = list(raw_entries) if raw_entries is not None else [info]
+
+    seen: set[str] = set()
+    items: list[dict] = []
+    for entry in candidates:
+        if not isinstance(entry, dict):
+            continue
+        vid = str(entry.get("id") or "").strip()
+        if not _YT_ID_RE.match(vid):
+            entry_url = str(entry.get("url") or "")
+            try:
+                vid = extract_youtube_id(entry_url)
+            except ValueError:
+                continue
+        if vid in seen:
+            continue
+        seen.add(vid)
+        items.append(
+            {
+                "video_id": vid,
+                "url": f"https://www.youtube.com/watch?v={vid}",
+                "title": str(entry.get("title") or vid),
+                "duration_sec": float(entry.get("duration") or 0.0),
+            }
+        )
+
+    if not items:
+        raise RuntimeError("재생목록에서 유효한 유튜브 영상을 찾지 못했습니다.")
+    return playlist_title, items
+
+
 def download_youtube_video(
     url: str,
     storage: CacheStorage,
     progress_cb: ProgressCallback | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> VideoMeta:
     """Download a YouTube video (preferring 60fps H.264 MP4 up to 1080p) into local cache."""
+    if cancel_event and cancel_event.is_set():
+        raise DownloadCancelledError("작업이 취소되었습니다.")
     video_id = extract_youtube_id(url)
     target_mp4 = storage.video_path(video_id)
 
@@ -105,6 +174,8 @@ def download_youtube_video(
         raise RuntimeError("yt-dlp가 설치되어 있지 않습니다. `pip install yt-dlp`를 실행해 주세요.") from exc
 
     def _hook(d: dict) -> None:
+        if cancel_event and cancel_event.is_set():
+            raise DownloadCancelledError("작업이 취소되었습니다.")
         if not progress_cb:
             return
         status = d.get("status")
@@ -163,6 +234,8 @@ def download_youtube_video(
     info = None
     last_exc: Exception | None = None
     for extra_args in client_attempts:
+        if cancel_event and cancel_event.is_set():
+            raise DownloadCancelledError("작업이 취소되었습니다.")
         ydl_opts = dict(base_opts)
         if extra_args is not None:
             ydl_opts["extractor_args"] = extra_args
@@ -170,6 +243,10 @@ def download_youtube_video(
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 info = ydl.extract_info(f"https://www.youtube.com/watch?v={video_id}", download=True)
             break
+        except DownloadCancelledError:
+            for part in storage.video_dir(video_id).glob("*.part"):
+                part.unlink(missing_ok=True)
+            raise
         except Exception as exc:
             last_exc = exc
             # Remove partial fragments before trying alternate client

@@ -34,7 +34,7 @@ export function subscribeJob(jobId, onUpdate) {
     try {
       const data = JSON.parse(ev.data);
       onUpdate(data);
-      if (data.status === "completed" || data.status === "failed") {
+      if (data.status === "completed" || data.status === "failed" || data.status === "cancelled") {
         es.close();
       }
     } catch {
@@ -90,5 +90,119 @@ export async function reanalyzeVideo(videoId) {
     const err = await res.json().catch(() => ({}));
     throw new Error(err.detail || "노트 재분석 시작에 실패했습니다.");
   }
+  return res.json();
+}
+
+export async function fetchQueueState() {
+  const res = await fetch("/api/jobs");
+  if (!res.ok) throw new Error("분석 큐 상태를 불러오지 못했습니다.");
+  return res.json();
+}
+
+export function subscribeQueue(onState, { onError = null } = {}) {
+  const es = new EventSource("/api/jobs/events");
+  es.onmessage = (ev) => {
+    try {
+      onState(JSON.parse(ev.data));
+    } catch {
+      // Ignore malformed SSE chunk
+    }
+  };
+  es.onerror = () => {
+    if (onError) onError();
+  };
+  return () => es.close();
+}
+
+export async function updateQueueConfig(patch) {
+  const res = await fetch("/api/queue/config", {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(patch),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || "큐 설정 변경에 실패했습니다.");
+  }
+  return res.json();
+}
+
+export async function enqueueYoutubeBatch(urls, { overwrite = false, titles = {} } = {}) {
+  const res = await fetch("/api/analyze/batch", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ urls, overwrite, titles }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || "유튜브 일괄 등록에 실패했습니다.");
+  }
+  return res.json();
+}
+
+export async function expandYoutubePlaylist(url) {
+  const res = await fetch("/api/playlist/expand", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ url }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || "재생목록을 불러오지 못했습니다.");
+  }
+  return res.json();
+}
+
+export async function uploadLocalBatch(files) {
+  const fd = new FormData();
+  for (const file of files) fd.append("files", file);
+  const res = await fetch("/api/upload/batch", { method: "POST", body: fd });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || "MP4 일괄 업로드에 실패했습니다.");
+  }
+  return res.json();
+}
+
+export async function enqueueReanalyzeBatch(videoIds) {
+  const res = await fetch("/api/videos/reanalyze/batch", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ video_ids: videoIds }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || "일괄 재분석 등록에 실패했습니다.");
+  }
+  return res.json();
+}
+
+export async function cancelJob(jobId) {
+  const res = await fetch(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, { method: "POST" });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || "작업 취소에 실패했습니다.");
+  }
+  return res.json();
+}
+
+export async function retryJob(jobId) {
+  const res = await fetch(`/api/jobs/${encodeURIComponent(jobId)}/retry`, { method: "POST" });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || "작업 재시도에 실패했습니다.");
+  }
+  return res.json();
+}
+
+export async function retryAllFailed() {
+  const res = await fetch("/api/jobs/retry-failed", { method: "POST" });
+  if (!res.ok) throw new Error("실패 작업 일괄 재시도에 실패했습니다.");
+  return res.json();
+}
+
+export async function clearFinishedJobs() {
+  const res = await fetch("/api/jobs/clear-finished", { method: "POST" });
+  if (!res.ok) throw new Error("완료 항목 정리에 실패했습니다.");
   return res.json();
 }

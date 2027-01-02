@@ -980,5 +980,10 @@ function tick() {
   requestAnimationFrame(tick);
 }
 
-refreshHistory();
+const initialVideoId = new URLSearchParams(window.location.search).get("v");
+refreshHistory().then(() => {
+  if (initialVideoId) {
+    loadVideo(initialVideoId).catch((err) => setStatus(err.message, null, true));
+  }
+});
 requestAnimationFrame(tick);

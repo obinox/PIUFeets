@@ -12,6 +12,7 @@ from pydantic import BaseModel, Field
 
 from piufeets.footing.presets import PRESET_WEIGHTS
 from piufeets.footing.solver import solve_footing
+from piufeets.ingest.downloader import expand_youtube_playlist
 from piufeets.models import ChartNote, FootSide, LayoutData, StyleConfig
 from piufeets.server.jobs import JobManager
 from piufeets.storage import CacheStorage
@@ -21,6 +22,25 @@ DEFAULT_WEB_DIR = Path(__file__).resolve().parent.parent.parent / "web"
 
 class AnalyzeRequest(BaseModel):
     url: str
+
+
+class BatchAnalyzeRequest(BaseModel):
+    urls: list[str]
+    overwrite: bool = False
+    titles: dict[str, str] = Field(default_factory=dict)
+
+
+class PlaylistExpandRequest(BaseModel):
+    url: str
+
+
+class BatchReanalyzeRequest(BaseModel):
+    video_ids: list[str]
+
+
+class QueueConfigRequest(BaseModel):
+    max_workers: int | None = None
+    paused: bool | None = None
 
 
 class FootingRequest(BaseModel):
@@ -73,6 +93,28 @@ def create_app(
         job = jobs.start_youtube_job(req.url.strip())
         return job.model_dump()
 
+    @app.post("/api/analyze/batch")
+    def start_analyze_batch(req: BatchAnalyzeRequest) -> dict:
+        return jobs.start_youtube_batch(
+            req.urls,
+            overwrite=req.overwrite,
+            titles=req.titles,
+        )
+
+    @app.post("/api/playlist/expand")
+    async def expand_playlist(req: PlaylistExpandRequest) -> dict:
+        if not req.url.strip():
+            raise HTTPException(status_code=400, detail="유튜브 URL 또는 재생목록 URL을 입력해 주세요.")
+        try:
+            playlist_title, items = await asyncio.to_thread(expand_youtube_playlist, req.url.strip())
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        annotated = [
+            {**item, "already_cached": cache.has_charts(item["video_id"])}
+            for item in items
+        ]
+        return {"playlist_title": playlist_title, "items": annotated}
+
     @app.post("/api/upload")
     async def upload_video(file: UploadFile = File(...)) -> dict:
         data = await file.read()
@@ -81,9 +123,85 @@ def create_app(
         job = jobs.start_local_upload_job(data, file.filename or "upload.mp4")
         return job.model_dump()
 
+    @app.post("/api/upload/batch")
+    async def upload_video_batch(files: list[UploadFile] = File(...)) -> dict:
+        enqueued: list[dict] = []
+        skipped: list[dict] = []
+        errors: list[dict] = []
+        for uf in files:
+            name = uf.filename or "upload.mp4"
+            try:
+                data = await uf.read()
+                if not data:
+                    errors.append({"input": name, "error": "업로드된 파일이 비어 있습니다."})
+                    continue
+                job = jobs.start_local_upload_job(data, name)
+                enqueued.append(job.model_dump())
+            except Exception as exc:
+                errors.append({"input": name, "error": str(exc)})
+        return {"enqueued": enqueued, "skipped": skipped, "errors": errors}
+
+    @app.get("/api/jobs")
+    def get_queue() -> dict:
+        return jobs.get_queue_state().model_dump()
+
+    @app.get("/api/jobs/events")
+    async def stream_queue_events() -> StreamingResponse:
+        async def _gen():
+            last_ver = -1
+            idle_ticks = 0
+            while True:
+                state, ver = jobs.get_queue_state_with_version()
+                if ver != last_ver:
+                    last_ver = ver
+                    idle_ticks = 0
+                    yield f"data: {json.dumps(state.model_dump(), ensure_ascii=False)}\n\n"
+                else:
+                    idle_ticks += 1
+                    if idle_ticks >= 100:  # ~15s keepalive comment
+                        idle_ticks = 0
+                        yield ": ping\n\n"
+                await asyncio.sleep(0.15)
+
+        return StreamingResponse(
+            _gen(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "Connection": "keep-alive"},
+        )
+
+    @app.patch("/api/queue/config")
+    def patch_queue_config(req: QueueConfigRequest) -> dict:
+        return jobs.update_config(max_workers=req.max_workers, paused=req.paused).model_dump()
+
+    @app.post("/api/jobs/retry-failed")
+    def retry_failed_jobs() -> dict:
+        retried = jobs.retry_all_failed()
+        return {"retried": [j.model_dump() for j in retried]}
+
+    @app.post("/api/jobs/clear-finished")
+    def clear_finished_jobs() -> dict:
+        return {"cleared": jobs.clear_finished()}
+
     @app.get("/api/jobs/{job_id}")
     def get_job(job_id: str) -> dict:
         job = jobs.get(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="분석 작업을 찾을 수 없습니다.")
+        return job.model_dump()
+
+    @app.post("/api/jobs/{job_id}/cancel")
+    def cancel_job(job_id: str) -> dict:
+        job = jobs.cancel_job(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="분석 작업을 찾을 수 없습니다.")
+        return job.model_dump()
+
+    @app.post("/api/jobs/{job_id}/retry")
+    def retry_job(job_id: str) -> dict:
+        try:
+            job = jobs.retry_job(job_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         if job is None:
             raise HTTPException(status_code=404, detail="분석 작업을 찾을 수 없습니다.")
         return job.model_dump()
@@ -102,7 +220,7 @@ def create_app(
                 if ver != last_ver:
                     last_ver = ver
                     yield f"data: {json.dumps(job.model_dump(), ensure_ascii=False)}\n\n"
-                    if job.status in ("completed", "failed"):
+                    if job.status in ("completed", "failed", "cancelled"):
                         break
                 await asyncio.sleep(0.15)
 
@@ -189,6 +307,10 @@ def create_app(
             raise HTTPException(status_code=404, detail="캐시된 영상을 찾을 수 없습니다.")
         job = jobs.start_reextract_job(video_id, layout)
         return job.model_dump()
+
+    @app.post("/api/videos/reanalyze/batch")
+    def reanalyze_video_batch(req: BatchReanalyzeRequest) -> dict:
+        return jobs.start_reanalyze_batch(req.video_ids)
 
     @app.post("/api/videos/{video_id}/reanalyze")
     def reanalyze_video(video_id: str) -> dict:

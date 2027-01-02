@@ -100,8 +100,10 @@ def test_static_vanilla_web_assets_served(tmp_path: Path) -> None:
     client = TestClient(app)
     for path in (
         "/",
+        "/batch.html",
         "/styles.css",
         "/js/app.js",
+        "/js/batch.js",
         "/js/api.js",
         "/js/overlay.js",
         "/js/minimap.js",

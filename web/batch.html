@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>PIUFeets — 배치 분석 · 큐 관리</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body class="batch-body">
+    <div class="app-shell">
+      <header class="topbar">
+        <div class="brand">PIUFEETS</div>
+        <nav class="page-nav segmented" aria-label="페이지 이동">
+          <a href="/">플레이어</a>
+          <a href="/batch.html" class="active">배치 분석</a>
+        </nav>
+
+        <div class="topbar-right">
+          <span id="queue-summary-pill" class="queue-pill mono">실행 0 · 대기 0 · 완료 0</span>
+        </div>
+      </header>
+
+      <main class="batch-workspace">
+        <aside class="batch-input-pane">
+          <div id="input-tabs" class="segmented full" role="tablist" aria-label="입력 소스">
+            <button type="button" data-tab="youtube" class="active">유튜브 / 재생목록</button>
+            <button type="button" data-tab="local">로컬 MP4</button>
+            <button type="button" data-tab="reanalyze">캐시곡 재분석</button>
+          </div>
+
+          <!-- Tab 1: YouTube URLs / Playlist -->
+          <section id="tab-youtube" class="batch-tab-panel">
+            <label class="batch-label" for="yt-urls-input">
+              유튜브 영상 URL (줄바꿈·공백 구분) 또는 재생목록 URL
+            </label>
+            <textarea
+              id="yt-urls-input"
+              class="batch-textarea mono"
+              placeholder="https://www.youtube.com/watch?v=...&#10;https://youtu.be/...&#10;https://www.youtube.com/playlist?list=..."
+              spellcheck="false"
+            ></textarea>
+
+            <label class="toggle-row batch-overwrite">
+              <input id="yt-overwrite" type="checkbox" />
+              <span>이미 캐시된 곡도 덮어쓰기 (재분석)</span>
+            </label>
+
+            <div class="batch-btn-row">
+              <button id="yt-enqueue-btn" type="button" class="btn primary">큐에 추가</button>
+              <button id="yt-expand-btn" type="button" class="btn">재생목록 펼치기</button>
+            </div>
+
+            <div id="playlist-preview" class="playlist-preview hidden">
+              <div class="playlist-head">
+                <span id="playlist-title" class="playlist-title"></span>
+                <div class="playlist-head-actions">
+                  <button id="pl-select-all" type="button" class="btn compact-btn">전체</button>
+                  <button id="pl-select-new" type="button" class="btn compact-btn">미분석만</button>
+                  <button id="pl-close-btn" type="button" class="btn compact-btn">닫기</button>
+                </div>
+              </div>
+              <div id="playlist-items" class="batch-check-list"></div>
+              <div class="batch-btn-row">
+                <button id="pl-enqueue-btn" type="button" class="btn primary">선택 항목 큐에 추가</button>
+              </div>
+            </div>
+          </section>
+
+          <!-- Tab 2: Local MP4 batch upload -->
+          <section id="tab-local" class="batch-tab-panel hidden">
+            <div id="mp4-dropzone" class="mp4-dropzone" role="button" tabindex="0">
+              <div class="drop-title">MP4 파일을 여기로 끌어다 놓거나 클릭해 선택</div>
+              <div class="drop-sub">여러 파일을 한 번에 업로드해 병렬 분석 큐에 등록합니다.</div>
+              <input id="mp4-batch-input" type="file" accept="video/mp4,video/*" multiple hidden />
+            </div>
+
+            <div id="mp4-staged-list" class="batch-check-list"></div>
+
+            <div class="batch-btn-row">
+              <button id="mp4-upload-btn" type="button" class="btn primary" disabled>선택 파일 일괄 분석</button>
+              <button id="mp4-clear-btn" type="button" class="btn" disabled>목록 비우기</button>
+            </div>
+          </section>
+
+          <!-- Tab 3: Cached songs batch reanalyze -->
+          <section id="tab-reanalyze" class="batch-tab-panel hidden">
+            <div class="batch-search-row">
+              <input
+                id="cached-search"
+                type="text"
+                class="batch-search-input"
+                placeholder="캐시된 곡 제목 검색..."
+                spellcheck="false"
+              />
+              <button id="cached-refresh-btn" type="button" class="btn">새로고침</button>
+            </div>
+
+            <div class="batch-btn-row tight">
+              <button id="cached-select-all" type="button" class="btn compact-btn">전체 선택</button>
+              <button id="cached-select-none" type="button" class="btn compact-btn">전체 해제</button>
+              <span id="cached-selected-cnt" class="mono muted" style="margin-left:auto;font-size:11px;">0곡 선택</span>
+            </div>
+
+            <div id="cached-list" class="batch-check-list cached-list"></div>
+
+            <div class="batch-btn-row">
+              <button id="cached-enqueue-btn" type="button" class="btn primary" disabled>선택 곡 일괄 재분석</button>
+            </div>
+          </section>
+
+          <div id="batch-feedback" class="batch-feedback hidden">
+            <div id="batch-feedback-summary" class="batch-feedback-summary"></div>
+            <ul id="batch-feedback-details" class="batch-feedback-details"></ul>
+          </div>
+        </aside>
+
+        <section class="batch-queue-pane">
+          <div class="queue-toolbar">
+            <div class="ctrl-group">
+              <span class="ctrl-label">동시 실행</span>
+              <div id="workers-group" class="segmented" role="group" aria-label="동시 실행 개수">
+                <button type="button" data-workers="1">1</button>
+                <button type="button" data-workers="2" class="active">2</button>
+                <button type="button" data-workers="3">3</button>
+                <button type="button" data-workers="4">4</button>
+              </div>
+              <button id="queue-pause-btn" type="button" class="btn">일시정지</button>
+            </div>
+
+            <div class="ctrl-group">
+              <div id="queue-filter-group" class="segmented" role="group" aria-label="상태 필터">
+                <button type="button" data-filter="all" class="active">전체</button>
+                <button type="button" data-filter="active">진행·대기</button>
+                <button type="button" data-filter="completed">완료</button>
+                <button type="button" data-filter="failed">실패·취소</button>
+              </div>
+              <button id="retry-failed-btn" type="button" class="btn">실패 재시도</button>
+              <button id="clear-finished-btn" type="button" class="btn">완료 정리</button>
+            </div>
+          </div>
+
+          <div id="queue-banner" class="queue-banner hidden"></div>
+          <div id="batch-queue-list" class="batch-queue-list"></div>
+        </section>
+      </main>
+    </div>
+
+    <script type="module" src="/js/batch.js"></script>
+  </body>
+</html>

@@ -141,8 +141,20 @@ class FootingPlan(BaseModel):
 class JobStatus(BaseModel):
     job_id: str
     video_id: str | None = None
-    status: Literal["queued", "running", "completed", "failed"] = "queued"
+    title: str = ""
+    source_type: Literal["youtube", "local", "reanalyze", "reextract"] = "youtube"
+    source_label: str = ""
+    status: Literal["queued", "running", "completed", "failed", "cancelled"] = "queued"
     stage: str = "queued"
     progress: float = 0.0
     message: str = ""
     error: str | None = None
+    created_at: str = ""
+    started_at: str | None = None
+    finished_at: str | None = None
+
+
+class QueueState(BaseModel):
+    max_workers: int = 2
+    paused: bool = False
+    jobs: list[JobStatus] = Field(default_factory=list)
