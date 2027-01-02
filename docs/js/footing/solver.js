@@ -412,21 +412,96 @@ function transitionCost(
   return cost;
 }
 
-function idleOptions(prevPanels, otherReq, mode) {
+function idleOptions(prevPanels, otherReq, mode, blockedLanes = null) {
   if (panelsDisjoint(prevPanels, otherReq)) {
-    if (prevPanels.length === 1) return [[prevPanels, false]];
-    const opts = [[prevPanels, false]];
-    for (const p of prevPanels) opts.push([[p], false]);
+    const opts = prevPanels.length === 1 ? [[prevPanels, false]] : [[prevPanels, false]];
+    if (prevPanels.length !== 1) {
+      for (const p of prevPanels) opts.push([[p], false]);
+    }
+    if (blockedLanes && blockedLanes.size > 0 && prevPanels.some((p) => blockedLanes.has(p))) {
+      for (const rest of nearbyRestPanels(otherReq, mode)) {
+        if (!rest.some((p) => blockedLanes.has(p)) && !samePanelList(rest, prevPanels)) {
+          opts.push([rest, false]);
+        }
+      }
+    }
     return opts;
   }
   return nearbyRestPanels(otherReq, mode).map((rest) => [rest, true]);
+}
+
+function buildCoopObstacles(events, otherCharts) {
+  const otherOccupied = events.map(() => new Set());
+  const otherCentroids = events.map(() => []);
+  if (!events.length || !otherCharts || !otherCharts.length) {
+    return { otherOccupied, otherCentroids };
+  }
+
+  const perChartNotes = otherCharts.map((oc) => {
+    const items = [];
+    for (const n of oc.notes || []) {
+      if (n.lane >= 0 && n.lane < 10) {
+        const tEnd = n.kind === "hold" && n.end_sec != null ? n.end_sec : n.time_sec;
+        items.push([n.time_sec, tEnd, n.lane]);
+      }
+    }
+    items.sort((a, b) => a[0] - b[0]);
+    return items;
+  });
+
+  const occWin = 0.35;
+  const comWin = 0.55;
+  for (let idx = 0; idx < events.length; idx++) {
+    const t = events[idx].time_sec;
+    const occ = otherOccupied[idx];
+    const coms = otherCentroids[idx];
+    for (const items of perChartNotes) {
+      let sx = 0;
+      let sy = 0;
+      let cnt = 0;
+      for (let i = 0; i < items.length; i++) {
+        const [t0, t1, lane] = items[i];
+        if (t0 > t + comWin) break;
+        if (t1 < t - comWin) continue;
+        if (t0 <= t + occWin && t1 >= t - occWin) occ.add(lane);
+        const [px, py] = PANEL_COORDS[lane];
+        sx += px;
+        sy += py;
+        cnt++;
+      }
+      if (cnt > 0) coms.push([sx / cnt, sy / cnt]);
+    }
+  }
+  return { otherOccupied, otherCentroids };
+}
+
+function coopStatePenalty(lPan, rPan, reqSet, blockedLanes, otherComs) {
+  let pen = 0;
+  if (blockedLanes && blockedLanes.size > 0) {
+    for (const p of lPan) if (!reqSet.has(p) && blockedLanes.has(p)) pen += 14.0;
+    for (const p of rPan) if (!reqSet.has(p) && blockedLanes.has(p)) pen += 14.0;
+  }
+  if (otherComs && otherComs.length > 0) {
+    const [lx, ly] = footCentroid(lPan);
+    const [rx, ry] = footCentroid(rPan);
+    const cx = (lx + rx) * 0.5;
+    const cy = (ly + ry) * 0.5;
+    for (const [ox, oy] of otherComs) {
+      const d = Math.hypot(cx - ox, cy - oy);
+      if (d < 1.55) {
+        const k = (1.55 - d) / 0.75;
+        pen += k * k * 3.0;
+      }
+    }
+  }
+  return pen;
 }
 
 function stateKey(st) {
   return `${st.leftPanels.join(",")}|${st.rightPanels.join(",")}|${st.facing}|${st.lastMoved}|${st.rotDir}`;
 }
 
-export function solveFooting(chart, style = null, overrides = null) {
+export function solveFooting(chart, style = null, overrides = null, otherCharts = null) {
   const { style: resolvedStyle, weights } = resolveStyleConfig(style);
   const overrideMap = overrides || {};
   const events = buildEvents(chart);
@@ -443,6 +518,9 @@ export function solveFooting(chart, style = null, overrides = null) {
   if (events.length === 0) {
     return { playfield_id: chart.playfield_id, style: resolvedStyle, steps: [], summary: emptySummary };
   }
+
+  const isCoop = Boolean(otherCharts && otherCharts.length > 0);
+  const { otherOccupied, otherCentroids } = buildCoopObstacles(events, otherCharts || []);
 
   const beamWidth = chart.mode === "single" ? 96 : 100;
   const poseCache = new Map();
@@ -489,6 +567,9 @@ export function solveFooting(chart, style = null, overrides = null) {
 
     if (lastValidLayerIdx === null) {
       const init = new Map();
+      const reqAllInit = new Set([...pressedLanes, ...holdLanes]);
+      const blkInit = isCoop ? otherOccupied[idx] : null;
+      const oComsInit = isCoop ? otherCentroids[idx] : null;
       for (const [lReq, rReq] of splits) {
         const splitNReq = new Set([...lReq, ...rReq]).size;
         const lCands = lReq.length ? [lReq] : nearbyRestPanels(rReq, chart.mode);
@@ -500,11 +581,12 @@ export function solveFooting(chart, style = null, overrides = null) {
         for (const lPan of lCands) {
           for (const rPan of rCands) {
             if (!panelsDisjoint(lPan, rPan)) continue;
+            const coopPen = isCoop ? coopStatePenalty(lPan, rPan, reqAllInit, blkInit, oComsInit) : 0;
             for (const [facing, pc] of validFacingsFor(lPan, rPan, splitNReq)) {
               const initBias = facing === 0 ? 0 : (Math.abs(facing) / 90.0) * 1.2;
               const st = { leftPanels: lPan, rightPanels: rPan, facing, lastMoved: moved, rotDir: 0 };
               const k = stateKey(st);
-              const total = pc + initBias;
+              const total = pc + initBias + coopPen;
               const ex = init.get(k);
               if (!ex || total < ex.cost) {
                 init.set(k, { st, cost: total, prevKey: null, holdSw: false });
@@ -595,14 +677,18 @@ export function solveFooting(chart, style = null, overrides = null) {
           }
         }
 
-        const lOpts = lReq.length ? [[lReq, false]] : idleOptions(prevSt.leftPanels, rReq, chart.mode);
-        const rOpts = rReq.length ? [[rReq, false]] : idleOptions(prevSt.rightPanels, lReq, chart.mode);
+        const reqAll = new Set([...pressedLanes, ...holdLanes]);
+        const blk = isCoop ? otherOccupied[idx] : null;
+        const oComs = isCoop ? otherCentroids[idx] : null;
+        const lOpts = lReq.length ? [[lReq, false]] : idleOptions(prevSt.leftPanels, rReq, chart.mode, blk);
+        const rOpts = rReq.length ? [[rReq, false]] : idleOptions(prevSt.rightPanels, lReq, chart.mode, blk);
 
         const splitNReq = new Set([...lReq, ...rReq]).size;
         for (const [lPan, fsL] of lOpts) {
           for (const [rPan, fsR] of rOpts) {
             if (!panelsDisjoint(lPan, rPan)) continue;
             const footswitched = fsL || fsR;
+            const coopPen = isCoop ? coopStatePenalty(lPan, rPan, reqAll, blk, oComs) : 0;
             for (const [facing, pc] of validFacingsFor(lPan, rPan, splitNReq)) {
               let holdBackPen = 0;
               if (hasHoldStep) {
@@ -651,7 +737,7 @@ export function solveFooting(chart, style = null, overrides = null) {
                 holdSw,
                 footswitched
               );
-              const total = prevEntry.cost + pc + holdBackPen + holdBracketPen + earlyHoldRelPen + tc;
+              const total = prevEntry.cost + pc + holdBackPen + holdBracketPen + earlyHoldRelPen + coopPen + tc;
               const k = stateKey(curSt);
               const ex = nextLayer.get(k);
               if (!ex || total < ex.cost) {
@@ -859,7 +945,7 @@ export function solveFooting(chart, style = null, overrides = null) {
   }
 
   if (resolvedStyle.heel_toe && steps.length > 0) {
-    assignHeelToeMinMovement(steps);
+    assignHeelToeMinMovement(steps, isCoop);
   }
 
   return { playfield_id: chart.playfield_id, style: resolvedStyle, steps, summary };
@@ -900,9 +986,13 @@ function samePanelList(a, b) {
   return true;
 }
 
-function assignHeelToeMinMovement(steps) {
+function assignHeelToeMinMovement(steps, coopMode = false) {
   const n = steps.length;
   if (n === 0) return;
+
+  const anchorW = coopMode ? 0.45 : 0.05;
+  const maxPull = coopMode ? 1.2 : 3.5;
+  const pullNum = coopMode ? 0.22 : 0.35;
 
   const segs = { L: [], R: [] };
   const stepToSeg = { L: new Int32Array(n), R: new Int32Array(n) };
@@ -938,19 +1028,19 @@ function assignHeelToeMinMovement(steps) {
           continue;
         }
         const [px, py] = PANEL_COORDS[panels[0]];
-        let wx = 0.05 * px;
-        let wy = 0.05 * py;
-        let wSum = 0.05;
+        let wx = anchorW * px;
+        let wy = anchorW * py;
+        let wSum = anchorW;
         if (sIdx > 0) {
           const dt = Math.max(0.06, steps[i0].time_sec - steps[i0 - 1].time_sec);
-          const w = Math.min(3.5, 0.35 / dt);
+          const w = Math.min(maxPull, pullNum / dt);
           wx += w * pList[sIdx - 1][0];
           wy += w * pList[sIdx - 1][1];
           wSum += w;
         }
         if (sIdx + 1 < m) {
           const dt = Math.max(0.06, steps[i1].time_sec - steps[i1 - 1].time_sec);
-          const w = Math.min(3.5, 0.35 / dt);
+          const w = Math.min(maxPull, pullNum / dt);
           wx += w * pList[sIdx + 1][0];
           wy += w * pList[sIdx + 1][1];
           wSum += w;
@@ -1014,6 +1104,275 @@ function assignHeelToeMinMovement(steps) {
       for (const asn of Object.values(st.assignments)) {
         if (asn.foot === side && panels.length === 1) {
           asn.part = part;
+        }
+      }
+    }
+  }
+}
+
+export function resolveCoopSpacing(plans, heelToe = true) {
+  const pids = Object.keys(plans || {}).sort();
+  if (pids.length < 2) return;
+  const pidRank = {};
+  pids.forEach((pid, idx) => { pidRank[pid] = idx; });
+
+  const segs = {};
+  const stepToSeg = {};
+  const segPos = {};
+  const stepTimes = {};
+  const allSegs = [];
+
+  for (const pid of pids) {
+    const steps = plans[pid].steps || [];
+    const n = steps.length;
+    stepTimes[pid] = steps.map((s) => s.time_sec);
+    for (const side of ["L", "R"]) {
+      const key = `${pid}:${side}`;
+      const sList = [];
+      const sMap = new Int32Array(n);
+      const pList = [];
+      let i = 0;
+      while (i < n) {
+        const panels = side === "L" ? steps[i].left_panels : steps[i].right_panels;
+        let j = i + 1;
+        while (j < n) {
+          const nxt = side === "L" ? steps[j].left_panels : steps[j].right_panels;
+          if (!samePanelList(nxt, panels)) break;
+          j++;
+        }
+        const tStart = steps[i].time_sec - 0.16;
+        const tEnd = (j < n ? steps[j].time_sec : steps[n - 1].time_sec + 0.45) + 0.16;
+        const sIdx = sList.length;
+        const facing = steps[i].facing_deg;
+        const seg = { i0: i, i1: j, tStart, tEnd, panels, facing };
+        sList.push(seg);
+        for (let k = i; k < j; k++) sMap[k] = sIdx;
+        pList.push(panels.length > 0 ? footCentroid(panels) : [0, 0]);
+        allSegs.push({ pid, side, idx: sIdx, tStart, tEnd, panels, facing });
+        i = j;
+      }
+      segs[key] = sList;
+      stepToSeg[key] = sMap;
+      segPos[key] = pList;
+    }
+  }
+
+  const crossPairs = [];
+  for (let aI = 0; aI < allSegs.length; aI++) {
+    const a = allSegs[aI];
+    if (a.panels.length !== 1) continue;
+    for (let bI = aI + 1; bI < allSegs.length; bI++) {
+      const b = allSegs[bI];
+      if (a.pid === b.pid || b.panels.length !== 1) continue;
+      if (a.tEnd < b.tStart || b.tEnd < a.tStart) continue;
+      crossPairs.push([a, b]);
+    }
+  }
+
+  const minIntraSep = 0.56;
+  const minCrossFootSep = 1.25;
+  const minBodySep = 2.15;
+
+  // Precompute active partner segment links per step once before iterating
+  const bodyLinks = [];
+  for (const pidA of pids) {
+    const stepsA = plans[pidA].steps || [];
+    const kLa = `${pidA}:L`;
+    const kRa = `${pidA}:R`;
+    for (let i = 0; i < stepsA.length; i++) {
+      const t = stepsA[i].time_sec;
+      const links = [];
+      for (const pidB of pids) {
+        if (pidB === pidA) continue;
+        const ts = stepTimes[pidB];
+        if (!ts.length) continue;
+        let lo = 0;
+        let hi = ts.length;
+        while (lo < hi) {
+          const mid = (lo + hi) >> 1;
+          if (ts[mid] <= t + 0.015) lo = mid + 1;
+          else hi = mid;
+        }
+        const pos = lo - 1;
+        if (pos < 0 || Math.abs(t - ts[pos]) > 1.5) continue;
+        links.push([
+          `${pidB}:L`,
+          stepToSeg[`${pidB}:L`][pos],
+          `${pidB}:R`,
+          stepToSeg[`${pidB}:R`][pos],
+          pidB,
+        ]);
+      }
+      if (links.length > 0) {
+        bodyLinks.push([pidA, kLa, stepToSeg[kLa][i], kRa, stepToSeg[kRa][i], links]);
+      }
+    }
+  }
+
+  for (let iter = 0; iter < 14; iter++) {
+    for (const pid of pids) {
+      const steps = plans[pid].steps || [];
+      for (const side of ["L", "R"]) {
+        const key = `${pid}:${side}`;
+        const sList = segs[key];
+        const pList = segPos[key];
+        const m = sList.length;
+        for (let sIdx = 0; sIdx < m; sIdx++) {
+          const { i0, i1, panels, facing } = sList[sIdx];
+          if (panels.length !== 1) {
+            pList[sIdx] = panels.length > 0 ? footCentroid(panels) : [0, 0];
+            continue;
+          }
+          const [px, py] = PANEL_COORDS[panels[0]];
+          if (!heelToe) {
+            pList[sIdx] = [px, py];
+            continue;
+          }
+          let wx = 0.45 * px;
+          let wy = 0.45 * py;
+          let wSum = 0.45;
+          if (sIdx > 0) {
+            const dt = Math.max(0.06, steps[i0].time_sec - steps[i0 - 1].time_sec);
+            const w = Math.min(1.2, 0.22 / dt);
+            wx += w * pList[sIdx - 1][0];
+            wy += w * pList[sIdx - 1][1];
+            wSum += w;
+          }
+          if (sIdx + 1 < m) {
+            const dt = Math.max(0.06, steps[i1].time_sec - steps[i1 - 1].time_sec);
+            const w = Math.min(1.2, 0.22 / dt);
+            wx += w * pList[sIdx + 1][0];
+            wy += w * pList[sIdx + 1][1];
+            wSum += w;
+          }
+          pList[sIdx] = projectToPanelMinkowski(wx / wSum, wy / wSum, px, py, facing);
+        }
+      }
+    }
+
+    for (const pid of pids) {
+      const n = (plans[pid].steps || []).length;
+      const kL = `${pid}:L`;
+      const kR = `${pid}:R`;
+      for (let i = 0; i < n; i++) {
+        const ls = stepToSeg[kL][i];
+        const rs = stepToSeg[kR][i];
+        const [lx, ly] = segPos[kL][ls];
+        const [rx, ry] = segPos[kR][rs];
+        const dx = rx - lx;
+        const dy = ry - ly;
+        const dist = Math.hypot(dx, dy);
+        if (dist > 1e-4 && dist < minIntraSep) {
+          const push = (minIntraSep - dist) * 0.5;
+          const ux = dx / dist;
+          const uy = dy / dist;
+          const lSeg = segs[kL][ls];
+          const rSeg = segs[kR][rs];
+          if (lSeg.panels.length === 1) {
+            const [px, py] = PANEL_COORDS[lSeg.panels[0]];
+            segPos[kL][ls] = projectToPanelMinkowski(lx - push * ux, ly - push * uy, px, py, lSeg.facing);
+          }
+          if (rSeg.panels.length === 1) {
+            const [px, py] = PANEL_COORDS[rSeg.panels[0]];
+            segPos[kR][rs] = projectToPanelMinkowski(rx + push * ux, ry + push * uy, px, py, rSeg.facing);
+          }
+        }
+      }
+    }
+
+    for (let p = 0; p < crossPairs.length; p++) {
+      const [a, b] = crossPairs[p];
+      const ka = `${a.pid}:${a.side}`;
+      const kb = `${b.pid}:${b.side}`;
+      const [ax, ay] = segPos[ka][a.idx];
+      const [bx, by] = segPos[kb][b.idx];
+      const dx = bx - ax;
+      const dy = by - ay;
+      const dist = Math.hypot(dx, dy);
+      if (dist < minCrossFootSep) {
+        let ux;
+        let uy;
+        if (dist > 1e-4) {
+          ux = dx / dist;
+          uy = dy / dist;
+        } else {
+          ux = pidRank[a.pid] < pidRank[b.pid] ? 1.0 : -1.0;
+          uy = 0.0;
+        }
+        const push = (minCrossFootSep - dist) * 0.55;
+        const [pxa, pya] = PANEL_COORDS[a.panels[0]];
+        const [pxb, pyb] = PANEL_COORDS[b.panels[0]];
+        segPos[ka][a.idx] = projectToPanelMinkowski(ax - push * ux, ay - push * uy, pxa, pya, a.facing);
+        segPos[kb][b.idx] = projectToPanelMinkowski(bx + push * ux, by + push * uy, pxb, pyb, b.facing);
+      }
+    }
+
+    for (let b = 0; b < bodyLinks.length; b++) {
+      const [pidA, kLa, lsA, kRa, rsA, links] = bodyLinks[b];
+      const [lax, lay] = segPos[kLa][lsA];
+      const [rax, ray] = segPos[kRa][rsA];
+      const comAx = (lax + rax) * 0.5;
+      const comAy = (lay + ray) * 0.5;
+      for (let j = 0; j < links.length; j++) {
+        const [kLb, lsB, kRb, rsB, pidB] = links[j];
+        const [lbx, lby] = segPos[kLb][lsB];
+        const [rbx, rby] = segPos[kRb][rsB];
+        const comBx = (lbx + rbx) * 0.5;
+        const comBy = (lby + rby) * 0.5;
+        const dx = comAx - comBx;
+        const dy = comAy - comBy;
+        const dist = Math.hypot(dx, dy);
+        if (dist < minBodySep) {
+          const ux = dist > 1e-4 ? dx / dist : pidRank[pidA] < pidRank[pidB] ? -1.0 : 1.0;
+          const uy = dist > 1e-4 ? dy / dist : 0.0;
+          const push = Math.min(0.22, (minBodySep - dist) * 0.25);
+          const lSeg = segs[kLa][lsA];
+          const rSeg = segs[kRa][rsA];
+          if (lSeg.panels.length === 1) {
+            const [px, py] = PANEL_COORDS[lSeg.panels[0]];
+            segPos[kLa][lsA] = projectToPanelMinkowski(lax + push * ux, lay + push * uy, px, py, lSeg.facing);
+          }
+          if (rSeg.panels.length === 1) {
+            const [px, py] = PANEL_COORDS[rSeg.panels[0]];
+            segPos[kRa][rsA] = projectToPanelMinkowski(rax + push * ux, ray + push * uy, px, py, rSeg.facing);
+          }
+        }
+      }
+    }
+  }
+
+  for (const pid of pids) {
+    const steps = plans[pid].steps || [];
+    for (let i = 0; i < steps.length; i++) {
+      const st = steps[i];
+      const rad = (st.facing_deg * Math.PI) / 180;
+      const fx = Math.sin(rad);
+      const fy = Math.cos(rad);
+      for (const side of ["L", "R"]) {
+        const key = `${pid}:${side}`;
+        const panels = side === "L" ? st.left_panels : st.right_panels;
+        const [sx, sy] = segPos[key][stepToSeg[key][i]];
+        const posOut = [Number(sx.toFixed(3)), Number(sy.toFixed(3))];
+        let part = "full";
+        if (panels.length >= 2) {
+          part = "bracket";
+        } else if (panels.length === 1) {
+          const [px, py] = PANEL_COORDS[panels[0]];
+          const proj = (px - sx) * fx + (py - sy) * fy;
+          if (proj > 0.14) part = "toe";
+          else if (proj < -0.14) part = "heel";
+        }
+        if (side === "L") {
+          st.left_pos = posOut;
+          st.left_part = part;
+        } else {
+          st.right_pos = posOut;
+          st.right_part = part;
+        }
+        for (const asn of Object.values(st.assignments)) {
+          if (asn.foot === side && panels.length === 1) {
+            asn.part = part;
+          }
         }
       }
     }

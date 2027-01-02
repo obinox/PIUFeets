@@ -1,4 +1,4 @@
-from piufeets.footing.solver import solve_footing
+from piufeets.footing.solver import resolve_coop_spacing, solve_footing
 from piufeets.models import ChartData, ChartNote, StyleConfig
 
 
@@ -305,3 +305,50 @@ def test_15_degree_torso_facing_grid_uses_intermediate_angles() -> None:
     assert any(abs(s.facing_deg) % 45 != 0 for s in plan.steps), (
         f"facings={[s.facing_deg for s in plan.steps]}"
     )
+
+
+def test_coop_idle_foot_evasion_and_breathing_room_spacing() -> None:
+    import math
+
+    # 1. Idle-foot evasion: p1 taps panel 0 (↙), p2 taps panel 9 (↘) and then 7 (●)
+    # Without CO-OP awareness, p2's idle left foot could linger near/on p1's side.
+    c1 = _make_chart([(0, 1.0), (1, 1.3), (0, 1.6)], "double")
+    c1 = c1.model_copy(update={"playfield_id": "p1"})
+    c2 = _make_chart([(9, 1.0), (7, 1.3), (9, 1.6)], "double")
+    c2 = c2.model_copy(update={"playfield_id": "p2"})
+    p1 = solve_footing(c1, StyleConfig(preset="standard"), other_charts=[c2])
+    p2 = solve_footing(c2, StyleConfig(preset="standard"), other_charts=[c1])
+    for s in p2.steps:
+        assert 0 not in s.left_panels and 0 not in s.right_panels, f"p2 idle foot blocked p1 lane 0: {s}"
+        assert 1 not in s.left_panels and 1 not in s.right_panels, f"p2 idle foot blocked p1 lane 1: {s}"
+    assert p1.summary.unresolved_count == 0 and p2.summary.unresolved_count == 0
+
+    # 2. Breathing-room spacing: p1 plays (2,4) right up against p2 playing (5,7)
+    s1 = _make_chart([(2, 1.0), (4, 1.0), (2, 1.3), (4, 1.3)], "double")
+    s1 = s1.model_copy(update={"playfield_id": "p1"})
+    s2 = _make_chart([(5, 1.0), (7, 1.0), (5, 1.3), (7, 1.3)], "double")
+    s2 = s2.model_copy(update={"playfield_id": "p2"})
+
+    indep_1 = solve_footing(s1, StyleConfig(preset="standard", heel_toe=True))
+    indep_2 = solve_footing(s2, StyleConfig(preset="standard", heel_toe=True))
+    coop_plans = {
+        "p1": solve_footing(s1, StyleConfig(preset="standard", heel_toe=True), other_charts=[s2]),
+        "p2": solve_footing(s2, StyleConfig(preset="standard", heel_toe=True), other_charts=[s1]),
+    }
+    resolve_coop_spacing(coop_plans, heel_toe=True)
+
+    def _min_cross_foot_and_com(a, b):
+        st_a, st_b = a.steps[0], b.steps[0]
+        fa = [st_a.left_pos, st_a.right_pos]
+        fb = [st_b.left_pos, st_b.right_pos]
+        min_f = min(math.hypot(pa[0] - pb[0], pa[1] - pb[1]) for pa in fa for pb in fb)
+        ca = ((fa[0][0] + fa[1][0]) * 0.5, (fa[0][1] + fa[1][1]) * 0.5)
+        cb = ((fb[0][0] + fb[1][0]) * 0.5, (fb[0][1] + fb[1][1]) * 0.5)
+        return min_f, math.hypot(ca[0] - cb[0], ca[1] - cb[1])
+
+    ind_f, ind_c = _min_cross_foot_and_com(indep_1, indep_2)
+    sp_f, sp_c = _min_cross_foot_and_com(coop_plans["p1"], coop_plans["p2"])
+    assert sp_f > ind_f, f"expected foot separation to increase: {sp_f:.3f} vs {ind_f:.3f}"
+    assert sp_c > ind_c, f"expected CoM separation to increase: {sp_c:.3f} vs {ind_c:.3f}"
+    assert coop_plans["p1"].steps[0].right_pos[0] < indep_1.steps[0].right_pos[0]
+    assert coop_plans["p2"].steps[0].left_pos[0] > indep_2.steps[0].left_pos[0]

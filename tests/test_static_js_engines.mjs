@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 
-import { solveFooting } from "../docs/js/footing/solver.js";
+import { resolveCoopSpacing, solveFooting } from "../docs/js/footing/solver.js";
 import { encodeRgbaToPacked } from "../docs/js/vision/color_masks.js";
 import { detectLayoutFromPacked } from "../docs/js/vision/layout_detector.js";
 import { createBufferedSliceReader, parseMp4VideoTrack } from "../docs/js/vision/mp4_demuxer.js";
@@ -1006,5 +1006,45 @@ test("JS vision pipeline: rejects ghost notes from receptor halos and mid-screen
   for (let i = 0; i < realBlue.length; i++) {
     assert.ok(Math.abs(lane4[i].time_sec - realBlue[i]) < 0.06, `note=${JSON.stringify(lane4[i])}`);
   }
+});
+
+test("JS footing solver: CO-OP idle-foot evasion and breathing-room spacing", () => {
+  const mk = (id, items) => ({ ...makeChart(items, "double"), playfield_id: id });
+
+  const c1 = mk("p1", [[0, 1.0], [1, 1.3], [0, 1.6]]);
+  const c2 = mk("p2", [[9, 1.0], [7, 1.3], [9, 1.6]]);
+  const p2 = solveFooting(c2, { preset: "standard" }, null, [c1]);
+  for (const s of p2.steps) {
+    assert.ok(!s.left_panels.includes(0) && !s.right_panels.includes(0));
+    assert.ok(!s.left_panels.includes(1) && !s.right_panels.includes(1));
+  }
+
+  const s1 = mk("p1", [[2, 1.0], [4, 1.0], [2, 1.3], [4, 1.3]]);
+  const s2 = mk("p2", [[5, 1.0], [7, 1.0], [5, 1.3], [7, 1.3]]);
+  const indep1 = solveFooting(s1, { preset: "standard", heel_toe: true });
+  const indep2 = solveFooting(s2, { preset: "standard", heel_toe: true });
+  const coopPlans = {
+    p1: solveFooting(s1, { preset: "standard", heel_toe: true }, null, [s2]),
+    p2: solveFooting(s2, { preset: "standard", heel_toe: true }, null, [s1]),
+  };
+  resolveCoopSpacing(coopPlans, true);
+
+  const metrics = (a, b) => {
+    const sa = a.steps[0];
+    const sb = b.steps[0];
+    const fa = [sa.left_pos, sa.right_pos];
+    const fb = [sb.left_pos, sb.right_pos];
+    let minF = Infinity;
+    for (const pa of fa) for (const pb of fb) minF = Math.min(minF, Math.hypot(pa[0] - pb[0], pa[1] - pb[1]));
+    const ca = [(fa[0][0] + fa[1][0]) * 0.5, (fa[0][1] + fa[1][1]) * 0.5];
+    const cb = [(fb[0][0] + fb[1][0]) * 0.5, (fb[0][1] + fb[1][1]) * 0.5];
+    return [minF, Math.hypot(ca[0] - cb[0], ca[1] - cb[1])];
+  };
+  const [indF, indC] = metrics(indep1, indep2);
+  const [spF, spC] = metrics(coopPlans.p1, coopPlans.p2);
+  assert.ok(spF > indF, `foot sep ${spF} <= ${indF}`);
+  assert.ok(spC > indC, `com sep ${spC} <= ${indC}`);
+  assert.ok(coopPlans.p1.steps[0].right_pos[0] < indep1.steps[0].right_pos[0]);
+  assert.ok(coopPlans.p2.steps[0].left_pos[0] > indep2.steps[0].left_pos[0]);
 });
 

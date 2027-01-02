@@ -11,9 +11,9 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from piufeets.footing.presets import PRESET_WEIGHTS
-from piufeets.footing.solver import solve_footing
+from piufeets.footing.solver import resolve_coop_spacing, solve_footing
 from piufeets.ingest.downloader import expand_youtube_playlist
-from piufeets.models import ChartNote, FootSide, LayoutData, StyleConfig
+from piufeets.models import ChartData, ChartNote, FootSide, FootingPlan, LayoutData, StyleConfig
 from piufeets.server.jobs import JobManager
 from piufeets.storage import CacheStorage
 
@@ -60,6 +60,31 @@ def _file_chunk_iterator(path: Path, start: int, end: int, chunk_size: int = 102
                 break
             remaining -= len(data)
             yield data
+
+
+def _solve_all_footings(
+    layout: LayoutData | None,
+    charts: dict[str, ChartData],
+    overrides: dict[str, dict[str, FootSide]],
+    style: StyleConfig,
+) -> dict[str, FootingPlan]:
+    is_coop = (
+        layout is not None
+        and layout.layout_type in ("coop_2", "coop_3")
+        and len(charts) >= 2
+    )
+    plans: dict[str, FootingPlan] = {}
+    for pf_id, ch in charts.items():
+        others = [c for k, c in charts.items() if k != pf_id] if is_coop else None
+        plans[pf_id] = solve_footing(
+            ch,
+            style=style,
+            overrides=overrides.get(pf_id, {}),
+            other_charts=others,
+        )
+    if is_coop:
+        resolve_coop_spacing(plans, heel_toe=style.heel_toe)
+    return plans
 
 
 def create_app(
@@ -239,14 +264,8 @@ def create_app(
         charts = cache.load_all_charts(video_id)
         overrides = cache.load_overrides(video_id)
 
-        footings: dict[str, dict] = {}
-        for pf_id, chart in charts.items():
-            plan = solve_footing(
-                chart,
-                style=StyleConfig(preset="standard"),
-                overrides=overrides.get(pf_id, {}),
-            )
-            footings[pf_id] = plan.model_dump()
+        plans = _solve_all_footings(layout, charts, overrides, StyleConfig(preset="standard"))
+        footings: dict[str, dict] = {pf_id: plan.model_dump() for pf_id, plan in plans.items()}
 
         return {
             "meta": meta.model_dump(),
@@ -337,7 +356,14 @@ def create_app(
             cache.save_overrides(video_id, all_overrides)
 
         pf_overrides = all_overrides.get(req.playfield_id, {})
-        plan = solve_footing(chart, style=req.style, overrides=pf_overrides)
+        layout = cache.load_layout(video_id)
+        if layout is not None and layout.layout_type in ("coop_2", "coop_3"):
+            all_charts = cache.load_all_charts(video_id)
+            all_charts[req.playfield_id] = chart
+            plans = _solve_all_footings(layout, all_charts, all_overrides, req.style)
+            plan = plans[req.playfield_id]
+        else:
+            plan = solve_footing(chart, style=req.style, overrides=pf_overrides)
         return {
             "chart": chart.model_dump(),
             "footing": plan.model_dump(),

@@ -604,17 +604,12 @@ async function openFolderEntry(entry) {
     if (els.reanalyzeBtn) els.reanalyzeBtn.disabled = false;
 
     if (layout && charts && Object.keys(charts).length > 0) {
-      const footings = {};
-      for (const pf of layout.playfields) {
-        const ch = charts[pf.id];
-        if (!ch) continue;
-        const { footing } = await callWorker("solve_footing", {
-          chart: ch,
-          style: state.style,
-          overrides: {},
-        });
-        footings[pf.id] = footing;
-      }
+      const { footings } = await callWorker("solve_all_footings", {
+        layout,
+        charts,
+        style: state.style,
+        overrides: {},
+      });
       applyAnalysisResult({ layout, charts, footings });
       setStatus(`로컬 폴더 채보 로드 완료 (${state.title})`, null, false, 2500);
       return;
@@ -893,6 +888,20 @@ async function recomputePlayfield(pfId) {
 
 async function recomputeAllPlayfields() {
   if (!state.layout) return;
+  const isCoop =
+    state.layout.layout_type === "coop_2" || state.layout.layout_type === "coop_3";
+  if (isCoop) {
+    const { footings } = await callWorker("solve_all_footings", {
+      layout: state.layout,
+      charts: state.charts,
+      style: state.style,
+      overrides: state.overrides,
+    });
+    state.footings = footings;
+    state.lastStepIdx = -999;
+    updateSummaryPanel();
+    return;
+  }
   for (const pf of state.layout.playfields) {
     await recomputePlayfield(pf.id);
   }

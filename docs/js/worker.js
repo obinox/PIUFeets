@@ -1,4 +1,4 @@
-import { solveFooting } from "./footing/solver.js";
+import { resolveCoopSpacing, solveFooting } from "./footing/solver.js";
 import { encodeRgbaToPacked } from "./vision/color_masks.js";
 import { detectLayoutFromPacked } from "./vision/layout_detector.js";
 import { createBufferedSliceReader, parseMp4VideoTrack } from "./vision/mp4_demuxer.js";
@@ -186,6 +186,28 @@ async function scanLocalMp4Fast({ id, file, fallbackDurationSec = 0, onProgress 
   };
 }
 
+function solveAllFootings(layout, charts, style, overrides = {}) {
+  const isCoop =
+    layout &&
+    (layout.layout_type === "coop_2" || layout.layout_type === "coop_3") &&
+    layout.playfields.length >= 2;
+  const footings = {};
+  for (const pf of layout.playfields) {
+    const ch = charts[pf.id];
+    if (!ch) continue;
+    const others = isCoop
+      ? layout.playfields
+          .filter((o) => o.id !== pf.id && charts[o.id])
+          .map((o) => charts[o.id])
+      : null;
+    footings[pf.id] = solveFooting(ch, style || { preset: "standard" }, overrides[pf.id] || {}, others);
+  }
+  if (isCoop) {
+    resolveCoopSpacing(footings, style?.heel_toe !== false);
+  }
+  return footings;
+}
+
 function runAnalysisPipeline({
   id,
   videoId,
@@ -250,10 +272,7 @@ function runAnalysisPipeline({
     progress: progressBase + progressSpan * 0.90,
     message: "생체역학 발 배치(DP) 계산 중...",
   });
-  const footings = {};
-  for (const pf of layout.playfields) {
-    footings[pf.id] = solveFooting(charts[pf.id], style || { preset: "standard" }, {});
-  }
+  const footings = solveAllFootings(layout, charts, style || { preset: "standard" }, {});
 
   return { layout, charts, footings };
 }
@@ -326,12 +345,16 @@ self.onmessage = async (ev) => {
       });
 
       self.postMessage({ id, type: "progress", progress: 0.90, message: "발 배치 재계산 중..." });
-      const footings = {};
-      for (const pf of layout.playfields) {
-        footings[pf.id] = solveFooting(charts[pf.id], style || { preset: "standard" }, {});
-      }
+      const footings = solveAllFootings(layout, charts, style || { preset: "standard" }, {});
 
       self.postMessage({ id, type: "result", result: { layout, charts, footings } });
+      return;
+    }
+
+    if (type === "solve_all_footings") {
+      const { layout, charts, style, overrides } = payload;
+      const footings = solveAllFootings(layout, charts, style || { preset: "standard" }, overrides || {});
+      self.postMessage({ id, type: "result", result: { footings } });
       return;
     }
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from bisect import bisect_right
 from itertools import combinations
 import math
 from dataclasses import dataclass
@@ -466,14 +467,16 @@ def _idle_options(
     prev_panels: tuple[int, ...],
     other_req: tuple[int, ...],
     mode: ModeType,
+    blocked_lanes: set[int] | None = None,
 ) -> list[tuple[tuple[int, ...], bool]]:
     """
     Determine legal placements for a foot that has no required lanes on this step.
     Returns list of (panels, is_footswitch).
     """
     other_set = set(other_req)
+    prev_set = set(prev_panels)
     # If previous foot position is completely free of the active foot's panels, keep it planted
-    if not (set(prev_panels) & other_set):
+    if not (prev_set & other_set):
         opts: list[tuple[tuple[int, ...], bool]] = []
         if len(prev_panels) == 1:
             opts.append((prev_panels, False))
@@ -482,10 +485,94 @@ def _idle_options(
             opts.append((prev_panels, False))
             for p in prev_panels:
                 opts.append(((p,), False))
+        # In CO-OP, allow stepping an idle foot off a panel that a teammate needs (no footswitch penalty)
+        if blocked_lanes and (prev_set & blocked_lanes):
+            for rest in _nearby_rest_panels(other_req, mode):
+                if not (set(rest) & blocked_lanes) and rest != prev_panels:
+                    opts.append((rest, False))
         return opts
 
     # Previous foot was occupying a panel now claimed by the other foot -> footswitch step-off
     return [(rest, True) for rest in _nearby_rest_panels(other_req, mode)]
+
+
+def _build_coop_obstacles(
+    events: list[_StepEvent],
+    other_charts: list[ChartData],
+) -> tuple[list[set[int]], list[list[tuple[float, float]]]]:
+    """
+    For each step event, precompute:
+      - other_occupied[idx]: lanes pressed or held by any teammate within [t - 0.35s, t + 0.35s]
+      - other_centroids[idx]: active-panel centroids of teammates within [t - 0.55s, t + 0.55s]
+    """
+    other_occupied: list[set[int]] = [set() for _ in events]
+    other_centroids: list[list[tuple[float, float]]] = [[] for _ in events]
+    if not events or not other_charts:
+        return other_occupied, other_centroids
+
+    per_chart_notes: list[list[tuple[float, float, int]]] = []
+    for oc in other_charts:
+        items: list[tuple[float, float, int]] = []
+        for n in oc.notes:
+            if 0 <= n.lane < 10:
+                t_end = n.end_sec if (n.kind == "hold" and n.end_sec is not None) else n.time_sec
+                items.append((n.time_sec, t_end, n.lane))
+        items.sort(key=lambda x: x[0])
+        per_chart_notes.append(items)
+
+    occ_win = 0.35
+    com_win = 0.55
+
+    for idx, ev in enumerate(events):
+        t = ev.time_sec
+        occ = other_occupied[idx]
+        coms = other_centroids[idx]
+        for items in per_chart_notes:
+            sx = 0.0
+            sy = 0.0
+            cnt = 0
+            for t0, t1, lane in items:
+                if t0 > t + com_win:
+                    break
+                if t1 < t - com_win:
+                    continue
+                if t0 <= t + occ_win and t1 >= t - occ_win:
+                    occ.add(lane)
+                px, py = PANEL_COORDS[lane]
+                sx += px
+                sy += py
+                cnt += 1
+            if cnt > 0:
+                coms.append((sx / cnt, sy / cnt))
+
+    return other_occupied, other_centroids
+
+
+def _coop_state_penalty(
+    l_pan: tuple[int, ...],
+    r_pan: tuple[int, ...],
+    required_lanes: set[int],
+    blocked_lanes: set[int],
+    other_coms: list[tuple[float, float]],
+) -> float:
+    pen = 0.0
+    if blocked_lanes:
+        for p in l_pan:
+            if p not in required_lanes and p in blocked_lanes:
+                pen += 14.0
+        for p in r_pan:
+            if p not in required_lanes and p in blocked_lanes:
+                pen += 14.0
+    if other_coms:
+        lx, ly = foot_centroid(l_pan)
+        rx, ry = foot_centroid(r_pan)
+        cx = (lx + rx) * 0.5
+        cy = (ly + ry) * 0.5
+        for ox, oy in other_coms:
+            d = math.hypot(cx - ox, cy - oy)
+            if d < 1.55:
+                pen += ((1.55 - d) / 0.75) ** 2 * 3.0
+    return pen
 
 
 def _expand_initial_states(
@@ -493,10 +580,14 @@ def _expand_initial_states(
     splits: list[tuple[tuple[int, ...], tuple[int, ...]]],
     weights: StyleWeights,
     mode: ModeType,
+    blocked_lanes: set[int] | None = None,
+    other_coms: list[tuple[float, float]] | None = None,
 ) -> dict[_DPState, float]:
-    n_req = len({n.lane for n in event.pressed_notes} | {n.lane for n in event.active_hold_notes})
+    req_lanes = {n.lane for n in event.pressed_notes} | {n.lane for n in event.active_hold_notes}
     pressed_lanes = {n.lane for n in event.pressed_notes}
     states: dict[_DPState, float] = {}
+    b_lanes = blocked_lanes or set()
+    o_coms = other_coms or []
 
     for l_req, r_req in splits:
         split_n_req = len(set(l_req) | set(r_req))
@@ -510,6 +601,7 @@ def _expand_initial_states(
             for r_pan in r_cands:
                 if set(l_pan) & set(r_pan):
                     continue
+                coop_pen = _coop_state_penalty(l_pan, r_pan, req_lanes, b_lanes, o_coms) if (b_lanes or o_coms) else 0.0
                 for facing in FACINGS:
                     pc = _pose_cost(l_pan, r_pan, facing, split_n_req, weights, mode)
                     if pc is None:
@@ -523,7 +615,7 @@ def _expand_initial_states(
                         last_moved=moved,
                         rot_dir=0,
                     )
-                    total = pc + init_facing_bias
+                    total = pc + init_facing_bias + coop_pen
                     if st not in states or total < states[st]:
                         states[st] = total
     return states
@@ -533,15 +625,21 @@ def solve_footing(
     chart: ChartData,
     style: StyleConfig | None = None,
     overrides: dict[str, FootSide] | None = None,
+    other_charts: list[ChartData] | None = None,
 ) -> FootingPlan:
     """
     Solve globally optimal Pump It Up foot placement via Viterbi DP (with beam pruning for Double).
+    When `other_charts` is provided (CO-OP), keeps idle feet clear of teammates' active panels
+    and encourages extra personal space between players.
     """
     resolved_style, weights = resolve_style_config(style)
     override_map = overrides or {}
     events = _build_events(chart)
     if not events:
         return FootingPlan(playfield_id=chart.playfield_id, style=resolved_style)
+
+    is_coop = bool(other_charts)
+    other_occupied, other_coms = _build_coop_obstacles(events, other_charts or [])
 
     beam_width = 96 if chart.mode == "single" else 100
     # Pre-cache pose_cost by (l_pan, r_pan, n_req) -> top-3 valid facings (always keeping 0°)
@@ -586,7 +684,14 @@ def solve_footing(
             continue
 
         if last_valid_layer_idx is None:
-            init = _expand_initial_states(event, splits, weights, chart.mode)
+            init = _expand_initial_states(
+                event,
+                splits,
+                weights,
+                chart.mode,
+                blocked_lanes=other_occupied[idx] if is_coop else None,
+                other_coms=other_coms[idx] if is_coop else None,
+            )
             if not init:
                 unresolved_indices.add(idx)
                 dp_layers.append({})
@@ -656,8 +761,11 @@ def solve_footing(
                         if gap_r < 0.08:
                             early_hold_rel_pen += 9.0 * (1.0 - max(0.0, gap_r) / 0.08)
 
-                l_opts = [(l_req, False)] if l_req else _idle_options(prev_st.left_panels, r_req, chart.mode)
-                r_opts = [(r_req, False)] if r_req else _idle_options(prev_st.right_panels, l_req, chart.mode)
+                req_all = pressed_lanes | hold_lanes
+                blk = other_occupied[idx] if is_coop else None
+                o_coms = other_coms[idx] if is_coop else []
+                l_opts = [(l_req, False)] if l_req else _idle_options(prev_st.left_panels, r_req, chart.mode, blocked_lanes=blk)
+                r_opts = [(r_req, False)] if r_req else _idle_options(prev_st.right_panels, l_req, chart.mode, blocked_lanes=blk)
 
                 split_n_req = len(set(l_req) | set(r_req))
                 for l_pan, fs_l in l_opts:
@@ -665,6 +773,11 @@ def solve_footing(
                         if set(l_pan) & set(r_pan):
                             continue
                         footswitched = fs_l or fs_r
+                        coop_pen = (
+                            _coop_state_penalty(l_pan, r_pan, req_all, blk or set(), o_coms)
+                            if is_coop
+                            else 0.0
+                        )
 
                         for facing, pc in _valid_facings_for(l_pan, r_pan, split_n_req):
                             # Standing backwards (>=135°) or back-diagonal (>105° disguised as ±90°) while holding a long note is awkward
@@ -725,7 +838,7 @@ def solve_footing(
                                 hold_switched,
                                 footswitched,
                             )
-                            total = prev_cost + pc + hold_back_pen + hold_bracket_pen + early_hold_rel_pen + tc
+                            total = prev_cost + pc + hold_back_pen + hold_bracket_pen + early_hold_rel_pen + coop_pen + tc
                             existing = next_layer.get(cur_st)
                             if existing is None or total < existing[0]:
                                 next_layer[cur_st] = (total, prev_st, hold_switched)
@@ -902,7 +1015,7 @@ def solve_footing(
         prev_valid_time = event.time_sec
 
     if resolved_style.heel_toe and steps:
-        _assign_heel_toe_min_movement(steps)
+        _assign_heel_toe_min_movement(steps, coop_mode=is_coop)
 
     return FootingPlan(
         playfield_id=chart.playfield_id,
@@ -943,17 +1056,19 @@ def _project_to_panel_minkowski(
     return (best_x, best_y)
 
 
-def _assign_heel_toe_min_movement(steps: list[FootingStep]) -> None:
+def _assign_heel_toe_min_movement(steps: list[FootingStep], coop_mode: bool = False) -> None:
     """
     Continuous 2D minimum-movement trajectory optimizer (projected Gauss-Seidel).
-    Groups contiguous same-panel runs so planted/held feet stay rock-solid stationary,
-    freely places each shoe anywhere inside its panel+toe/heel Minkowski feasible region
-    to minimize dt-weighted travel distance, separates L/R overlaps, and derives T/H/F
-    contact labels directly from the resulting geometry.
+    In CO-OP mode, uses a calmer center anchor and gentler travel pull so feet stay
+    roomy rather than hugging extreme inner panel corners.
     """
     n = len(steps)
     if n == 0:
         return
+
+    anchor_w = 0.45 if coop_mode else 0.05
+    max_pull = 1.2 if coop_mode else 3.5
+    pull_num = 0.22 if coop_mode else 0.35
 
     # Build contiguous same-panel runs per foot: (start_idx, end_idx_excl, panels, rep_facing)
     segs: dict[str, list[tuple[int, int, list[int], int]]] = {"L": [], "R": []}
@@ -989,18 +1104,18 @@ def _assign_heel_toe_min_movement(steps: list[FootingStep]) -> None:
                     p_list[s_idx] = foot_centroid(tuple(panels)) if panels else (0.0, 0.0)
                     continue
                 px, py = PANEL_COORDS[panels[0]]
-                wx = 0.05 * px
-                wy = 0.05 * py
-                w_sum = 0.05
+                wx = anchor_w * px
+                wy = anchor_w * py
+                w_sum = anchor_w
                 if s_idx > 0:
                     dt = max(0.06, steps[i0].time_sec - steps[i0 - 1].time_sec)
-                    w = min(3.5, 0.35 / dt)
+                    w = min(max_pull, pull_num / dt)
                     wx += w * p_list[s_idx - 1][0]
                     wy += w * p_list[s_idx - 1][1]
                     w_sum += w
                 if s_idx + 1 < m:
                     dt = max(0.06, steps[i1].time_sec - steps[i1 - 1].time_sec)
-                    w = min(3.5, 0.35 / dt)
+                    w = min(max_pull, pull_num / dt)
                     wx += w * p_list[s_idx + 1][0]
                     wy += w * p_list[s_idx + 1][1]
                     w_sum += w
@@ -1062,3 +1177,241 @@ def _assign_heel_toe_min_movement(steps: list[FootingStep]) -> None:
             for asn in st.assignments.values():
                 if asn.foot == side and len(panels) == 1:
                     asn.part = part  # type: ignore[assignment]
+
+
+def resolve_coop_spacing(
+    plans: dict[str, FootingPlan],
+    heel_toe: bool = True,
+) -> None:
+    """
+    Joint multi-player projected Gauss-Seidel spacing optimizer for CO-OP.
+    Keeps comfortable foot-to-foot clearance (>= 1.25 grid units) and torso personal
+    space (>= 2.15 grid units) across teammates while staying on each panel's valid box.
+    """
+    if len(plans) < 2:
+        return
+    pids = sorted(plans.keys())
+    pid_rank = {pid: idx for idx, pid in enumerate(pids)}
+
+    # Build contiguous same-panel foot segments across all players
+    segs: dict[tuple[str, str], list[tuple[int, int, float, float, list[int], int]]] = {}
+    step_to_seg: dict[tuple[str, str], list[int]] = {}
+    seg_pos: dict[tuple[str, str], list[tuple[float, float]]] = {}
+    step_times: dict[str, list[float]] = {}
+    all_segs: list[tuple[str, str, int, float, float, list[int], int]] = []
+
+    for pid in pids:
+        steps = plans[pid].steps
+        n = len(steps)
+        step_times[pid] = [s.time_sec for s in steps]
+        for side in ("L", "R"):
+            s_list: list[tuple[int, int, float, float, list[int], int]] = []
+            s_map = [0] * n
+            p_list: list[tuple[float, float]] = []
+            i = 0
+            while i < n:
+                panels = steps[i].left_panels if side == "L" else steps[i].right_panels
+                j = i + 1
+                while j < n:
+                    nxt = steps[j].left_panels if side == "L" else steps[j].right_panels
+                    if nxt != panels:
+                        break
+                    j += 1
+                t_start = steps[i].time_sec - 0.16
+                t_end = (steps[j].time_sec if j < n else steps[-1].time_sec + 0.45) + 0.16
+                s_idx = len(s_list)
+                f_deg = steps[i].facing_deg
+                s_list.append((i, j, t_start, t_end, panels, f_deg))
+                for k in range(i, j):
+                    s_map[k] = s_idx
+                p_list.append(foot_centroid(tuple(panels)) if panels else (0.0, 0.0))
+                all_segs.append((pid, side, s_idx, t_start, t_end, panels, f_deg))
+                i = j
+            segs[(pid, side)] = s_list
+            step_to_seg[(pid, side)] = s_map
+            seg_pos[(pid, side)] = p_list
+
+    # Precompute overlapping cross-player segment pairs once
+    cross_pairs: list[tuple[tuple[str, str, int, list[int], int], tuple[str, str, int, list[int], int]]] = []
+    for a_i in range(len(all_segs)):
+        pid_a, side_a, idx_a, ta0, ta1, pan_a, fa = all_segs[a_i]
+        if len(pan_a) != 1:
+            continue
+        for b_i in range(a_i + 1, len(all_segs)):
+            pid_b, side_b, idx_b, tb0, tb1, pan_b, fb = all_segs[b_i]
+            if pid_a == pid_b or len(pan_b) != 1:
+                continue
+            if ta1 < tb0 or tb1 < ta0:
+                continue
+            cross_pairs.append(((pid_a, side_a, idx_a, pan_a, fa), (pid_b, side_b, idx_b, pan_b, fb)))
+
+    min_intra_sep = 0.56
+    min_cross_foot_sep = 1.25
+    min_body_sep = 2.15
+
+    # Precompute active partner segment links per step once before iterating
+    body_links: list[tuple[str, int, int, list[tuple[str, int, int]]]] = []
+    for pid_a in pids:
+        s_map_la = step_to_seg[(pid_a, "L")]
+        s_map_ra = step_to_seg[(pid_a, "R")]
+        for i, st in enumerate(plans[pid_a].steps):
+            t = st.time_sec
+            links: list[tuple[str, int, int]] = []
+            for pid_b in pids:
+                if pid_b == pid_a:
+                    continue
+                ts = step_times[pid_b]
+                if not ts:
+                    continue
+                pos = bisect_right(ts, t + 0.015) - 1
+                if pos < 0 or abs(t - ts[pos]) > 1.5:
+                    continue
+                links.append((pid_b, step_to_seg[(pid_b, "L")][pos], step_to_seg[(pid_b, "R")][pos]))
+            if links:
+                body_links.append((pid_a, s_map_la[i], s_map_ra[i], links))
+
+    for _ in range(14):
+        # 1. Calm intra-player smoothing (or strict panel center when heel_toe=False)
+        for pid in pids:
+            steps = plans[pid].steps
+            for side in ("L", "R"):
+                s_list = segs[(pid, side)]
+                p_list = seg_pos[(pid, side)]
+                m = len(s_list)
+                for s_idx in range(m):
+                    i0, i1, _, _, panels, f_deg = s_list[s_idx]
+                    if len(panels) != 1:
+                        p_list[s_idx] = foot_centroid(tuple(panels)) if panels else (0.0, 0.0)
+                        continue
+                    px, py = PANEL_COORDS[panels[0]]
+                    if not heel_toe:
+                        p_list[s_idx] = (px, py)
+                        continue
+                    wx = 0.45 * px
+                    wy = 0.45 * py
+                    w_sum = 0.45
+                    if s_idx > 0:
+                        dt = max(0.06, steps[i0].time_sec - steps[i0 - 1].time_sec)
+                        w = min(1.2, 0.22 / dt)
+                        wx += w * p_list[s_idx - 1][0]
+                        wy += w * p_list[s_idx - 1][1]
+                        w_sum += w
+                    if s_idx + 1 < m:
+                        dt = max(0.06, steps[i1].time_sec - steps[i1 - 1].time_sec)
+                        w = min(1.2, 0.22 / dt)
+                        wx += w * p_list[s_idx + 1][0]
+                        wy += w * p_list[s_idx + 1][1]
+                        w_sum += w
+                    p_list[s_idx] = _project_to_panel_minkowski(wx / w_sum, wy / w_sum, px, py, f_deg)
+
+        # 2. Intra-player L/R separation
+        for pid in pids:
+            n = len(plans[pid].steps)
+            for i in range(n):
+                ls = step_to_seg[(pid, "L")][i]
+                rs = step_to_seg[(pid, "R")][i]
+                lx, ly = seg_pos[(pid, "L")][ls]
+                rx, ry = seg_pos[(pid, "R")][rs]
+                dx, dy = rx - lx, ry - ly
+                dist = math.hypot(dx, dy)
+                if 1e-4 < dist < min_intra_sep:
+                    push = (min_intra_sep - dist) * 0.5
+                    ux, uy = dx / dist, dy / dist
+                    l_pan = segs[(pid, "L")][ls][4]
+                    r_pan = segs[(pid, "R")][rs][4]
+                    if len(l_pan) == 1:
+                        px, py = PANEL_COORDS[l_pan[0]]
+                        seg_pos[(pid, "L")][ls] = _project_to_panel_minkowski(
+                            lx - push * ux, ly - push * uy, px, py, segs[(pid, "L")][ls][5]
+                        )
+                    if len(r_pan) == 1:
+                        px, py = PANEL_COORDS[r_pan[0]]
+                        seg_pos[(pid, "R")][rs] = _project_to_panel_minkowski(
+                            rx + push * ux, ry + push * uy, px, py, segs[(pid, "R")][rs][5]
+                        )
+
+        # 3. Cross-player foot-to-foot clearance (>= 1.25 grid units)
+        for (pid_a, side_a, idx_a, pan_a, fa), (pid_b, side_b, idx_b, pan_b, fb) in cross_pairs:
+            ax, ay = seg_pos[(pid_a, side_a)][idx_a]
+            bx, by = seg_pos[(pid_b, side_b)][idx_b]
+            dx, dy = bx - ax, by - ay
+            dist = math.hypot(dx, dy)
+            if dist < min_cross_foot_sep:
+                if dist > 1e-4:
+                    ux, uy = dx / dist, dy / dist
+                else:
+                    sgn = 1.0 if pid_rank[pid_a] < pid_rank[pid_b] else -1.0
+                    ux, uy = sgn, 0.0
+                push = (min_cross_foot_sep - dist) * 0.55
+                px_a, py_a = PANEL_COORDS[pan_a[0]]
+                px_b, py_b = PANEL_COORDS[pan_b[0]]
+                seg_pos[(pid_a, side_a)][idx_a] = _project_to_panel_minkowski(
+                    ax - push * ux, ay - push * uy, px_a, py_a, fa
+                )
+                seg_pos[(pid_b, side_b)][idx_b] = _project_to_panel_minkowski(
+                    bx + push * ux, by + push * uy, px_b, py_b, fb
+                )
+
+        # 4. Cross-player torso/CoM personal-space repulsion (>= 2.15 grid units)
+        for pid_a, ls_a, rs_a, links in body_links:
+            lax, lay = seg_pos[(pid_a, "L")][ls_a]
+            rax, ray = seg_pos[(pid_a, "R")][rs_a]
+            com_ax, com_ay = (lax + rax) * 0.5, (lay + ray) * 0.5
+            for pid_b, ls_b, rs_b in links:
+                lbx, lby = seg_pos[(pid_b, "L")][ls_b]
+                rbx, rby = seg_pos[(pid_b, "R")][rs_b]
+                com_bx, com_by = (lbx + rbx) * 0.5, (lby + rby) * 0.5
+                dx, dy = com_ax - com_bx, com_ay - com_by
+                dist = math.hypot(dx, dy)
+                if dist < min_body_sep:
+                    if dist > 1e-4:
+                        ux, uy = dx / dist, dy / dist
+                    else:
+                        sgn = -1.0 if pid_rank[pid_a] < pid_rank[pid_b] else 1.0
+                        ux, uy = sgn, 0.0
+                    push = min(0.22, (min_body_sep - dist) * 0.25)
+                    l_pan = segs[(pid_a, "L")][ls_a][4]
+                    r_pan = segs[(pid_a, "R")][rs_a][4]
+                    if len(l_pan) == 1:
+                        px, py = PANEL_COORDS[l_pan[0]]
+                        seg_pos[(pid_a, "L")][ls_a] = _project_to_panel_minkowski(
+                            lax + push * ux, lay + push * uy, px, py, segs[(pid_a, "L")][ls_a][5]
+                        )
+                    if len(r_pan) == 1:
+                        px, py = PANEL_COORDS[r_pan[0]]
+                        seg_pos[(pid_a, "R")][rs_a] = _project_to_panel_minkowski(
+                            rax + push * ux, ray + push * uy, px, py, segs[(pid_a, "R")][rs_a][5]
+                        )
+
+    # Write final spaced positions & geometry-derived T/H/F labels back onto all plans
+    for pid in pids:
+        for i, st in enumerate(plans[pid].steps):
+            rad = math.radians(st.facing_deg)
+            fx, fy = math.sin(rad), math.cos(rad)
+            for side in ("L", "R"):
+                panels = st.left_panels if side == "L" else st.right_panels
+                sx, sy = seg_pos[(pid, side)][step_to_seg[(pid, side)][i]]
+                pos_out = [round(sx, 3), round(sy, 3)]
+                if len(panels) >= 2:
+                    part = "bracket"
+                elif len(panels) == 1:
+                    px, py = PANEL_COORDS[panels[0]]
+                    proj = (px - sx) * fx + (py - sy) * fy
+                    if proj > 0.14:
+                        part = "toe"
+                    elif proj < -0.14:
+                        part = "heel"
+                    else:
+                        part = "full"
+                else:
+                    part = "full"
+
+                if side == "L":
+                    st.left_pos = pos_out
+                    st.left_part = part  # type: ignore[assignment]
+                else:
+                    st.right_pos = pos_out
+                    st.right_part = part  # type: ignore[assignment]
+                for asn in st.assignments.values():
+                    if asn.foot == side and len(panels) == 1:
+                        asn.part = part  # type: ignore[assignment]
