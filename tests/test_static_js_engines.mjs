@@ -899,3 +899,16 @@ test("JS vision pipeline: CO-OPx3 hintless detection and per-player color separa
   }
 });
 
+test("JS footing solver: 15-degree torso facing grid uses intermediate angles", () => {
+  const plan = solveFooting(
+    makeChart([[4, 0.85], [0, 1.0], [1, 1.15], [3, 1.30], [4, 1.45], [0, 1.60]], "single"),
+    { preset: "standard" }
+  );
+  assert.equal(plan.summary.unresolved_count, 0);
+  assert.ok(plan.steps.every((s) => Math.abs(s.facing_deg) % 15 === 0));
+  assert.ok(
+    plan.steps.some((s) => Math.abs(s.facing_deg) % 45 !== 0),
+    `facings=${JSON.stringify(plan.steps.map((s) => s.facing_deg))}`
+  );
+});
+

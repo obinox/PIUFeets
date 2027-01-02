@@ -11,7 +11,10 @@ export const PANEL_COORDS = {
   9: [5.0, 0.0], // P2 DR (↘)
 };
 
-export const FACINGS = [0, 45, 90, 135, 180, -135, -90, -45];
+export const FACINGS = [
+  0, 15, 30, 45, 60, 75, 90, 105, 120, 135, 150, 165,
+  180, -165, -150, -135, -120, -105, -90, -75, -60, -45, -30, -15,
+];
 export const MAX_BRACKET_DIST = 1.45;
 export const MAX_FOOT_SPAN = 5.45;
 

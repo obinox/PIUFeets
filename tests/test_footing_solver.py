@@ -292,3 +292,16 @@ def test_hold_tail_chord_keeps_holding_foot_planted_and_brackets_with_free_foot(
     assert last.right_panels == [5], f"last={last}"
     assert last.left_panels == [2, 4], f"last={last}"
     assert "BRACKET" in last.tags
+
+
+def test_15_degree_torso_facing_grid_uses_intermediate_angles() -> None:
+    chart = _make_chart(
+        [(4, 0.85), (0, 1.0), (1, 1.15), (3, 1.30), (4, 1.45), (0, 1.60)],
+        "single",
+    )
+    plan = solve_footing(chart, StyleConfig(preset="standard"))
+    assert plan.summary.unresolved_count == 0
+    assert all(abs(s.facing_deg) % 15 == 0 for s in plan.steps)
+    assert any(abs(s.facing_deg) % 45 != 0 for s in plan.steps), (
+        f"facings={[s.facing_deg for s in plan.steps]}"
+    )

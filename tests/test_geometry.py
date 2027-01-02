@@ -3,6 +3,7 @@ import math
 import pytest
 
 from piufeets.footing.geometry import (
+    FACINGS,
     PANEL_COORDS,
     classify_bracket_toe_heel,
     is_valid_bracket,
@@ -74,3 +75,15 @@ def test_shortest_angle_diff_wraps_for_spins() -> None:
     assert shortest_angle_diff(90, 180) == 90.0
     assert shortest_angle_diff(180, -90) == 90.0
     assert shortest_angle_diff(-90, 0) == 90.0
+    assert shortest_angle_diff(165, -165) == 30.0
+    assert shortest_angle_diff(-15, 15) == 30.0
+
+
+def test_facings_15_degree_grid() -> None:
+    assert len(FACINGS) == 24
+    assert len(set(FACINGS)) == 24
+    for f in FACINGS:
+        assert -180 < f <= 180
+        assert f % 15 == 0
+    for expected in (0, 15, -15, 90, -90, 180):
+        assert expected in FACINGS

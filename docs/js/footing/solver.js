@@ -213,9 +213,9 @@ function poseCost(leftPanels, rightPanels, facing, nRequired, weights, mode) {
       cost += (lateral < 0.5 ? 0.28 : 0.14) * Math.abs(frontBack) * weights.front_back_cross;
     } else {
       const hipDeg = (Math.atan2(Math.abs(frontBack), Math.max(lateral, 1e-6)) * 180) / Math.PI;
-      if (hipDeg > 20.0) {
-        const k = (hipDeg - 20.0) / 22.0;
-        const hipScale = Math.abs(facing) === 90 ? 0.95 : 1.9;
+      if (hipDeg > 16.0) {
+        const k = (hipDeg - 16.0) / 20.0;
+        const hipScale = Math.abs(facing) >= 75 && Math.abs(facing) <= 105 ? 0.95 : 1.9;
         cost += k * k * hipScale * weights.front_back_cross;
       } else {
         cost += (hipDeg / 45.0) * 0.2 * weights.front_back_cross;
@@ -224,10 +224,14 @@ function poseCost(leftPanels, rightPanels, facing, nRequired, weights, mode) {
   }
 
   const absF = Math.abs(facing);
-  if (absF === 45) cost += 0.35 * weights.twist;
-  else if (absF === 90) cost += 1.0 * weights.twist;
-  else if (absF === 135) cost += 0.85 * weights.back_twist;
-  else if (absF === 180) cost += 1.0 * weights.back_twist;
+  if (absF <= 45) cost += (absF / 45.0) * 0.35 * weights.twist;
+  else if (absF <= 90) cost += (0.35 + ((absF - 45.0) / 45.0) * 0.65) * weights.twist;
+  else if (absF <= 135) {
+    const tB = (absF - 90.0) / 45.0;
+    cost += (1.0 - tB) * (1.0 * weights.twist) + tB * (0.85 * weights.back_twist);
+  } else {
+    cost += (0.85 + ((absF - 135.0) / 45.0) * 0.15) * weights.back_twist;
+  }
 
   let nBrackets = 0;
   if (leftPanels.length === 2) {
@@ -447,9 +451,20 @@ export function solveFooting(chart, style = null, overrides = null) {
     let cached = poseCache.get(key);
     if (cached) return cached;
     cached = [];
+    let zeroItem = null;
     for (const f of FACINGS) {
       const pc = poseCost(lPan, rPan, f, nReq, weights, chart.mode);
-      if (pc !== null) cached.push([f, pc]);
+      if (pc !== null) {
+        const item = [f, pc];
+        cached.push(item);
+        if (f === 0) zeroItem = item;
+      }
+    }
+    if (cached.length > 3) {
+      cached.sort((a, b) => a[1] - b[1]);
+      const top = cached.slice(0, 3);
+      if (zeroItem && !top.some((it) => it[0] === 0)) top[top.length - 1] = zeroItem;
+      cached = top;
     }
     poseCache.set(key, cached);
     return cached;
@@ -593,7 +608,7 @@ export function solveFooting(chart, style = null, overrides = null) {
               if (hasHoldStep) {
                 if (Math.abs(facing) >= 135) {
                   holdBackPen = 5.5;
-                } else if (Math.abs(facing) === 90) {
+                } else if (Math.abs(facing) >= 75 && Math.abs(facing) <= 120) {
                   const lpC = footCentroid(lPan);
                   const rpC = footCentroid(rPan);
                   if (rpC[0] - lpC[0] < -0.25) holdBackPen = 4.2 * weights.twist;
@@ -762,10 +777,10 @@ export function solveFooting(chart, style = null, overrides = null) {
       }
     }
 
-    if (Math.abs(st.facing) === 180) {
+    if (Math.abs(st.facing) >= 165) {
       tags.push("BACK_180");
       summary.back_180_count++;
-    } else if (Math.abs(st.facing) === 90 || Math.abs(st.facing) === 135) {
+    } else if (Math.abs(st.facing) >= 75 && Math.abs(st.facing) < 165) {
       tags.push("TWIST");
       summary.twist_count++;
     }

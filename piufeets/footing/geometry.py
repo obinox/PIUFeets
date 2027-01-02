@@ -35,8 +35,11 @@ PANEL_LABELS: dict[int, str] = {
     9: "↘",
 }
 
-# 8-way discrete torso facing angles in degrees (clockwise from forward +y).
-FACINGS: tuple[int, ...] = (0, 45, 90, 135, 180, -135, -90, -45)
+# 24-way discrete torso facing angles in 15° steps (clockwise from forward +y).
+FACINGS: tuple[int, ...] = (
+    0, 15, 30, 45, 60, 75, 90, 105, 120, 135, 150, 165,
+    180, -165, -150, -135, -120, -105, -90, -75, -60, -45, -30, -15,
+)
 
 # Max Euclidean grid distance for 1 foot to bracket 2 panels:
 # - corner-to-center = sqrt(2) ~= 1.414

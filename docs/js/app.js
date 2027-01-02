@@ -1299,7 +1299,7 @@ function updateStepTagsUI(entries, tNow) {
     } else {
       const f = step.facing_deg;
       const dirLabel =
-        f === 0 ? "정면" : f === 180 ? "뒤돌기" : f > 0 ? "우측 틀기" : "좌측 틀기";
+        f === 0 ? "정면" : Math.abs(f) >= 165 ? "뒤돌기" : f > 0 ? "우측 틀기" : "좌측 틀기";
       els.facingReadout.textContent = `${f >= 0 ? "+" : ""}${f}° · ${dirLabel}`;
     }
   }

@@ -252,22 +252,23 @@ def _pose_cost(
             # so the solver reports realistic 90°/180° twists instead of pretending 0°/45°.
             hip_angle_rad = math.atan2(abs(front_back), max(lateral, 1e-6))
             hip_deg = math.degrees(hip_angle_rad)
-            if hip_deg > 20.0:
-                hip_scale = 0.95 if abs(facing) == 90 else 1.9
-                cost += ((hip_deg - 20.0) / 22.0) ** 2 * hip_scale * weights.front_back_cross
+            if hip_deg > 16.0:
+                hip_scale = 0.95 if 75 <= abs(facing) <= 105 else 1.9
+                cost += ((hip_deg - 16.0) / 20.0) ** 2 * hip_scale * weights.front_back_cross
             else:
                 cost += (hip_deg / 45.0) * 0.20 * weights.front_back_cross
 
-    # Torso facing twist cost
+    # Torso facing twist cost (piecewise-linear across 15° steps, continuous at 0/45/90/135/180)
     abs_f = abs(facing)
-    if abs_f == 45:
-        cost += 0.35 * weights.twist
-    elif abs_f == 90:
-        cost += 1.00 * weights.twist
-    elif abs_f == 135:
-        cost += 0.85 * weights.back_twist
-    elif abs_f == 180:
-        cost += 1.00 * weights.back_twist
+    if abs_f <= 45:
+        cost += (abs_f / 45.0) * 0.35 * weights.twist
+    elif abs_f <= 90:
+        cost += (0.35 + ((abs_f - 45.0) / 45.0) * 0.65) * weights.twist
+    elif abs_f <= 135:
+        t_b = (abs_f - 90.0) / 45.0
+        cost += (1.0 - t_b) * (1.00 * weights.twist) + t_b * (0.85 * weights.back_twist)
+    else:
+        cost += (0.85 + ((abs_f - 135.0) / 45.0) * 0.15) * weights.back_twist
 
     # Bracket toe/heel alignment + optional bracket preference
     n_brackets = (1 if len(left_panels) == 2 else 0) + (1 if len(right_panels) == 2 else 0)
@@ -543,7 +544,7 @@ def solve_footing(
         return FootingPlan(playfield_id=chart.playfield_id, style=resolved_style)
 
     beam_width = 96 if chart.mode == "single" else 100
-    # Pre-cache pose_cost by (l_pan, r_pan, n_req) -> list[(facing, cost)] for 6x faster DP
+    # Pre-cache pose_cost by (l_pan, r_pan, n_req) -> top-3 valid facings (always keeping 0°)
     pose_cache: dict[tuple[tuple[int, ...], tuple[int, ...], int], list[tuple[int, float]]] = {}
 
     def _valid_facings_for(
@@ -554,10 +555,20 @@ def solve_footing(
         if cached is not None:
             return cached
         res: list[tuple[int, float]] = []
+        zero_item: tuple[int, float] | None = None
         for f in FACINGS:
             pc = _pose_cost(l_pan, r_pan, f, n_req, weights, chart.mode)
             if pc is not None:
-                res.append((f, pc))
+                item = (f, pc)
+                res.append(item)
+                if f == 0:
+                    zero_item = item
+        if len(res) > 3:
+            res.sort(key=lambda it: it[1])
+            top = res[:3]
+            if zero_item is not None and all(f != 0 for f, _ in top):
+                top[-1] = zero_item
+            res = top
         pose_cache[key] = res
         return res
 
@@ -661,7 +672,7 @@ def solve_footing(
                             if has_hold_step:
                                 if abs(facing) >= 135:
                                     hold_back_pen = 5.5
-                                elif abs(facing) == 90:
+                                elif 75 <= abs(facing) <= 120:
                                     lp_c = foot_centroid(l_pan)
                                     rp_c = foot_centroid(r_pan)
                                     if (rp_c[0] - lp_c[0]) < -0.25:
@@ -806,10 +817,10 @@ def solve_footing(
                 tags.append("DOUBLE_STEP")
                 summary.double_step_count += 1
 
-        if abs(st.facing) == 180:
+        if abs(st.facing) >= 165:
             tags.append("BACK_180")
             summary.back_180_count += 1
-        elif abs(st.facing) in (90, 135):
+        elif 75 <= abs(st.facing) < 165:
             tags.append("TWIST")
             summary.twist_count += 1
 

@@ -53,14 +53,12 @@ function vecToPiuDeg(dx, dy) {
 }
 
 /**
- * Compute natural anatomical foot angle offset (degrees relative to torso facing_deg).
- * Each foot rotates independently within realistic ankle/hip bounds:
- *   - Brackets follow the exact heel -> toe panel axis.
- *   - Single-panel toe/heel contacts angle naturally toward/away from the contacted panel.
- *   - Natural slight outward turnout + stride stance opening.
+ * Compute restrained foot angle offset (degrees relative to torso facing_deg):
+ *   - Brackets follow the exact heel -> toe panel axis so the shoe spans both panels.
+ *   - Single-panel feet quantize cleanly to 15° steps clamped within ±15° (calm & readable).
  */
 function computeFootRelDeg(step, side, pose, comPx, cell) {
-  if (!pose) return side === "L" ? -10 : 10;
+  if (!pose) return 0;
   const facing = step.facing_deg || 0;
   if (pose.isBracket && Math.hypot(pose.tx - pose.hx, pose.ty - pose.hy) > 1) {
     const bracketDeg = vecToPiuDeg(pose.tx - pose.hx, pose.ty - pose.hy);
@@ -68,36 +66,31 @@ function computeFootRelDeg(step, side, pose, comPx, cell) {
   }
 
   const sideSign = side === "L" ? -1 : 1;
-  const minRel = side === "L" ? -42 : -22;
-  const maxRel = side === "L" ? 22 : 42;
-  let rel = sideSign * 10; // natural outward turnout
+  let rawRel = 0;
 
   if (comPx && cell > 0) {
     const fRad = (facing * Math.PI) / 180;
     const dx = pose.cx - comPx.x;
     const dy = pose.cy - comPx.y;
     const lat = (dx * Math.cos(fRad) + dy * Math.sin(fRad)) / cell;
-    const fwd = (dx * Math.sin(fRad) - dy * Math.cos(fRad)) / cell;
-    rel += sideSign * clamp((lat * sideSign - 0.35) * 7.5, -8, 12);
-    if (fwd < -0.35) rel += sideSign * clamp((-fwd - 0.35) * 6.0, 0, 7);
+    rawRel += sideSign * clamp((lat * sideSign - 0.55) * 14.0, 0, 15);
   }
 
-  // Toe / heel contact-driven alignment when minimum-movement places shoe off panel center
   if (pose.part === "toe" || pose.part === "heel") {
     const vx = pose.tx - pose.cx;
     const vy = pose.ty - pose.cy;
     const dist = Math.hypot(vx, vy);
-    if (dist > 2.0) {
+    if (dist > Math.max(2.0, cell * 0.14)) {
       const dirX = pose.part === "toe" ? vx : -vx;
       const dirY = pose.part === "toe" ? vy : -vy;
       const contactDeg = vecToPiuDeg(dirX, dirY);
-      const contactRel = clamp(shortestAngleDiffDeg(facing, contactDeg), minRel, maxRel);
-      const w = clamp01((dist - 2.0) / Math.max(6, cell * 0.22)) * 0.78;
-      rel = lerp(rel, contactRel, w);
+      const w = clamp01((dist - cell * 0.14) / Math.max(6, cell * 0.20));
+      rawRel += clamp(shortestAngleDiffDeg(facing, contactDeg), -15, 15) * 0.45 * w;
     }
   }
 
-  return clamp(rel, minRel, maxRel);
+  const q = Math.round(rawRel / 15) * 15;
+  return clamp(q, -15, 15);
 }
 
 export function findActiveStepIndex(steps, tNow) {
