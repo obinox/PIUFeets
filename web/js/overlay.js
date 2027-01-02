@@ -117,17 +117,30 @@ export class OverlayRenderer {
       ctx.restore();
     }
 
-    const isCoopMulti =
-      activePlayfields.length >= 2 &&
-      (state.layout.layout_type === "coop_2" ||
-        state.layout.layout_type === "coop_3" ||
-        activePlayfields.every((pf) => pf.color_channel));
+    const isCoopLayout =
+      state.layout.layout_type === "coop_2" ||
+      state.layout.layout_type === "coop_3";
+    const coopDimMode =
+      isCoopLayout &&
+      state.activeView !== "both" &&
+      Boolean(state.dimOtherCoop);
+    const renderPlayfields = coopDimMode
+      ? [
+          ...state.layout.playfields.filter((pf) => pf.id !== state.activeView),
+          ...state.layout.playfields.filter((pf) => pf.id === state.activeView),
+        ]
+      : activePlayfields;
 
-    for (let i = 0; i < activePlayfields.length; i++) {
-      const pf = activePlayfields[i];
+    const isCoopMulti =
+      renderPlayfields.length >= 2 &&
+      (isCoopLayout || renderPlayfields.every((pf) => pf.color_channel));
+
+    for (let i = 0; i < renderPlayfields.length; i++) {
+      const pf = renderPlayfields[i];
       const chart = state.charts[pf.id];
       const footing = state.footings[pf.id];
       if (!chart || !footing) continue;
+      const isDimmed = coopDimMode && pf.id !== state.activeView;
       const playerColor =
         isCoopMulti || (pf.color_channel && state.layout.layout_type.startsWith("coop_"))
           ? PLAYER_OVERLAY_COLORS[pf.color_channel] || null
@@ -135,6 +148,8 @@ export class OverlayRenderer {
       this._renderPlayfieldOverlay(rect, pf, chart, footing, state.overrides[pf.id] || {}, tNow, {
         playerColor,
         drawReceptorLine: !isCoopMulti || i === 0,
+        opacityScale: isDimmed ? 0.24 : 1.0,
+        interactive: !isDimmed,
       });
     }
   }
@@ -142,6 +157,8 @@ export class OverlayRenderer {
   _renderPlayfieldOverlay(rect, pf, chart, footing, overrides, tNow, options = {}) {
     const playerColor = options.playerColor || null;
     const drawReceptorLine = options.drawReceptorLine !== false;
+    const opacityScale = options.opacityScale ?? 1.0;
+    const interactive = options.interactive !== false;
     const ctx = this.ctx;
     const recY = rect.y + pf.receptor_y * rect.h;
     const lanePxW = pf.lane_width * rect.w;
@@ -185,6 +202,7 @@ export class OverlayRenderer {
       const x1 = rect.x + pf.lane_x[br.panels[0]] * rect.w;
       const x2 = rect.x + pf.lane_x[br.panels[1]] * rect.w;
       ctx.save();
+      ctx.globalAlpha = opacityScale;
       ctx.strokeStyle = (playerColor || FOOT_COLORS[br.foot]).stroke;
       ctx.lineWidth = 2.5;
       ctx.setLineDash([4, 3]);
@@ -217,8 +235,11 @@ export class OverlayRenderer {
         const yBotPx = rect.y + Math.min(0.98, yTailNorm) * rect.h;
         if (yBotPx > yTopPx && yTailNorm >= pf.receptor_y - 0.02 && yHeadNorm <= 0.98) {
           const barW = Math.max(4, badgeR * 0.42);
+          ctx.save();
+          ctx.globalAlpha = opacityScale;
           ctx.fillStyle = col.hold;
           ctx.fillRect(xPx - barW * 0.5, yTopPx, barW, yBotPx - yTopPx);
+          ctx.restore();
         }
       }
 
@@ -227,7 +248,7 @@ export class OverlayRenderer {
       const alpha = yHeadNorm < pf.receptor_y ? Math.max(0.15, 1 - (pf.receptor_y - yHeadNorm) / 0.05) : 1.0;
 
       ctx.save();
-      ctx.globalAlpha = alpha;
+      ctx.globalAlpha = alpha * opacityScale;
 
       // Badge disc
       ctx.beginPath();
@@ -266,14 +287,16 @@ export class OverlayRenderer {
       }
       ctx.restore();
 
-      this.hitTargets.push({
-        pfId: pf.id,
-        note,
-        foot,
-        x: xPx,
-        y: yPx,
-        r: badgeR + 4,
-      });
+      if (interactive) {
+        this.hitTargets.push({
+          pfId: pf.id,
+          note,
+          foot,
+          x: xPx,
+          y: yPx,
+          r: badgeR + 4,
+        });
+      }
     }
   }
 

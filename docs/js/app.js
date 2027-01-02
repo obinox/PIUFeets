@@ -57,6 +57,8 @@ const els = {
   optHeelToe: $("opt-heel-toe"),
   optTrail: $("opt-trail"),
   optCom: $("opt-com"),
+  optCoopDimWrap: $("opt-coop-dim-wrap"),
+  optCoopDim: $("opt-coop-dim"),
   wTwist: $("w-twist"),
   wSpin: $("w-spin"),
   wDouble: $("w-double"),
@@ -160,6 +162,7 @@ const state = {
   style: { preset: "standard", weights: { ...PRESET_WEIGHTS.standard }, heel_toe: true },
   showTrail: true,
   showCom: true,
+  dimOtherCoop: true,
   syncOffsetMs: 0,
   loopA: null,
   loopB: null,
@@ -320,6 +323,13 @@ function enablePlaybackControls(enabled) {
 
 function buildPlayfieldSwitcher() {
   els.pfSwitcher.innerHTML = "";
+  const isCoop = Boolean(
+    state.layout &&
+      (state.layout.layout_type === "coop_2" || state.layout.layout_type === "coop_3")
+  );
+  if (els.optCoopDimWrap) {
+    els.optCoopDimWrap.classList.toggle("hidden", !isCoop);
+  }
   if (!state.layout || state.layout.playfields.length === 0) {
     els.pfSwitcher.classList.add("hidden");
     return;
@@ -1085,6 +1095,12 @@ els.optCom.addEventListener("change", () => {
   state.showCom = Boolean(els.optCom.checked);
 });
 
+if (els.optCoopDim) {
+  els.optCoopDim.addEventListener("change", () => {
+    state.dimOtherCoop = Boolean(els.optCoopDim.checked);
+  });
+}
+
 for (const [input, out, key, digits] of [
   [els.wTwist, els.valTwist, "twist", 1],
   [els.wSpin, els.valSpin, "spin_bonus", 2],
@@ -1363,11 +1379,17 @@ function tick() {
     overlay.render(state, tNow);
 
     const visiblePfs = state.getVisiblePlayfields();
-    const minimapEntries = visiblePfs.map((pf) => ({
+    const isCoop =
+      state.layout &&
+      (state.layout.layout_type === "coop_2" || state.layout.layout_type === "coop_3");
+    const coopDimMode = isCoop && state.activeView !== "both" && state.dimOtherCoop;
+    const minimapPfs = coopDimMode ? state.layout.playfields : visiblePfs;
+    const minimapEntries = minimapPfs.map((pf) => ({
       label: pf.label || pf.id.toUpperCase(),
       mode: pf.mode,
       footing: state.footings[pf.id],
       colorChannel: pf.color_channel || null,
+      dimmed: coopDimMode && pf.id !== state.activeView,
     }));
     minimap.renderPlayfields(minimapEntries, tNow, { showTrail: state.showTrail, showCom: state.showCom });
 

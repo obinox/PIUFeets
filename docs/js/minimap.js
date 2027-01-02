@@ -473,7 +473,7 @@ export class MinimapRenderer {
         e.footing && e.footing.steps
           ? sampleContinuousPose(e.footing.steps, tNow, panelCenter, gridToPx, cell)
           : null;
-      return { entry: e, channel, style: pStyle, sample };
+      return { entry: e, channel, style: pStyle, sample, dimmed: Boolean(e.dimmed) };
     });
 
     // Stage frame
@@ -491,20 +491,55 @@ export class MinimapRenderer {
       const px = ox + g.x * cell;
       const py = oy + (2 - g.y) * cell;
       const pressers = playerSamples.filter((ps) => ps.sample && ps.sample.pressedNow.has(p));
+      const focusedPressers = pressers.filter((ps) => !ps.dimmed);
+      const dimmedPressers = pressers.filter((ps) => ps.dimmed);
 
-      ctx.fillStyle = pressers.length ? pressers[pressers.length - 1].style.panelTint : "#161619";
-      ctx.fillRect(px + 2, py + 2, cell - 4, cell - 4);
-      ctx.strokeStyle = pressers.length ? pressers[pressers.length - 1].style.stroke : "#2e2e35";
-      ctx.lineWidth = pressers.length ? 1.6 : 1;
-      ctx.strokeRect(px + 2, py + 2, cell - 4, cell - 4);
+      let symColor = "#4a4a54";
+      if (focusedPressers.length > 0) {
+        ctx.fillStyle = focusedPressers[focusedPressers.length - 1].style.panelTint;
+        ctx.fillRect(px + 2, py + 2, cell - 4, cell - 4);
+        ctx.strokeStyle = focusedPressers[focusedPressers.length - 1].style.stroke;
+        ctx.lineWidth = 1.6;
+        ctx.strokeRect(px + 2, py + 2, cell - 4, cell - 4);
 
-      if (pressers.length >= 2) {
-        ctx.strokeStyle = pressers[0].style.stroke;
-        ctx.lineWidth = 1.2;
-        ctx.strokeRect(px + 4.5, py + 4.5, cell - 9, cell - 9);
+        if (focusedPressers.length >= 2) {
+          ctx.strokeStyle = focusedPressers[0].style.stroke;
+          ctx.lineWidth = 1.2;
+          ctx.strokeRect(px + 4.5, py + 4.5, cell - 9, cell - 9);
+        } else if (dimmedPressers.length > 0) {
+          ctx.save();
+          ctx.globalAlpha = 0.35;
+          ctx.strokeStyle = dimmedPressers[0].style.stroke;
+          ctx.lineWidth = 1.2;
+          ctx.strokeRect(px + 4.5, py + 4.5, cell - 9, cell - 9);
+          ctx.restore();
+        }
+        symColor = "#e6e6e8";
+      } else if (dimmedPressers.length > 0) {
+        ctx.fillStyle = "#161619";
+        ctx.fillRect(px + 2, py + 2, cell - 4, cell - 4);
+        ctx.strokeStyle = "#2e2e35";
+        ctx.lineWidth = 1;
+        ctx.strokeRect(px + 2, py + 2, cell - 4, cell - 4);
+
+        ctx.save();
+        ctx.globalAlpha = 0.28;
+        ctx.fillStyle = dimmedPressers[dimmedPressers.length - 1].style.panelTint;
+        ctx.fillRect(px + 2, py + 2, cell - 4, cell - 4);
+        ctx.strokeStyle = dimmedPressers[dimmedPressers.length - 1].style.stroke;
+        ctx.lineWidth = 1.4;
+        ctx.strokeRect(px + 2, py + 2, cell - 4, cell - 4);
+        ctx.restore();
+        symColor = "#767680";
+      } else {
+        ctx.fillStyle = "#161619";
+        ctx.fillRect(px + 2, py + 2, cell - 4, cell - 4);
+        ctx.strokeStyle = "#2e2e35";
+        ctx.lineWidth = 1;
+        ctx.strokeRect(px + 2, py + 2, cell - 4, cell - 4);
       }
 
-      ctx.fillStyle = pressers.length ? "#e6e6e8" : "#4a4a54";
+      ctx.fillStyle = symColor;
       ctx.font = `600 ${Math.max(9, Math.round(cell * 0.27))}px "JetBrains Mono", monospace`;
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
@@ -515,7 +550,7 @@ export class MinimapRenderer {
     const segW = box.w / Math.max(1, playerSamples.length);
     const cyHead = box.y + 15;
     for (let i = 0; i < playerSamples.length; i++) {
-      const { entry, style, sample } = playerSamples[i];
+      const { entry, style, sample, dimmed } = playerSamples[i];
       const sx = box.x + segW * i + segW * 0.5;
       const facingDeg = sample ? sample.facingDeg : 0;
       const yawDeg = sample ? sample.yawDeg : 0;
@@ -523,6 +558,7 @@ export class MinimapRenderer {
       const r = 6.5;
       const circleX = sx - 24;
       ctx.save();
+      if (dimmed) ctx.globalAlpha = 0.28;
       ctx.strokeStyle = style.stroke;
       ctx.lineWidth = 1.3;
       ctx.beginPath();
@@ -542,20 +578,30 @@ export class MinimapRenderer {
       ctx.restore();
     }
 
-    // Trails first so feet/CoM stay legible on top
-    for (const { style, sample } of playerSamples) {
+    const orderedSamples = [
+      ...playerSamples.filter((ps) => ps.dimmed),
+      ...playerSamples.filter((ps) => !ps.dimmed),
+    ];
+
+    // Trails first so feet/CoM stay legible on top (dimmed teammates underneath)
+    for (const { style, sample, dimmed } of orderedSamples) {
       if (!sample) continue;
+      ctx.save();
+      if (dimmed) ctx.globalAlpha = 0.22;
       if (showTrail) {
         this._drawMinMovementTrail(ctx, sample.L, style.stroke);
         this._drawMinMovementTrail(ctx, sample.R, style.stroke);
       }
       this._drawTravelTrail(ctx, sample.L, style.stroke);
       this._drawTravelTrail(ctx, sample.R, style.stroke);
+      ctx.restore();
     }
 
     // Player feet & CoM + facing arrow all sharing that player's color
-    for (const { style, sample } of playerSamples) {
+    for (const { style, sample, dimmed } of orderedSamples) {
       if (!sample) continue;
+      ctx.save();
+      if (dimmed) ctx.globalAlpha = 0.26;
       this._drawContinuousFoot(ctx, "L", sample.L, sample.L.footYawDeg, cell, style);
       this._drawContinuousFoot(ctx, "R", sample.R, sample.R.footYawDeg, cell, style);
       if (showCom) {
@@ -572,6 +618,7 @@ export class MinimapRenderer {
           style.stroke
         );
       }
+      ctx.restore();
     }
   }
 
@@ -684,13 +731,14 @@ export class MinimapRenderer {
     if (!footSample) return;
     const pts = footSample.trail || [];
     ctx.save();
+    const baseAlpha = ctx.globalAlpha;
     if (pts.length >= 2) {
       for (let i = 1; i < pts.length; i++) {
         const a = pts[i - 1];
         const b = pts[i];
         const frac = i / (pts.length - 1);
         ctx.strokeStyle = color;
-        ctx.globalAlpha = 0.14 + 0.34 * frac;
+        ctx.globalAlpha = (0.14 + 0.34 * frac) * baseAlpha;
         ctx.lineWidth = 1.6;
         ctx.setLineDash([]);
         ctx.beginPath();
@@ -699,7 +747,7 @@ export class MinimapRenderer {
         ctx.stroke();
 
         ctx.fillStyle = color;
-        ctx.globalAlpha = 0.18 + 0.32 * frac;
+        ctx.globalAlpha = (0.18 + 0.32 * frac) * baseAlpha;
         ctx.beginPath();
         ctx.arc(a.x, a.y, 2.2, 0, Math.PI * 2);
         ctx.fill();
@@ -711,7 +759,7 @@ export class MinimapRenderer {
       const dy = footSample.toPose.cy - footSample.pose.cy;
       if (Math.hypot(dx, dy) > 3) {
         ctx.strokeStyle = color;
-        ctx.globalAlpha = 0.24;
+        ctx.globalAlpha = 0.24 * baseAlpha;
         ctx.lineWidth = 1.2;
         ctx.setLineDash([2, 3]);
         ctx.beginPath();
@@ -729,8 +777,9 @@ export class MinimapRenderer {
     }
     const { fromPose, pose } = footSample;
     ctx.save();
+    const baseAlpha = ctx.globalAlpha;
     ctx.strokeStyle = color;
-    ctx.globalAlpha = 0.55;
+    ctx.globalAlpha = 0.55 * baseAlpha;
     ctx.lineWidth = 2;
     ctx.setLineDash([3, 3]);
     ctx.beginPath();
@@ -790,11 +839,12 @@ export class MinimapRenderer {
           : "#e6e6e8");
 
     ctx.save();
+    const baseAlpha = ctx.globalAlpha;
 
     // Subtle hip-line connector between left & right foot anchors
     if (lPose && rPose) {
       ctx.strokeStyle = accentOverride || "rgba(230, 230, 232, 0.18)";
-      if (accentOverride) ctx.globalAlpha = 0.28;
+      if (accentOverride) ctx.globalAlpha = 0.28 * baseAlpha;
       ctx.lineWidth = 1.2;
       ctx.setLineDash([2, 3]);
       ctx.beginPath();
@@ -802,7 +852,7 @@ export class MinimapRenderer {
       ctx.lineTo(rPose.cx, rPose.cy);
       ctx.stroke();
       ctx.setLineDash([]);
-      ctx.globalAlpha = 1.0;
+      ctx.globalAlpha = baseAlpha;
     }
 
     // Torso facing direction arrow originating at Center of Mass
@@ -885,16 +935,17 @@ export class MinimapRenderer {
     const liftScale = moveU > 0 ? 1.0 + 0.16 * Math.sin(Math.PI * moveU) : 1.0;
 
     ctx.save();
+    const baseAlpha = ctx.globalAlpha;
 
     // Landing impact ring
     if (landingPulse > 0.05) {
       ctx.beginPath();
       ctx.arc(pose.cx, pose.cy, cell * (0.28 + (1 - landingPulse) * 0.18), 0, Math.PI * 2);
       ctx.strokeStyle = st.stroke;
-      ctx.globalAlpha = landingPulse * 0.6;
+      ctx.globalAlpha = landingPulse * 0.6 * baseAlpha;
       ctx.lineWidth = 1.5;
       ctx.stroke();
-      ctx.globalAlpha = 1.0;
+      ctx.globalAlpha = baseAlpha;
     }
 
     const spanDist = Math.hypot(pose.tx - pose.hx, pose.ty - pose.hy);
@@ -906,13 +957,13 @@ export class MinimapRenderer {
 
       // Subtle corner-to-corner bridge indicator between the two bracketed panels
       ctx.strokeStyle = st.stroke;
-      ctx.globalAlpha = 0.35;
+      ctx.globalAlpha = 0.35 * baseAlpha;
       ctx.lineWidth = 1.5;
       ctx.beginPath();
       ctx.moveTo(pose.hx, pose.hy);
       ctx.lineTo(pose.tx, pose.ty);
       ctx.stroke();
-      ctx.globalAlpha = 1.0;
+      ctx.globalAlpha = baseAlpha;
 
       ctx.translate(pose.cx, pose.cy);
       ctx.rotate(ang);
@@ -952,6 +1003,7 @@ export class MinimapRenderer {
   }
 
   _footCapsule(ctx, length, width, style, isLifted, part = "full") {
+    const baseAlpha = ctx.globalAlpha;
     const hl = length * 0.5;
     const hw = width * 0.5;
     ctx.beginPath();
@@ -973,19 +1025,19 @@ export class MinimapRenderer {
     if (part === "toe") {
       // Highlight front toe contact pad (+x)
       ctx.fillStyle = style.stroke;
-      ctx.globalAlpha = 0.65;
+      ctx.globalAlpha = 0.65 * baseAlpha;
       ctx.beginPath();
       ctx.ellipse(hl - hw * 0.55, 0, hw * 0.55, hw * 0.72, 0, 0, Math.PI * 2);
       ctx.fill();
-      ctx.globalAlpha = 1.0;
+      ctx.globalAlpha = baseAlpha;
     } else if (part === "heel") {
       // Highlight back heel contact pad (-x)
       ctx.fillStyle = style.stroke;
-      ctx.globalAlpha = 0.65;
+      ctx.globalAlpha = 0.65 * baseAlpha;
       ctx.beginPath();
       ctx.ellipse(-hl + hw * 0.52, 0, hw * 0.48, hw * 0.56, 0, 0, Math.PI * 2);
       ctx.fill();
-      ctx.globalAlpha = 1.0;
+      ctx.globalAlpha = baseAlpha;
     } else {
       // Toe directional dot at front tip (+x)
       ctx.fillStyle = style.stroke;
