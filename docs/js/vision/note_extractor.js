@@ -493,6 +493,10 @@ function extractLaneNotesDirect(rawLane, timestamps, nRaw, stripH, vPerEval, t0,
   const hitSig = new Float32Array(nEval);
   const bodySig = new Float32Array(nEval);
   const wAcc = new Float32Array(nEval);
+  const lowerR = Math.max(skipTop + 6, Math.min(stripH - 10, Math.round(((0.58 - pf.receptor_y) / spanY) * stripH)));
+  const lowerSig = new Float32Array(nEval);
+  const lowerWAcc = new Float32Array(nEval);
+  const lowerHit = new Float32Array(nEval);
 
   // For each actual captured frame f, scatter/accumulate into candidate future hit bins k
   for (let f = 0; f < nRaw; f++) {
@@ -508,9 +512,15 @@ function extractLaneNotesDirect(rawLane, timestamps, nRaw, stripH, vPerEval, t0,
       if (yr >= stripH) break;
       const w = rowWeights[yr];
       if (w <= 0) continue;
+      const cVal = cleanColor[offF + yr];
       hitSig[k] += headMap[offF + yr] * w;
-      bodySig[k] += cleanColor[offF + yr] * w;
+      bodySig[k] += cVal * w;
       wAcc[k] += w;
+      if (yr >= lowerR) {
+        lowerSig[k] += cVal;
+        lowerWAcc[k] += 1;
+        if (cVal >= 0.18) lowerHit[k] += 1;
+      }
     }
   }
 
@@ -541,7 +551,37 @@ function extractLaneNotesDirect(rawLane, timestamps, nRaw, stripH, vPerEval, t0,
   const minHeight = Math.max(0.16, noiseMed + 3.8 * mad);
   const minProm = Math.max(0.08, 2.4 * mad);
   const minDist = Math.max(3, Math.round(EVAL_FPS * 0.065));
-  const peaks = findPeaks1D(hitSmooth, minHeight, minProm, minDist);
+  const rawPeaks = findPeaks1D(hitSmooth, minHeight, minProm, minDist);
+
+  // Reject ghost peaks caused by localized receptor explosion halos or mid-screen PERFECT/COMBO flashes
+  // that lack real upward scroll support in the lower playfield (y_screen >= 0.58).
+  const validLowerMeans = [];
+  const rawHeights = [];
+  for (const pk of rawPeaks) {
+    rawHeights.push(pk.height);
+    if (lowerWAcc[pk.idx] >= 4) {
+      validLowerMeans.push(lowerSig[pk.idx] / lowerWAcc[pk.idx]);
+    }
+  }
+  const hasRef = validLowerMeans.length >= 4;
+  let lanePeakRef = 0;
+  let laneLowerRef = 0;
+  if (hasRef) {
+    rawHeights.sort((a, b) => a - b);
+    validLowerMeans.sort((a, b) => a - b);
+    lanePeakRef = percentileSorted(rawHeights, 0.75);
+    laneLowerRef = percentileSorted(validLowerMeans, 0.75);
+  }
+  const peaks = rawPeaks.filter((pk) => {
+    const lW = lowerWAcc[pk.idx];
+    if (lW >= 4) {
+      const lMean = lowerSig[pk.idx] / lW;
+      const lFrac = lowerHit[pk.idx] / lW;
+      if (lMean < 0.05 || lFrac < 0.08) return false;
+      if (hasRef && pk.height < 0.34 * lanePeakRef && lMean < 0.32 * laneLowerRef) return false;
+    }
+    return true;
+  });
 
   const validBodies = [];
   for (let k = 0; k < nEval; k++) if (wAcc[k] > 1.2) validBodies.push(bodySig[k]);

@@ -912,3 +912,99 @@ test("JS footing solver: 15-degree torso facing grid uses intermediate angles", 
   );
 });
 
+test("JS vision pipeline: rejects ghost notes from receptor halos and mid-screen judgment flashes", () => {
+  const W = 320;
+  const H = 180;
+  const recY = Math.round(H * 0.16);
+  const lw = Math.round(W * 0.057);
+  const arrowR = Math.max(3, Math.round(lw * 0.36));
+  const xs = Array.from({ length: 10 }, (_, k) => Math.round(W * 0.24 + k * lw));
+  const BLUE = [30, 185, 245];
+  const RED = [240, 50, 75];
+
+  const duration = 5.4;
+  const fps = 30.0;
+  const vy = 1.0 * H;
+  const nF = Math.floor(duration * fps) + 1;
+  const timestamps = Array.from({ length: nF }, (_, i) => i / fps);
+  const rgba = new Uint8Array(W * H * 4);
+  const packedFrames = [];
+
+  const fillRect = (x0, y0, x1, y1, rgb) => {
+    const lx0 = Math.max(0, Math.round(x0));
+    const ly0 = Math.max(0, Math.round(y0));
+    const lx1 = Math.min(W - 1, Math.round(x1));
+    const ly1 = Math.min(H - 1, Math.round(y1));
+    for (let y = ly0; y <= ly1; y++) {
+      let p = (y * W + lx0) * 4;
+      for (let x = lx0; x <= lx1; x++, p += 4) {
+        rgba[p] = rgb[0];
+        rgba[p + 1] = rgb[1];
+        rgba[p + 2] = rgb[2];
+        rgba[p + 3] = 255;
+      }
+    }
+  };
+
+  // Real scrolling blue notes on lane 4 + constant red notes on lane 1 so scroll velocity is strong
+  const realBlue = [1.2, 1.9, 3.6, 4.4];
+  const redVel = [1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5];
+
+  for (let f = 0; f < nF; f++) {
+    const t = timestamps[f];
+    rgba.fill(18);
+    for (const cx of xs) {
+      fillRect(cx - arrowR, recY - arrowR, cx + arrowR, recY + arrowR, [185, 185, 195]);
+    }
+    for (const tt of redVel) {
+      const yH = recY + (tt - t) * vy;
+      if (yH >= recY - 4 && yH <= H + arrowR) {
+        fillRect(xs[1] - arrowR, yH - arrowR, xs[1] + arrowR, yH + arrowR, RED);
+      }
+    }
+    for (const tt of realBlue) {
+      const yH = recY + (tt - t) * vy;
+      if (yH >= recY - 4 && yH <= H + arrowR) {
+        fillRect(xs[4] - arrowR, yH - arrowR, xs[4] + arrowR, yH + arrowR, BLUE);
+      }
+    }
+    // Ghost receptor halo (y in [0.18, 0.29]) + mid-screen PERFECT flash (y in [0.36, 0.50]) on lane 4
+    if (t >= 2.45 && t <= 2.75) {
+      fillRect(xs[4] - arrowR, H * 0.18, xs[4] + arrowR, H * 0.29, BLUE);
+    }
+    if (t >= 2.25 && t <= 2.55) {
+      fillRect(xs[4] - arrowR, H * 0.36, xs[4] + arrowR, H * 0.50, BLUE);
+    }
+    packedFrames.push(encodeRgbaToPacked(rgba, W, H));
+  }
+
+  const layout = {
+    layout_type: "coop_2",
+    width: W,
+    height: H,
+    fps,
+    duration_sec: duration,
+    play_start_sec: 0.0,
+    play_end_sec: duration,
+    playfields: [
+      { id: "p1", label: "1P", mode: "double", receptor_y: 0.16, lane_x: xs.map((x) => x / W), lane_width: lw / W, scan_y_top: 0.19, scan_y_bottom: 0.92, confidence: 1, color_channel: "red" },
+      { id: "p2", label: "2P", mode: "double", receptor_y: 0.16, lane_x: xs.map((x) => x / W), lane_width: lw / W, scan_y_top: 0.19, scan_y_bottom: 0.92, confidence: 1, color_channel: "blue" },
+    ],
+  };
+
+  const charts = extractChartsFromPacked({
+    videoId: "ghost_syn",
+    packedFrames,
+    timestamps,
+    width: W,
+    height: H,
+    layout,
+  });
+
+  const lane4 = charts.p2.notes.filter((n) => n.lane === 4);
+  assert.equal(lane4.length, realBlue.length, `ghosts detected: ${JSON.stringify(lane4)}`);
+  for (let i = 0; i < realBlue.length; i++) {
+    assert.ok(Math.abs(lane4[i].time_sec - realBlue[i]) < 0.06, `note=${JSON.stringify(lane4[i])}`);
+  }
+});
+

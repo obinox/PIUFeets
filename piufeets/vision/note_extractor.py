@@ -373,6 +373,10 @@ def _extract_lane_notes(
     # Integrate head_map and clean_color along exact scroll trajectories y(tau) = cum_y[t] - cum_y[tau]
     hit_signal = np.zeros(n_frames, dtype=np.float32)
     body_signal = np.zeros(n_frames, dtype=np.float32)
+    lower_r = max(skip_top + 6, min(strip_h - 10, int(round((0.58 - pf.receptor_y) / span_y * strip_h))))
+    lower_sig = np.zeros(n_frames, dtype=np.float32)
+    lower_w_acc = np.zeros(n_frames, dtype=np.float32)
+    lower_hit = np.zeros(n_frames, dtype=np.float32)
 
     # Vectorized over lags d = t - tau in [1..max_lookback]
     weight_acc = np.zeros(n_frames, dtype=np.float32)
@@ -392,6 +396,13 @@ def _extract_lane_notes(
         hit_signal[ts_v] += head_map[taus_v, yr_v] * w_v
         body_signal[ts_v] += clean_color[taus_v, yr_v] * w_v
         weight_acc[ts_v] += w_v
+        lv = yr_v >= lower_r
+        if np.any(lv):
+            ts_l = ts_v[lv]
+            cc_l = clean_color[taus_v[lv], yr_v[lv]]
+            lower_sig[ts_l] += cc_l
+            lower_w_acc[ts_l] += 1.0
+            lower_hit[ts_l] += (cc_l >= 0.18).astype(np.float32)
 
     valid_t = weight_acc > 1.5
     hit_signal[valid_t] /= weight_acc[valid_t]
@@ -409,12 +420,51 @@ def _extract_lane_notes(
     min_prominence = max(0.10, 2.8 * mad)
     min_dist = max(3, int(round(fps * 0.065)))  # up to ~230 BPM 16ths
 
-    peaks, props = find_peaks(
+    raw_peaks, raw_props = find_peaks(
         hit_smooth,
         height=min_height,
         prominence=min_prominence,
         distance=min_dist,
     )
+
+    # Reject ghost peaks caused by localized receptor explosion halos or mid-screen PERFECT/COMBO flashes
+    # that lack real upward scroll support in the lower playfield (y_screen >= 0.58).
+    valid_lower_means: list[float] = []
+    peak_heights_arr = raw_props["peak_heights"]
+    peak_proms_arr = raw_props["prominences"]
+    for pk in raw_peaks:
+        pk_i = int(pk)
+        if lower_w_acc[pk_i] >= 4.0:
+            valid_lower_means.append(float(lower_sig[pk_i] / lower_w_acc[pk_i]))
+
+    has_ref = len(valid_lower_means) >= 4
+    lane_peak_ref = float(np.percentile(peak_heights_arr, 75)) if has_ref else 0.0
+    lane_lower_ref = float(np.percentile(valid_lower_means, 75)) if has_ref else 0.0
+
+    keep_indices: list[int] = []
+    for i, pk in enumerate(raw_peaks):
+        pk_i = int(pk)
+        lw_val = float(lower_w_acc[pk_i])
+        if lw_val >= 4.0:
+            l_mean = float(lower_sig[pk_i] / lw_val)
+            l_frac = float(lower_hit[pk_i] / lw_val)
+            # Law 1: localized flash with no lower trajectory
+            if l_mean < 0.05 or l_frac < 0.08:
+                continue
+            # Law 2: weak halo/BGA ghost relative to real arrows on this lane
+            if (
+                has_ref
+                and float(peak_heights_arr[i]) < 0.34 * lane_peak_ref
+                and l_mean < 0.32 * lane_lower_ref
+            ):
+                continue
+        keep_indices.append(i)
+
+    peaks = raw_peaks[keep_indices] if keep_indices else np.array([], dtype=raw_peaks.dtype)
+    props = {
+        "peak_heights": peak_heights_arr[keep_indices] if keep_indices else np.array([], dtype=peak_heights_arr.dtype),
+        "prominences": peak_proms_arr[keep_indices] if keep_indices else np.array([], dtype=peak_proms_arr.dtype),
+    }
 
     # Filter out false re-triggers inside an active hold body & detect hold durations
     notes: list[ChartNote] = []

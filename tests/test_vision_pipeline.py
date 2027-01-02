@@ -373,3 +373,62 @@ def test_vision_coop_2p_and_3p_detection_and_separation(tmp_path: Path) -> None:
         assert (m, fp, fn) == (len(exp), 0, 0), f"{pid}={charts3[pid].notes}"
     holds3 = [n for n in charts3["p3"].notes if n.kind == "hold"]
     assert len(holds3) == 1 and holds3[0].lane == 8
+
+
+def test_ghost_notes_from_receptor_halo_and_judgment_flash_are_rejected() -> None:
+    import numpy as np
+    from piufeets.models import PlayfieldLayout
+    from piufeets.vision.note_extractor import _extract_lane_notes
+
+    fps = 60.0
+    n_frames = 360
+    strip_h = 180
+    v = 3.0  # strip-rows per frame (~1.0 norm_y/s)
+    pf = PlayfieldLayout(
+        id="p2",
+        label="2P",
+        mode="double",
+        receptor_y=0.16,
+        lane_x=[0.24 + k * 0.057 for k in range(10)],
+        lane_width=0.057,
+        scan_y_top=0.19,
+        scan_y_bottom=0.92,
+        confidence=1.0,
+        color_channel="blue",
+    )
+    span_y = pf.scan_y_bottom - pf.receptor_y
+    raw = np.zeros((n_frames, strip_h), dtype=np.float32)
+    v_arr = np.full(n_frames, v, dtype=np.float32)
+
+    # 4 real scrolling notes
+    real_times = [1.20, 1.90, 3.60, 4.40]
+    for f in range(n_frames):
+        t = f / fps
+        for tt in real_times:
+            y_h = (tt - t) * fps * v
+            r0 = max(0, int(round(y_h - 4)))
+            r1 = min(strip_h, int(round(y_h + 5)))
+            if r1 > r0:
+                raw[f, r0:r1] = np.maximum(raw[f, r0:r1], 0.95)
+
+    # Inject mild colored BGA background in mid-screen + localized receptor halo (y in [0.18, 0.29])
+    # and mid-screen PERFECT flash (y in [0.36, 0.50]) targeting ghost hit time t ~ 2.80s
+    r_halo_lo = int(round((0.18 - pf.receptor_y) / span_y * strip_h))
+    r_halo_hi = int(round((0.29 - pf.receptor_y) / span_y * strip_h))
+    r_mid_lo = int(round((0.36 - pf.receptor_y) / span_y * strip_h))
+    r_mid_hi = int(round((0.50 - pf.receptor_y) / span_y * strip_h))
+    r_low_lo = int(round((0.58 - pf.receptor_y) / span_y * strip_h))
+    for f in range(n_frames):
+        t = f / fps
+        if 2.45 <= t <= 2.75:
+            raw[f, r_halo_lo:r_halo_hi] = np.maximum(raw[f, r_halo_lo:r_halo_hi], 0.85)
+        if 2.25 <= t <= 2.55:
+            raw[f, r_mid_lo:r_mid_hi] = np.maximum(raw[f, r_mid_lo:r_mid_hi], 0.80)
+        # Mild diffuse BGA tint below y=0.58 (0.14 < 0.18) should not legitimize the ghost flash
+        if 1.95 <= t <= 2.35:
+            raw[f, r_low_lo:strip_h] = np.maximum(raw[f, r_low_lo:strip_h], 0.14)
+
+    notes = _extract_lane_notes(raw, v_arr, fps, pf, lane=4)
+    assert len(notes) == len(real_times), f"unexpected notes={notes}"
+    for n, tt in zip(notes, real_times):
+        assert abs(n.time_sec - tt) < 0.06, f"note={n}, expected={tt}"
