@@ -414,37 +414,39 @@ export class MinimapRenderer {
     ctx.clearRect(0, 0, cw, ch);
     const showTrail = Boolean(options.showTrail);
     const showCom = options.showCom !== false;
+    const showNextFoot = options.showNextFoot !== false;
+    const comStyle = options.comStyle || "shoulders";
 
     if (!entries || entries.length === 0) {
-      this._renderSingleSlot(ctx, { x: 0, y: 0, w: cw, h: ch }, null, "single", null, tNow, false, showTrail, showCom);
+      this._renderSingleSlot(ctx, { x: 0, y: 0, w: cw, h: ch }, null, "single", null, tNow, false, showTrail, showCom, null, showNextFoot, comStyle);
       return;
     }
 
     if (entries.length === 1) {
       const e = entries[0];
       const styleOverride = e.colorChannel ? PLAYER_STYLE[e.colorChannel] || null : null;
-      this._renderSingleSlot(ctx, { x: 0, y: 0, w: cw, h: ch }, e.label, e.mode, e.footing, tNow, false, showTrail, showCom, styleOverride);
+      this._renderSingleSlot(ctx, { x: 0, y: 0, w: cw, h: ch }, e.label, e.mode, e.footing, tNow, false, showTrail, showCom, styleOverride, showNextFoot, comStyle);
       return;
     }
 
     if (entries.every((e) => e.mode === "double")) {
-      this._renderCoopSlot(ctx, { x: 0, y: 0, w: cw, h: ch }, entries, tNow, showTrail, showCom);
+      this._renderCoopSlot(ctx, { x: 0, y: 0, w: cw, h: ch }, entries, tNow, showTrail, showCom, showNextFoot, comStyle);
       return;
     }
 
     // Dual-Single side-by-side split (P1 left | P2 right)
     const halfW = Math.floor(cw * 0.5);
-    this._renderSingleSlot(ctx, { x: 0, y: 0, w: halfW, h: ch }, entries[0].label, entries[0].mode, entries[0].footing, tNow, true, showTrail, showCom);
+    this._renderSingleSlot(ctx, { x: 0, y: 0, w: halfW, h: ch }, entries[0].label, entries[0].mode, entries[0].footing, tNow, true, showTrail, showCom, null, showNextFoot, comStyle);
     ctx.strokeStyle = "#2b2b30";
     ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.moveTo(halfW + 0.5, 6);
     ctx.lineTo(halfW + 0.5, ch - 6);
     ctx.stroke();
-    this._renderSingleSlot(ctx, { x: halfW, y: 0, w: cw - halfW, h: ch }, entries[1].label, entries[1].mode, entries[1].footing, tNow, true, showTrail, showCom);
+    this._renderSingleSlot(ctx, { x: halfW, y: 0, w: cw - halfW, h: ch }, entries[1].label, entries[1].mode, entries[1].footing, tNow, true, showTrail, showCom, null, showNextFoot, comStyle);
   }
 
-  _renderCoopSlot(ctx, box, entries, tNow, showTrail, showCom) {
+  _renderCoopSlot(ctx, box, entries, tNow, showTrail, showCom, showNextFoot = true, comStyle = "shoulders") {
     const cols = 6;
     const rows = 3;
     const topPad = 30;
@@ -583,6 +585,22 @@ export class MinimapRenderer {
       ...playerSamples.filter((ps) => !ps.dimmed),
     ];
 
+    // Next-step ghost markers for CO-OP (underneath trails & active feet)
+    if (showNextFoot) {
+      for (const { style, sample, dimmed } of orderedSamples) {
+        if (!sample || !sample.nextStep) continue;
+        ctx.save();
+        if (dimmed) ctx.globalAlpha = 0.24;
+        if (!samePanels(sample.displayStep.left_panels, sample.nextStep.left_panels)) {
+          this._drawGhostFoot(ctx, sample.nextStep.left_panels, panelCenter, cell, style.stroke, "L");
+        }
+        if (!samePanels(sample.displayStep.right_panels, sample.nextStep.right_panels)) {
+          this._drawGhostFoot(ctx, sample.nextStep.right_panels, panelCenter, cell, style.stroke, "R");
+        }
+        ctx.restore();
+      }
+    }
+
     // Trails first so feet/CoM stay legible on top (dimmed teammates underneath)
     for (const { style, sample, dimmed } of orderedSamples) {
       if (!sample) continue;
@@ -615,14 +633,15 @@ export class MinimapRenderer {
           sample.tags,
           cell,
           true,
-          style.stroke
+          style.stroke,
+          comStyle
         );
       }
       ctx.restore();
     }
   }
 
-  _renderSingleSlot(ctx, box, label, mode, footing, tNow, compact, showTrail, showCom, styleOverride = null) {
+  _renderSingleSlot(ctx, box, label, mode, footing, tNow, compact, showTrail, showCom, styleOverride = null, showNextFoot = true, comStyle = "shoulders") {
     const isDouble = mode === "double";
     const cols = isDouble ? 6 : 3;
     const rows = 3;
@@ -690,7 +709,7 @@ export class MinimapRenderer {
     const stR = styleOverride || FOOT_STYLE.R;
 
     // Next-step ghost markers (only for the foot that is about to change panel)
-    if (sample.nextStep) {
+    if (showNextFoot && sample.nextStep) {
       if (!samePanels(sample.displayStep.left_panels, sample.nextStep.left_panels)) {
         this._drawGhostFoot(ctx, sample.nextStep.left_panels, panelCenter, cell, stL.stroke, "L");
       }
@@ -722,7 +741,8 @@ export class MinimapRenderer {
         sample.tags,
         cell,
         compact,
-        styleOverride ? styleOverride.stroke : null
+        styleOverride ? styleOverride.stroke : null,
+        comStyle
       );
     }
   }
@@ -828,7 +848,7 @@ export class MinimapRenderer {
     ctx.restore();
   }
 
-  _drawCenterOfMass(ctx, com, lPose, rPose, yawDeg, facingDeg, tags, cell, compact, accentOverride = null) {
+  _drawCenterOfMass(ctx, com, lPose, rPose, yawDeg, facingDeg, tags, cell, compact, accentOverride = null, comStyle = "shoulders") {
     if (!com) return;
     const accent =
       accentOverride ||
@@ -855,51 +875,126 @@ export class MinimapRenderer {
       ctx.globalAlpha = baseAlpha;
     }
 
-    // Torso facing direction arrow originating at Center of Mass
-    const rad = (yawDeg * Math.PI) / 180;
-    const ux = Math.sin(rad);
-    const uy = -Math.cos(rad);
-    const px = -uy;
-    const py = ux;
-    const r = compact ? 4.0 : 5.0;
-    const arrowLen = Math.max(compact ? 14 : 18, cell * (compact ? 0.38 : 0.44));
-    const headLen = compact ? 5.5 : 6.5;
-    const headW = compact ? 3.8 : 4.6;
+    ctx.translate(com.x, com.y);
+    ctx.rotate((yawDeg * Math.PI) / 180);
 
-    const tipX = com.x + ux * arrowLen;
-    const tipY = com.y + uy * arrowLen;
-    const baseX = com.x + ux * (arrowLen - headLen);
-    const baseY = com.y + uy * (arrowLen - headLen);
+    if (comStyle === "pin") {
+      // Unified circular/teardrop compass pin
+      const r = compact ? 4.6 : 5.4;
+      const tipY = compact ? -10.5 : -12.5;
+      ctx.beginPath();
+      ctx.moveTo(0, tipY);
+      ctx.lineTo(r * 0.85, -r * 0.35);
+      ctx.arc(0, 0, r, -0.35, Math.PI + 0.35, false);
+      ctx.closePath();
+      ctx.fillStyle = "rgba(15, 15, 18, 0.92)";
+      ctx.fill();
+      ctx.strokeStyle = accent;
+      ctx.lineWidth = compact ? 1.6 : 1.8;
+      ctx.lineJoin = "round";
+      ctx.stroke();
 
-    ctx.strokeStyle = accent;
-    ctx.lineWidth = compact ? 1.8 : 2.1;
-    ctx.lineCap = "round";
-    ctx.beginPath();
-    ctx.moveTo(com.x + ux * (r + 1), com.y + uy * (r + 1));
-    ctx.lineTo(com.x + ux * (arrowLen - headLen * 0.6), com.y + uy * (arrowLen - headLen * 0.6));
-    ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(0, 0, compact ? 2.0 : 2.2, 0, Math.PI * 2);
+      ctx.fillStyle = accent;
+      ctx.fill();
+    } else if (comStyle === "diamond") {
+      // Minimal hollow diamond + detached front chevron
+      const d = compact ? 4.0 : 4.6;
+      ctx.beginPath();
+      ctx.moveTo(0, -d);
+      ctx.lineTo(d, 0);
+      ctx.lineTo(0, d);
+      ctx.lineTo(-d, 0);
+      ctx.closePath();
+      ctx.fillStyle = "rgba(15, 15, 18, 0.9)";
+      ctx.fill();
+      ctx.strokeStyle = accent;
+      ctx.lineWidth = 1.6;
+      ctx.stroke();
 
-    ctx.fillStyle = accent;
-    ctx.beginPath();
-    ctx.moveTo(tipX, tipY);
-    ctx.lineTo(baseX + px * headW, baseY + py * headW);
-    ctx.lineTo(baseX - px * headW, baseY - py * headW);
-    ctx.closePath();
-    ctx.fill();
+      ctx.beginPath();
+      ctx.arc(0, 0, 1.4, 0, Math.PI * 2);
+      ctx.fillStyle = accent;
+      ctx.fill();
 
-    // Center of Mass marker
-    ctx.beginPath();
-    ctx.arc(com.x, com.y, r, 0, Math.PI * 2);
-    ctx.fillStyle = "rgba(15, 15, 18, 0.92)";
-    ctx.fill();
-    ctx.strokeStyle = accent;
-    ctx.lineWidth = 1.6;
-    ctx.stroke();
+      const cw = compact ? 4.0 : 4.6;
+      const tipOff = compact ? 6.0 : 7.0;
+      ctx.beginPath();
+      ctx.moveTo(-cw, -d - 2.4);
+      ctx.lineTo(0, -d - tipOff);
+      ctx.lineTo(cw, -d - 2.4);
+      ctx.strokeStyle = accent;
+      ctx.lineWidth = 1.8;
+      ctx.lineCap = "round";
+      ctx.lineJoin = "round";
+      ctx.stroke();
+    } else if (comStyle === "ring") {
+      // Compact center ring + detached short triangle arrowhead
+      const r = compact ? 3.8 : 4.2;
+      ctx.beginPath();
+      ctx.arc(0, 0, r, 0, Math.PI * 2);
+      ctx.fillStyle = "rgba(15, 15, 18, 0.92)";
+      ctx.fill();
+      ctx.strokeStyle = accent;
+      ctx.lineWidth = 1.6;
+      ctx.stroke();
 
-    ctx.beginPath();
-    ctx.arc(com.x, com.y, compact ? 1.6 : 2.0, 0, Math.PI * 2);
-    ctx.fillStyle = accent;
-    ctx.fill();
+      ctx.beginPath();
+      ctx.arc(0, 0, compact ? 1.5 : 1.6, 0, Math.PI * 2);
+      ctx.fillStyle = accent;
+      ctx.fill();
+
+      ctx.beginPath();
+      ctx.moveTo(0, -r - (compact ? 5.8 : 6.8));
+      ctx.lineTo(compact ? 3.5 : 4.0, -r - 1.5);
+      ctx.lineTo(compact ? -3.5 : -4.0, -r - 1.5);
+      ctx.closePath();
+      ctx.fillStyle = accent;
+      ctx.fill();
+    } else {
+      // Default "shoulders": top-down shoulder silhouette + soft radial view cone
+      const coneR = Math.max(compact ? 14 : 16, cell * (compact ? 0.40 : 0.44));
+      const grad = ctx.createRadialGradient(0, 0, 2, 0, 0, coneR);
+      grad.addColorStop(0, accent);
+      grad.addColorStop(1, "rgba(0, 0, 0, 0)");
+      ctx.save();
+      ctx.globalAlpha = 0.28 * baseAlpha;
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.moveTo(0, 0);
+      ctx.arc(0, 0, coneR, -Math.PI * 0.5 - 0.52, -Math.PI * 0.5 + 0.52);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+
+      const sw = compact ? Math.max(8.5, cell * 0.24) : Math.max(10, cell * 0.27);
+      const sh = compact ? Math.max(3.2, cell * 0.085) : Math.max(3.6, cell * 0.095);
+      ctx.beginPath();
+      ctx.moveTo(-sw, 1);
+      ctx.quadraticCurveTo(0, -sh * 1.4, sw, 1);
+      ctx.quadraticCurveTo(sw + 1.5, sh + 1, sw - 2, sh + 1.5);
+      ctx.quadraticCurveTo(0, -sh * 0.1, -sw + 2, sh + 1.5);
+      ctx.quadraticCurveTo(-sw - 1.5, sh + 1, -sw, 1);
+      ctx.closePath();
+      ctx.fillStyle = "rgba(15, 15, 18, 0.9)";
+      ctx.fill();
+      ctx.strokeStyle = accent;
+      ctx.lineWidth = compact ? 1.4 : 1.6;
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.arc(0, 0, compact ? 2.6 : 3.0, 0, Math.PI * 2);
+      ctx.fillStyle = accent;
+      ctx.fill();
+
+      ctx.beginPath();
+      ctx.moveTo(0, -sh - (compact ? 4.8 : 5.5));
+      ctx.lineTo(compact ? 2.8 : 3.2, -sh - 1.4);
+      ctx.lineTo(compact ? -2.8 : -3.2, -sh - 1.4);
+      ctx.closePath();
+      ctx.fill();
+    }
 
     ctx.restore();
   }
@@ -911,8 +1006,9 @@ export class MinimapRenderer {
     const gy = pts.reduce((a, p) => a + p.y, 0) / pts.length;
 
     ctx.save();
+    const baseAlpha = ctx.globalAlpha;
     ctx.strokeStyle = color;
-    ctx.globalAlpha = 0.34;
+    ctx.globalAlpha = 0.34 * baseAlpha;
     ctx.setLineDash([3, 3]);
     ctx.lineWidth = 1.2;
     ctx.beginPath();

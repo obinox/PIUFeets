@@ -121,11 +121,25 @@
                 <input id="opt-com" type="checkbox" checked />
                 <span>무게중심</span>
               </label>
+              <label class="toggle-row" title="다음 스텝에서 이동할 발의 예정 위치를 점선 원으로 표시">
+                <input id="opt-next-foot" type="checkbox" checked />
+                <span>다음발</span>
+              </label>
               <label id="opt-coop-dim-wrap" class="toggle-row hidden" title="CO-OP에서 1P/2P/3P 선택 시 다른 플레이어를 숨기지 않고 흐리게 표시">
                 <input id="opt-coop-dim" type="checkbox" checked />
                 <span>타인 흐리게</span>
               </label>
             </div>
+
+            <label id="com-style-row" class="com-style-row">
+              <span>무게중심 모양</span>
+              <select id="opt-com-style" class="select compact">
+                <option value="shoulders" selected>어깨바 + 시선</option>
+                <option value="pin">통합 나침반 핀</option>
+                <option value="diamond">마름모 + 꺾쇠</option>
+                <option value="ring">원형 + 짧은 촉</option>
+              </select>
+            </label>
 
             <div id="preset-group" class="segmented full" role="group">
               <button type="button" data-preset="standard" class="active">기본</button>

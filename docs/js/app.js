@@ -78,6 +78,9 @@ const els = {
   optHeelToe: $("opt-heel-toe"),
   optTrail: $("opt-trail"),
   optCom: $("opt-com"),
+  optNextFoot: $("opt-next-foot"),
+  optComStyle: $("opt-com-style"),
+  comStyleRow: $("com-style-row"),
   optCoopDimWrap: $("opt-coop-dim-wrap"),
   optCoopDim: $("opt-coop-dim"),
   wTwist: $("w-twist"),
@@ -183,6 +186,8 @@ const state = {
   style: { preset: "standard", weights: { ...PRESET_WEIGHTS.standard }, heel_toe: true },
   showTrail: true,
   showCom: true,
+  showNextFoot: true,
+  comStyle: "shoulders",
   dimOtherCoop: true,
   syncOffsetMs: 0,
   loopA: null,
@@ -1179,6 +1184,16 @@ els.optTrail.addEventListener("change", () => {
 
 els.optCom.addEventListener("change", () => {
   state.showCom = Boolean(els.optCom.checked);
+  if (els.optComStyle) els.optComStyle.disabled = !state.showCom;
+  els.comStyleRow?.classList.toggle("disabled", !state.showCom);
+});
+
+els.optNextFoot?.addEventListener("change", () => {
+  state.showNextFoot = Boolean(els.optNextFoot.checked);
+});
+
+els.optComStyle?.addEventListener("change", () => {
+  state.comStyle = els.optComStyle.value || "shoulders";
 });
 
 if (els.optCoopDim) {
@@ -1798,7 +1813,12 @@ function tick() {
       colorChannel: pf.color_channel || null,
       dimmed: coopDimMode && pf.id !== state.activeView,
     }));
-    minimap.renderPlayfields(minimapEntries, tNow, { showTrail: state.showTrail, showCom: state.showCom });
+    minimap.renderPlayfields(minimapEntries, tNow, {
+      showTrail: state.showTrail,
+      showCom: state.showCom,
+      showNextFoot: state.showNextFoot,
+      comStyle: state.comStyle,
+    });
 
     const inspFooting = state.footings[state.inspectorPfId];
     const inspChart = state.charts[state.inspectorPfId];
