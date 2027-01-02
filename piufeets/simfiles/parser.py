@@ -518,6 +518,8 @@ def _build_rel_scroll_segments(
         b = timing.time_to_beat(nt)
         bpm = timing.bpm_at_beat(b)
         scr = _step_value_at(scrolls, b, 1.0)
+        if bpm >= 5000.0 or scr >= 20.0:
+            continue
         spd = _speed_at(speeds, timing, b, nt)
         r = bpm * scr * spd
         if r > 1e-3:
@@ -530,8 +532,19 @@ def _build_rel_scroll_segments(
     ref_samples.sort()
     ref_rate = ref_samples[len(ref_samples) // 2]
 
-    # Normalize & clamp extreme teleport gimmicks (e.g. 999x UCS flashes)
-    norm_rates = [min(8.0, r / ref_rate) if r > 0.0 else 0.0 for r in raw_rates]
+    # Replace extreme teleport/warp spikes (>4x ref_rate, e.g. 1e10 BPM or 200x SCROLL) with previous normal rate
+    norm_rates: list[float] = []
+    prev_norm = 1.0
+    for r in raw_rates:
+        if r <= 0.0:
+            norm_rates.append(0.0)
+        else:
+            nr = r / ref_rate
+            if nr > 4.0:
+                norm_rates.append(prev_norm)
+            else:
+                norm_rates.append(nr)
+                prev_norm = nr
 
     # Compress adjacent bins with nearly identical rates into clean piecewise-constant segments
     segments: list[tuple[float, float, float]] = []
@@ -573,6 +586,26 @@ def _dedup_player_notes(notes: list[ChartNote], min_sep_sec: float = 0.02) -> li
     return out
 
 
+def _merge_beat_intervals(pairs: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    intervals: list[tuple[float, float]] = []
+    for sb, sl in sorted(pairs):
+        if sl <= 1e-6:
+            continue
+        se = sb + sl
+        if intervals and sb <= intervals[-1][1] + 1e-6:
+            intervals[-1] = (intervals[-1][0], max(intervals[-1][1], se))
+        else:
+            intervals.append((sb, se))
+    return intervals
+
+
+def _is_in_beat_intervals(beat: float, intervals: list[tuple[float, float]]) -> bool:
+    for s, e in intervals:
+        if s - 1e-6 <= beat < e - 1e-6:
+            return True
+    return False
+
+
 def _parse_grid_notes(
     grid_text: str,
     timing: _TimingMap,
@@ -580,6 +613,7 @@ def _parse_grid_notes(
     lane_map: tuple[int, ...] | None,
     is_coop: bool,
     fixed_player: str | None = None,
+    fake_intervals: list[tuple[float, float]] | None = None,
 ) -> tuple[dict[str, list[ChartNote]], float]:
     cleaned = _strip_comments(grid_text)
     measures = cleaned.split(",")
@@ -623,6 +657,8 @@ def _parse_grid_notes(
         for r_idx, row_str in enumerate(rows):
             beat = m_idx * 4.0 + (r_idx * 4.0) / n_rows
             if timing.is_beat_warped_strict(beat):
+                continue
+            if fake_intervals and _is_in_beat_intervals(beat, fake_intervals):
                 continue
             t_sec = timing.beat_to_time(beat)
             tokens = _tokenize_note_row(row_str)
@@ -710,7 +746,9 @@ def parse_ssc_chart(text: str, chart_index: int) -> ParsedSscChart:
     delays = _parse_pairs(_pick("DELAYS"))
     warps = _parse_pairs(_pick("WARPS"))
     scrolls = _parse_pairs(_pick("SCROLLS"))
-    speeds = _parse_speeds(_pick("SPEEDS"))
+    # Drop extreme blink/teleport #SPEEDS gimmick spikes (>4x or <0.05x) while keeping musical SV ramps
+    speeds = [sp for sp in _parse_speeds(_pick("SPEEDS")) if 0.05 <= sp[1] <= 4.0]
+    fake_intervals = _merge_beat_intervals(_parse_pairs(_pick("FAKES")))
 
     timing = _TimingMap(offset=offset, bpms=bpms, stops=stops, delays=delays, warps=warps)
 
@@ -737,13 +775,24 @@ def parse_ssc_chart(text: str, chart_index: int) -> ParsedSscChart:
         for p_idx, block in enumerate(p_blocks):
             pid = f"p{p_idx + 1}"
             p_notes, p_max = _parse_grid_notes(
-                block, timing, raw_lanes, lane_map, is_coop=True, fixed_player=pid
+                block,
+                timing,
+                raw_lanes,
+                lane_map,
+                is_coop=True,
+                fixed_player=pid,
+                fake_intervals=fake_intervals,
             )
             notes_by_player.update(p_notes)
             max_t = max(max_t, p_max)
     else:
         notes_by_player, max_t = _parse_grid_notes(
-            notes_body, timing, raw_lanes, lane_map, is_coop=is_coop
+            notes_body,
+            timing,
+            raw_lanes,
+            lane_map,
+            is_coop=is_coop,
+            fake_intervals=fake_intervals,
         )
 
     # Shift negative timestamps forward together if chart has early notes before 0

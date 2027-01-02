@@ -415,7 +415,10 @@ function buildRelScrollSegments(timing, scrolls, speeds, noteTimes, maxT) {
   for (const nt of noteTimes) {
     if (timing.isPausedAtTime(nt)) continue;
     const b = timing.timeToBeat(nt);
-    const r = timing.bpmAtBeat(b) * stepValueAt(scrolls, b, 1) * speedAt(speeds, timing, b, nt);
+    const bpm = timing.bpmAtBeat(b);
+    const scr = stepValueAt(scrolls, b, 1);
+    if (bpm >= 5000 || scr >= 20) continue;
+    const r = bpm * scr * speedAt(speeds, timing, b, nt);
     if (r > 1e-3) refSamples.push(r);
   }
   if (!refSamples.length) refSamples = rawRates.filter((r) => r > 1e-3);
@@ -423,7 +426,21 @@ function buildRelScrollSegments(timing, scrolls, speeds, noteTimes, maxT) {
 
   refSamples.sort((a, b) => a - b);
   const refRate = refSamples[refSamples.length >> 1];
-  const normRates = rawRates.map((r) => (r > 0 ? Math.min(8, r / refRate) : 0));
+  const normRates = [];
+  let prevNorm = 1;
+  for (const r of rawRates) {
+    if (r <= 0) {
+      normRates.push(0);
+    } else {
+      const nr = r / refRate;
+      if (nr > 4) {
+        normRates.push(prevNorm);
+      } else {
+        normRates.push(nr);
+        prevNorm = nr;
+      }
+    }
+  }
 
   const segments = [];
   let segStart = times[0];
@@ -473,7 +490,37 @@ function dedupPlayerNotes(notes, minSepSec = 0.02) {
   return out;
 }
 
-function parseGridNotes(gridText, timing, rawLanes, laneMap, isCoop, fixedPlayer = null) {
+function mergeBeatIntervals(pairs) {
+  const intervals = [];
+  const sorted = [...pairs].sort((a, b) => a[0] - b[0]);
+  for (const [sb, sl] of sorted) {
+    if (sl <= 1e-6) continue;
+    const se = sb + sl;
+    if (intervals.length && sb <= intervals[intervals.length - 1][1] + 1e-6) {
+      intervals[intervals.length - 1][1] = Math.max(intervals[intervals.length - 1][1], se);
+    } else {
+      intervals.push([sb, se]);
+    }
+  }
+  return intervals;
+}
+
+function isInBeatIntervals(beat, intervals) {
+  for (const [s, e] of intervals) {
+    if (beat >= s - 1e-6 && beat < e - 1e-6) return true;
+  }
+  return false;
+}
+
+function parseGridNotes(
+  gridText,
+  timing,
+  rawLanes,
+  laneMap,
+  isCoop,
+  fixedPlayer = null,
+  fakeIntervals = null
+) {
   const cleaned = stripComments(gridText);
   const measures = cleaned.split(",");
   const notesByPlayer = {};
@@ -519,6 +566,7 @@ function parseGridNotes(gridText, timing, rawLanes, laneMap, isCoop, fixedPlayer
     for (let rIdx = 0; rIdx < nRows; rIdx++) {
       const beat = mIdx * 4 + (rIdx * 4) / nRows;
       if (timing.isBeatWarpedStrict(beat)) continue;
+      if (fakeIntervals && fakeIntervals.length && isInBeatIntervals(beat, fakeIntervals)) continue;
       const tSec = timing.beatToTime(beat);
       const tokens = tokenizeNoteRow(rows[rIdx]);
       if (tokens.length < rawLanes) continue;
@@ -620,7 +668,9 @@ export function parseSscChart(text, chartIndex) {
     parsePairs(pick("WARPS"))
   );
   const scrolls = parsePairs(pick("SCROLLS"));
-  const speeds = parseSpeeds(pick("SPEEDS"));
+  // Drop extreme blink/teleport #SPEEDS gimmick spikes (>4x or <0.05x) while keeping musical SV ramps
+  const speeds = parseSpeeds(pick("SPEEDS")).filter((sp) => sp[1] >= 0.05 && sp[1] <= 4.0);
+  const fakeIntervals = mergeBeatIntervals(parsePairs(pick("FAKES")));
 
   const nm = /#NOTES:\s*([\s\S]*)/.exec(chRaw);
   if (!nm) throw new Error(`No #NOTES section found in chart ${chartIndex}`);
@@ -640,12 +690,20 @@ export function parseSscChart(text, chartIndex) {
   if (notesBody.includes("&") && st === "pump-routine") {
     const blocks = notesBody.split("&");
     for (let i = 0; i < blocks.length; i++) {
-      const res = parseGridNotes(blocks[i], timing, rawLanes, laneMap, true, `p${i + 1}`);
+      const res = parseGridNotes(
+        blocks[i],
+        timing,
+        rawLanes,
+        laneMap,
+        true,
+        `p${i + 1}`,
+        fakeIntervals
+      );
       Object.assign(notesByPlayer, res.notesByPlayer);
       maxT = Math.max(maxT, res.maxT);
     }
   } else {
-    const res = parseGridNotes(notesBody, timing, rawLanes, laneMap, isCoop);
+    const res = parseGridNotes(notesBody, timing, rawLanes, laneMap, isCoop, null, fakeIntervals);
     notesByPlayer = res.notesByPlayer;
     maxT = res.maxT;
   }

@@ -1212,3 +1212,44 @@ test("JS simfiles: deduplicates 0-second combo-gimmick holds and simultaneous sa
   assert.equal(notes[1].kind, "tap");
   assert.equal(notes[1].end_sec, null);
 });
+
+test("JS simfiles: skips #FAKES beat ranges and ignores extreme blink #SPEEDS spikes", () => {
+  const ssc = `#TITLE:FakeSpeedTest;
+#OFFSET:0.000;
+#BPMS:0.000=120.000;
+#FAKES:4.000=4.000;
+#SCROLLS:0.000=1.000,2.000=200.000,2.500=1.000;
+#SPEEDS:0.000=1.000=0.000=0,1.000=10000000000.000=0.000=0,1.500=1.000=0.000=0;
+#NOTEDATA:;
+#STEPSTYPE:pump-double;
+#METER:20;
+#DESCRIPTION:D20;
+#NOTES:
+1000000000
+0000000000
+0100000000
+0000000000
+,
+1111111111
+1111111111
+1111111111
+1111111111
+,
+0000000001
+0000000000
+0000000000
+0000000000
+;
+`;
+  const parsed = parseSscChart(ssc, 0);
+  const notes = parsed.notes_by_player.main;
+  assert.deepEqual(
+    notes.map((n) => [n.lane, n.time_sec]),
+    [
+      [0, 0],
+      [1, 1],
+      [9, 4],
+    ]
+  );
+  assert.ok(parsed.rel_scroll_segments.every(([, , r]) => r <= 1.2));
+});

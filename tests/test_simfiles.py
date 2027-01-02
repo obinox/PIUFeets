@@ -511,3 +511,38 @@ def test_put_layout_only_preserves_simfile_chart(tmp_path):
     kept = cache.load_chart("vssc", "p1")
     assert kept.chart_source == "simfile"
     assert len(kept.notes) == len(parsed.notes_by_player["main"])
+
+
+def test_ssc_skips_fakes_ranges_and_blink_speeds():
+    # Mirrors Conflict CO-OP 2P: #FAKES beat ranges and 1e10 blink #SPEEDS spikes
+    ssc = """#TITLE:FakeSpeedTest;
+#OFFSET:0.000;
+#BPMS:0.000=120.000;
+#FAKES:4.000=4.000;
+#SCROLLS:0.000=1.000,2.000=200.000,2.500=1.000;
+#SPEEDS:0.000=1.000=0.000=0,1.000=10000000000.000=0.000=0,1.500=1.000=0.000=0;
+#NOTEDATA:;
+#STEPSTYPE:pump-double;
+#METER:20;
+#DESCRIPTION:D20;
+#NOTES:
+1000000000
+0000000000
+0100000000
+0000000000
+,
+1111111111
+1111111111
+1111111111
+1111111111
+,
+0000000001
+0000000000
+0000000000
+0000000000
+;
+"""
+    parsed = parse_ssc_chart(ssc, 0)
+    notes = parsed.notes_by_player["main"]
+    assert [(n.lane, n.time_sec) for n in notes] == [(0, 0.0), (1, 1.0), (9, 4.0)]
+    assert all(r <= 1.2 for _, _, r in parsed.rel_scroll_segments)
