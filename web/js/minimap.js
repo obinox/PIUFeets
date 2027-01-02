@@ -161,6 +161,65 @@ function samePanels(a, b) {
   return true;
 }
 
+function evalFootMidpointAt(steps, t, panelCenter, gridToPx) {
+  const idx = findActiveStepIndex(steps, t);
+  if (idx < 0) {
+    const pL = getFootPosePx(steps[0], "L", panelCenter, gridToPx);
+    const pR = getFootPosePx(steps[0], "R", panelCenter, gridToPx);
+    return pL && pR ? { x: (pL.cx + pR.cx) * 0.5, y: (pL.cy + pR.cy) * 0.5 } : null;
+  }
+  const prev = steps[idx];
+  const next = idx + 1 < steps.length ? steps[idx + 1] : null;
+  let eased = 0;
+  if (next) {
+    const gap = Math.max(0.03, next.time_sec - prev.time_sec);
+    const travelDur = Math.min(0.20, Math.max(0.045, gap * 0.75));
+    const travelStart = next.time_sec - travelDur;
+    if (t > travelStart) {
+      eased = smoothstep(clamp01((t - travelStart) / travelDur));
+    }
+  }
+  const p0L = getFootPosePx(prev, "L", panelCenter, gridToPx);
+  const p0R = getFootPosePx(prev, "R", panelCenter, gridToPx);
+  if (!p0L || !p0R) return null;
+  if (!next || eased <= 0.001) {
+    return { x: (p0L.cx + p0R.cx) * 0.5, y: (p0L.cy + p0R.cy) * 0.5 };
+  }
+  const p1L = getFootPosePx(next, "L", panelCenter, gridToPx) || p0L;
+  const p1R = getFootPosePx(next, "R", panelCenter, gridToPx) || p0R;
+  const lx = lerp(p0L.cx, p1L.cx, eased);
+  const ly = lerp(p0L.cy, p1L.cy, eased);
+  const rx = lerp(p0R.cx, p1R.cx, eased);
+  const ry = lerp(p0R.cy, p1R.cy, eased);
+  return { x: (lx + rx) * 0.5, y: (ly + ry) * 0.5 };
+}
+
+const COM_KERNEL = [
+  [-0.32, 0.135],
+  [-0.24, 0.325],
+  [-0.16, 0.607],
+  [-0.08, 0.882],
+  [0.0, 1.0],
+  [0.08, 0.882],
+  [0.16, 0.607],
+  [0.24, 0.325],
+  [0.32, 0.135],
+];
+
+function sampleSmoothedCom(steps, tNow, panelCenter, gridToPx) {
+  let sx = 0;
+  let sy = 0;
+  let sw = 0;
+  for (const [dt, w] of COM_KERNEL) {
+    const pt = evalFootMidpointAt(steps, tNow + dt, panelCenter, gridToPx);
+    if (!pt) continue;
+    sx += pt.x * w;
+    sy += pt.y * w;
+    sw += w;
+  }
+  return sw > 0 ? { x: sx / sw, y: sy / sw } : null;
+}
+
 /**
  * Compute continuous interpolated foot/torso pose at exact playback time tNow.
  * Feet stay planted on prevStep, then lift & glide smoothly onto nextStep right before nextStep.time_sec.
@@ -300,33 +359,15 @@ function sampleContinuousPose(steps, tNow, panelCenter, gridToPx, cell) {
   const footL = buildFoot("L");
   const footR = buildFoot("R");
 
-  let lPressed = false;
-  let rPressed = false;
   const pressedNow = new Set();
   for (const asn of Object.values(prev.assignments)) {
-    if (asn.foot === "L" && !asn.is_hold_continuation) lPressed = true;
-    if (asn.foot === "R" && !asn.is_hold_continuation) rPressed = true;
     if (asn.is_hold_continuation || dtSincePrev < 0.14) {
       pressedNow.add(asn.lane);
     }
   }
 
-  // Dynamic Center of Mass shifts smoothly toward the planted/stance foot during steps
-  const lLift = footL.moveU > 0 ? Math.sin(Math.PI * footL.moveU) : 0;
-  const rLift = footR.moveU > 0 ? Math.sin(Math.PI * footR.moveU) : 0;
-  let wL = 0.5 + 0.22 * (rLift - lLift);
-  if (lPressed && !rPressed) wL += 0.08 * landingPulse;
-  else if (rPressed && !lPressed) wL -= 0.08 * landingPulse;
-  wL = clamp(wL, 0.24, 0.76);
-  const wR = 1 - wL;
-  const com =
-    footL.pose && footR.pose
-      ? {
-          x: footL.pose.cx * wL + footR.pose.cx * wR,
-          y: footL.pose.cy * wL + footR.pose.cy * wR,
-          wL,
-        }
-      : null;
+  // High-inertia Gaussian-smoothed Center of Mass across ±0.32s window
+  const com = sampleSmoothedCom(steps, tNow, panelCenter, gridToPx);
 
   return {
     stepIdx: idx,
@@ -370,31 +411,32 @@ export class MinimapRenderer {
     const ch = this.canvas.clientHeight;
     ctx.clearRect(0, 0, cw, ch);
     const showTrail = Boolean(options.showTrail);
+    const showCom = options.showCom !== false;
 
     if (!entries || entries.length === 0) {
-      this._renderSingleSlot(ctx, { x: 0, y: 0, w: cw, h: ch }, null, "single", null, tNow, false, showTrail);
+      this._renderSingleSlot(ctx, { x: 0, y: 0, w: cw, h: ch }, null, "single", null, tNow, false, showTrail, showCom);
       return;
     }
 
     if (entries.length === 1) {
       const e = entries[0];
-      this._renderSingleSlot(ctx, { x: 0, y: 0, w: cw, h: ch }, e.label, e.mode, e.footing, tNow, false, showTrail);
+      this._renderSingleSlot(ctx, { x: 0, y: 0, w: cw, h: ch }, e.label, e.mode, e.footing, tNow, false, showTrail, showCom);
       return;
     }
 
     // Dual-Single side-by-side split (P1 left | P2 right)
     const halfW = Math.floor(cw * 0.5);
-    this._renderSingleSlot(ctx, { x: 0, y: 0, w: halfW, h: ch }, entries[0].label, entries[0].mode, entries[0].footing, tNow, true, showTrail);
+    this._renderSingleSlot(ctx, { x: 0, y: 0, w: halfW, h: ch }, entries[0].label, entries[0].mode, entries[0].footing, tNow, true, showTrail, showCom);
     ctx.strokeStyle = "#2b2b30";
     ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.moveTo(halfW + 0.5, 6);
     ctx.lineTo(halfW + 0.5, ch - 6);
     ctx.stroke();
-    this._renderSingleSlot(ctx, { x: halfW, y: 0, w: cw - halfW, h: ch }, entries[1].label, entries[1].mode, entries[1].footing, tNow, true, showTrail);
+    this._renderSingleSlot(ctx, { x: halfW, y: 0, w: cw - halfW, h: ch }, entries[1].label, entries[1].mode, entries[1].footing, tNow, true, showTrail, showCom);
   }
 
-  _renderSingleSlot(ctx, box, label, mode, footing, tNow, compact, showTrail) {
+  _renderSingleSlot(ctx, box, label, mode, footing, tNow, compact, showTrail, showCom) {
     const isDouble = mode === "double";
     const cols = isDouble ? 6 : 3;
     const rows = 3;
@@ -480,7 +522,9 @@ export class MinimapRenderer {
     this._drawTorsoCompass(ctx, box, label, sample.yawDeg, sample.facingDeg, sample.tags, compact);
     this._drawContinuousFoot(ctx, "L", sample.L, sample.L.footYawDeg, cell);
     this._drawContinuousFoot(ctx, "R", sample.R, sample.R.footYawDeg, cell);
-    this._drawCenterOfMass(ctx, sample.com, sample.L.pose, sample.R.pose, sample.yawDeg, sample.facingDeg, sample.tags, cell, compact);
+    if (showCom) {
+      this._drawCenterOfMass(ctx, sample.com, sample.L.pose, sample.R.pose, sample.yawDeg, sample.facingDeg, sample.tags, cell, compact);
+    }
   }
 
   _drawMinMovementTrail(ctx, footSample, color) {

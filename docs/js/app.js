@@ -56,6 +56,7 @@ const els = {
   presetGroup: $("preset-group"),
   optHeelToe: $("opt-heel-toe"),
   optTrail: $("opt-trail"),
+  optCom: $("opt-com"),
   wTwist: $("w-twist"),
   wSpin: $("w-spin"),
   wDouble: $("w-double"),
@@ -158,6 +159,7 @@ const state = {
   inspectorPfId: "p1",
   style: { preset: "standard", weights: { ...PRESET_WEIGHTS.standard }, heel_toe: true },
   showTrail: true,
+  showCom: true,
   syncOffsetMs: 0,
   loopA: null,
   loopB: null,
@@ -1043,6 +1045,10 @@ els.optTrail.addEventListener("change", () => {
   state.showTrail = Boolean(els.optTrail.checked);
 });
 
+els.optCom.addEventListener("change", () => {
+  state.showCom = Boolean(els.optCom.checked);
+});
+
 for (const [input, out, key, digits] of [
   [els.wTwist, els.valTwist, "twist", 1],
   [els.wSpin, els.valSpin, "spin_bonus", 2],
@@ -1312,7 +1318,7 @@ function tick() {
       mode: pf.mode,
       footing: state.footings[pf.id],
     }));
-    minimap.renderPlayfields(minimapEntries, tNow, { showTrail: state.showTrail });
+    minimap.renderPlayfields(minimapEntries, tNow, { showTrail: state.showTrail, showCom: state.showCom });
 
     const inspFooting = state.footings[state.inspectorPfId];
     const inspChart = state.charts[state.inspectorPfId];
