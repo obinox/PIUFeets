@@ -95,7 +95,7 @@ body {
   align-items: center;
   gap: 6px;
   flex: 1;
-  max-width: 460px;
+  max-width: 580px;
 }
 
 .url-form input[type="text"] {

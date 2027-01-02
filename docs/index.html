@@ -21,13 +21,13 @@
           <input id="folder-input" type="file" webkitdirectory multiple hidden />
           <button id="upload-btn" type="button" class="btn" title="단일 MP4 열기">MP4 열기</button>
           <input id="file-input" type="file" accept="video/mp4,video/*" hidden />
+          <button id="reanalyze-btn" type="button" class="btn" title="현재 로컬 영상 노트 다시 분석 (폴더 JSON 덮어쓰기)" disabled>재분석</button>
+          <button id="calibrate-btn" type="button" class="btn" disabled>보정</button>
           <button id="cancel-scan-btn" type="button" class="btn hidden">중단</button>
         </div>
 
         <div class="topbar-right">
           <div id="pf-switcher" class="segmented hidden" role="group" aria-label="플레이필드 선택"></div>
-          <button id="reanalyze-btn" type="button" class="btn" title="현재 로컬 영상 노트 다시 분석 (폴더 JSON 덮어쓰기)" disabled>재분석</button>
-          <button id="calibrate-btn" type="button" class="btn" disabled>보정</button>
         </div>
 
         <div id="job-bar" class="job-bar hidden">
