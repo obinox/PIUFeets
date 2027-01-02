@@ -15,6 +15,7 @@ import {
   updateQueueConfig,
   uploadLocalBatch,
 } from "./api.js";
+import { applyI18n, initI18n, t } from "./i18n.js";
 
 const $ = (id) => document.getElementById(id);
 
@@ -80,26 +81,34 @@ const els = {
   queueList: $("batch-queue-list"),
 };
 
-const STATUS_META = {
-  queued: { label: "대기", cls: "queued" },
-  running: { label: "실행 중", cls: "running" },
-  completed: { label: "완료", cls: "completed" },
-  failed: { label: "실패", cls: "failed" },
-  cancelled: { label: "취소됨", cls: "cancelled" },
+const STATUS_CLS = {
+  queued: "queued",
+  running: "running",
+  completed: "completed",
+  failed: "failed",
+  cancelled: "cancelled",
 };
 
-const SOURCE_META = {
-  youtube: "YT",
-  local: "MP4",
-  reanalyze: "재분석",
-  reextract: "재추출",
-};
+function getStatusMeta(status) {
+  const cls = STATUS_CLS[status];
+  if (!cls) return { label: status, cls: "" };
+  return { label: t(`batch.status.${status}`, null, status), cls };
+}
 
-const SKIP_REASON_LABEL = {
-  duplicate_in_batch: "중복 URL",
-  already_queued: "이미 대기/실행 중",
-  already_cached: "이미 캐시됨",
-};
+function getSourceLabel(sourceType) {
+  if (sourceType === "youtube") return t("batch.src_yt", null, "YT");
+  if (sourceType === "local") return t("batch.src_mp4", null, "MP4");
+  if (sourceType === "reanalyze") return t("batch.job_kind.reanalyze", null, "재분석");
+  if (sourceType === "reextract") return t("batch.job_kind.reextract", null, "재추출");
+  return sourceType;
+}
+
+function getSkipReasonLabel(reason) {
+  if (reason === "duplicate_in_batch" || reason === "already_queued" || reason === "already_cached") {
+    return t(`batch.skip_reason.${reason}`, null, reason);
+  }
+  return reason;
+}
 
 const state = {
   queue: { max_workers: 2, paused: false, jobs: [] },
@@ -123,24 +132,30 @@ function showFeedback(result, { isError = false, message = "" } = {}) {
   els.feedbackDetails.innerHTML = "";
   if (isError) {
     els.feedback.classList.add("error");
-    els.feedbackSummary.textContent = message || "요청 처리에 실패했습니다.";
+    els.feedbackSummary.textContent = message || t("batch.feedback_error_default", null, "요청 처리에 실패했습니다.");
     return;
   }
   const enq = result.enqueued?.length || 0;
   const skip = result.skipped?.length || 0;
   const err = result.errors?.length || 0;
-  els.feedbackSummary.textContent = message || `등록 ${enq} · 건너뜀 ${skip} · 오류 ${err}`;
+  els.feedbackSummary.textContent =
+    message ||
+    t("batch.feedback_summary", { enqueued: enq, skipped: skip, errors: err }, `등록 ${enq} · 건너뜀 ${skip} · 오류 ${err}`);
   for (const s of result.skipped || []) {
     const li = document.createElement("li");
     li.className = "muted";
-    const reason = SKIP_REASON_LABEL[s.reason] || s.reason;
-    li.textContent = `건너뜀 (${reason}): ${s.video_id || s.input}`;
+    const reason = getSkipReasonLabel(s.reason);
+    li.textContent = t(
+      "batch.feedback_skipped",
+      { reason, target: s.video_id || s.input },
+      `건너뜀 (${reason}): ${s.video_id || s.input}`
+    );
     els.feedbackDetails.appendChild(li);
   }
   for (const e of result.errors || []) {
     const li = document.createElement("li");
     li.className = "err";
-    li.textContent = `오류: ${e.input} — ${e.error}`;
+    li.textContent = t("batch.feedback_error", { input: e.input, error: e.error }, `오류: ${e.input} — ${e.error}`);
     els.feedbackDetails.appendChild(li);
   }
 }
@@ -172,7 +187,7 @@ els.inputTabs.addEventListener("click", (e) => {
 els.ytEnqueueBtn.addEventListener("click", async () => {
   const urls = parseUrlTokens(els.ytUrlsInput.value);
   if (!urls.length) {
-    showFeedback(null, { isError: true, message: "유튜브 URL을 하나 이상 입력해 주세요." });
+    showFeedback(null, { isError: true, message: t("batch.err_need_yt_url", null, "유튜브 URL을 하나 이상 입력해 주세요.") });
     return;
   }
   els.ytEnqueueBtn.disabled = true;
@@ -209,7 +224,7 @@ function renderPlaylistPreview() {
     if (item.already_cached) {
       const tag = document.createElement("span");
       tag.className = "mini-tag cached";
-      tag.textContent = "캐시됨";
+      tag.textContent = t("batch.pl_cached_tag", null, "캐시됨");
       row.appendChild(tag);
     }
     els.playlistItems.appendChild(row);
@@ -220,26 +235,26 @@ els.ytExpandBtn.addEventListener("click", async () => {
   const tokens = parseUrlTokens(els.ytUrlsInput.value);
   const url = tokens[0];
   if (!url) {
-    showFeedback(null, { isError: true, message: "재생목록 URL을 입력해 주세요." });
+    showFeedback(null, { isError: true, message: t("batch.err_need_playlist_url", null, "재생목록 URL을 입력해 주세요.") });
     return;
   }
   els.ytExpandBtn.disabled = true;
-  els.ytExpandBtn.textContent = "불러오는 중...";
+  els.ytExpandBtn.textContent = t("batch.yt_expanding", null, "불러오는 중...");
   try {
     const data = await expandYoutubePlaylist(url);
     state.playlistItems = data.items || [];
-    els.playlistTitle.textContent = `${data.playlist_title} (${state.playlistItems.length}곡)`;
+    els.playlistTitle.textContent = t("batch.pl_title", { title: data.playlist_title, count: state.playlistItems.length }, `${data.playlist_title} (${state.playlistItems.length}곡)`);
     renderPlaylistPreview();
     els.playlistPreview.classList.remove("hidden");
     showFeedback(
       { enqueued: [], skipped: [], errors: [] },
-      { message: `재생목록에서 ${state.playlistItems.length}개 영상을 찾았습니다.` }
+      { message: t("batch.pl_found", { count: state.playlistItems.length }, `재생목록에서 ${state.playlistItems.length}개 영상을 찾았습니다.`) }
     );
   } catch (err) {
     showFeedback(null, { isError: true, message: err.message });
   } finally {
     els.ytExpandBtn.disabled = false;
-    els.ytExpandBtn.textContent = "재생목록 펼치기";
+    els.ytExpandBtn.textContent = t("batch.yt_expand", null, "재생목록 펼치기");
   }
 });
 
@@ -263,7 +278,7 @@ els.plEnqueueBtn.addEventListener("click", async () => {
   );
   const chosen = state.playlistItems.filter((it) => selectedIds.has(it.video_id));
   if (!chosen.length) {
-    showFeedback(null, { isError: true, message: "추가할 영상을 선택해 주세요." });
+    showFeedback(null, { isError: true, message: t("batch.err_select_video", null, "추가할 영상을 선택해 주세요.") });
     return;
   }
   const titles = {};
@@ -299,7 +314,7 @@ function renderStagedFiles() {
     const rm = document.createElement("button");
     rm.type = "button";
     rm.className = "btn compact-btn";
-    rm.textContent = "제거";
+    rm.textContent = t("batch.mp4_remove", null, "제거");
     rm.addEventListener("click", () => {
       state.stagedFiles.splice(idx, 1);
       renderStagedFiles();
@@ -351,7 +366,7 @@ els.mp4ClearBtn.addEventListener("click", () => {
 els.mp4UploadBtn.addEventListener("click", async () => {
   if (!state.stagedFiles.length) return;
   els.mp4UploadBtn.disabled = true;
-  els.mp4UploadBtn.textContent = "업로드 중...";
+  els.mp4UploadBtn.textContent = t("batch.mp4_uploading", null, "업로드 중...");
   try {
     const res = await uploadLocalBatch(state.stagedFiles);
     showFeedback(res);
@@ -360,7 +375,7 @@ els.mp4UploadBtn.addEventListener("click", async () => {
   } catch (err) {
     showFeedback(null, { isError: true, message: err.message });
   } finally {
-    els.mp4UploadBtn.textContent = "선택 파일 일괄 분석";
+    els.mp4UploadBtn.textContent = t("batch.mp4_upload", null, "선택 파일 일괄 분석");
     renderStagedFiles();
   }
 });
@@ -391,7 +406,7 @@ function renderCachedList() {
 
     const src = document.createElement("span");
     src.className = "mini-tag";
-    src.textContent = v.source_type === "local" ? "MP4" : "YT";
+    src.textContent = v.source_type === "local" ? t("batch.src_mp4", null, "MP4") : t("batch.src_yt", null, "YT");
 
     row.append(cb, title, src);
     els.cachedList.appendChild(row);
@@ -401,7 +416,7 @@ function renderCachedList() {
 
 function updateCachedSelectionUI() {
   const cnt = state.selectedCachedIds.size;
-  els.cachedSelectedCnt.textContent = `${cnt}곡 선택`;
+  els.cachedSelectedCnt.textContent = t("batch.selected_count", { count: cnt }, `${cnt}곡 선택`);
   els.cachedEnqueueBtn.disabled = cnt === 0;
 }
 
@@ -470,7 +485,7 @@ function getEffectiveSscMatch(item) {
 
 function updateSscSelectionUI() {
   const cnt = state.selectedSscIds.size;
-  if (els.sscSelectedCnt) els.sscSelectedCnt.textContent = `${cnt}곡 선택`;
+  if (els.sscSelectedCnt) els.sscSelectedCnt.textContent = t("batch.selected_count", { count: cnt }, `${cnt}곡 선택`);
   if (els.sscBatchApplyBtn) els.sscBatchApplyBtn.disabled = cnt === 0;
 }
 
@@ -479,7 +494,7 @@ function renderSimfileBatchList() {
   els.sscBatchList.innerHTML = "";
   if (!state.simfileAvailable) {
     els.sscBatchList.innerHTML =
-      '<div class="simfile-empty">로컬 data/PIU-Simfiles 클론이 없습니다.</div>';
+      `<div class="simfile-empty">${t("simfile.no_local_clone_short", null, "로컬 data/PIU-Simfiles 클론이 없습니다.")}</div>`;
     updateSscSelectionUI();
     return;
   }
@@ -497,7 +512,7 @@ function renderSimfileBatchList() {
   });
 
   if (!filtered.length) {
-    els.sscBatchList.innerHTML = '<div class="simfile-empty">조건에 맞는 캐시곡이 없습니다.</div>';
+    els.sscBatchList.innerHTML = `<div class="simfile-empty">${t("batch.ssc_no_cached", null, "조건에 맞는 캐시곡이 없습니다.")}</div>`;
     updateSscSelectionUI();
     return;
   }
@@ -528,7 +543,7 @@ function renderSimfileBatchList() {
 
     const srcTag = document.createElement("span");
     srcTag.className = `mini-tag${item.current_source === "simfile" ? " simfile" : ""}`;
-    srcTag.textContent = item.current_source === "simfile" ? "SSC" : "비전";
+    srcTag.textContent = item.current_source === "simfile" ? t("simfile.badge_ssc", null, "SSC") : t("simfile.badge_vision", null, "비전");
 
     main.append(cb, title, srcTag);
 
@@ -538,17 +553,17 @@ function renderSimfileBatchList() {
     const matchEl = document.createElement("span");
     if (match) {
       matchEl.className = "ssc-match-text ssc-match-ok mono";
-      matchEl.textContent = `${isManual ? "지정" : "매칭"}: ${match.title} · ${match.chart_labels || ""}`;
+      matchEl.textContent = `${isManual ? t("batch.ssc_tag_manual", null, "지정") : t("batch.ssc_tag_auto", null, "매칭")}: ${match.title} · ${match.chart_labels || ""}`;
       matchEl.title = `${match.path} (${match.chart_labels || ""})`;
     } else {
       matchEl.className = "ssc-match-text ssc-match-miss";
-      matchEl.textContent = "자동 매칭 없음";
+      matchEl.textContent = t("batch.ssc_no_match", null, "자동 매칭 없음");
     }
 
     const pickBtn = document.createElement("button");
     pickBtn.type = "button";
     pickBtn.className = "btn compact-btn";
-    pickBtn.textContent = match ? "변경" : "검색";
+    pickBtn.textContent = match ? t("batch.ssc_btn_change", null, "변경") : t("batch.ssc_btn_search", null, "검색");
     pickBtn.addEventListener("click", () => openBatchSimfileModal(item));
 
     sub.append(matchEl, pickBtn);
@@ -560,7 +575,7 @@ function renderSimfileBatchList() {
 
 async function refreshSimfilePreview({ autoSelectUnlinked = false } = {}) {
   if (!els.sscBatchList) return;
-  els.sscBatchList.innerHTML = '<div class="simfile-empty">자동 매칭 검색 중...</div>';
+  els.sscBatchList.innerHTML = `<div class="simfile-empty">${t("batch.ssc_searching", null, "자동 매칭 검색 중...")}</div>`;
   try {
     const data = await fetchSimfileBatchPreview();
     state.simfileAvailable = Boolean(data.available);
@@ -612,24 +627,37 @@ async function executeSscBatchApply(items) {
   const errList = res.errors || [];
   els.feedback.classList.remove("hidden", "error");
   els.feedbackDetails.innerHTML = "";
-  els.feedbackSummary.textContent = `SSC 연결 ${appList.length} · 건너뜀 ${skipList.length} · 오류 ${errList.length}`;
+  els.feedbackSummary.textContent = t(
+    "batch.ssc_feedback_summary",
+    { applied: appList.length, skipped: skipList.length, errors: errList.length },
+    `SSC 연결 ${appList.length} · 건너뜀 ${skipList.length} · 오류 ${errList.length}`
+  );
   for (const a of appList) {
     const li = document.createElement("li");
     li.className = "muted";
     const ms = Math.round((a.delta_t || 0) * 1000);
-    li.textContent = `연결: ${a.song_title} · ${a.chart_labels} (${a.note_count}노트, ${ms >= 0 ? "+" : ""}${ms}ms, Z=${a.z_score})`;
+    const syncStr = `${ms >= 0 ? "+" : ""}${ms}`;
+    li.textContent = t(
+      "batch.ssc_feedback_applied",
+      { title: a.song_title, charts: a.chart_labels, notes: a.note_count, sync: syncStr, z: a.z_score },
+      `연결: ${a.song_title} · ${a.chart_labels} (${a.note_count}노트, ${syncStr}ms, Z=${a.z_score})`
+    );
     els.feedbackDetails.appendChild(li);
   }
   for (const s of skipList) {
     const li = document.createElement("li");
     li.className = "muted";
-    li.textContent = `건너뜀 (${s.reason}): ${s.video_id}`;
+    li.textContent = t(
+      "batch.ssc_feedback_skipped",
+      { reason: s.reason, id: s.video_id },
+      `건너뜀 (${s.reason}): ${s.video_id}`
+    );
     els.feedbackDetails.appendChild(li);
   }
   for (const e of errList) {
     const li = document.createElement("li");
     li.className = "err";
-    li.textContent = `오류: ${e.video_id} — ${e.error}`;
+    li.textContent = t("batch.ssc_feedback_error", { id: e.video_id, error: e.error }, `오류: ${e.video_id} — ${e.error}`);
     els.feedbackDetails.appendChild(li);
   }
   for (const a of appList) {
@@ -654,13 +682,13 @@ els.sscBatchApplyBtn?.addEventListener("click", async () => {
   }
   if (!payload.length) return;
   els.sscBatchApplyBtn.disabled = true;
-  els.sscBatchApplyBtn.textContent = `연결 중... (${payload.length}곡)`;
+  els.sscBatchApplyBtn.textContent = t("batch.ssc_applying_btn", { count: payload.length }, `연결 중... (${payload.length}곡)`);
   try {
     await executeSscBatchApply(payload);
   } catch (err) {
     showFeedback(null, { isError: true, message: err.message });
   } finally {
-    els.sscBatchApplyBtn.textContent = "선택 곡 SSC 일괄 연결";
+    els.sscBatchApplyBtn.textContent = t("batch.ssc_apply_btn", null, "선택 곡 SSC 일괄 연결");
     updateSscSelectionUI();
   }
 });
@@ -714,7 +742,7 @@ function renderModalChartSelectors() {
     for (const c of list) {
       const opt = document.createElement("option");
       opt.value = String(c.i);
-      opt.textContent = `${c.l}${c.d && c.d !== c.l ? ` (${c.d})` : ""}${c.o ? "" : " · 비공식"}`;
+      opt.textContent = `${c.l}${c.d && c.d !== c.l ? ` (${c.d})` : ""}${c.o ? "" : t("simfile.unofficial_suffix", null, " · 비공식")}`;
       sel.appendChild(opt);
     }
     if (list.length) sscModalState.assignments[row.key] = list[0].i;
@@ -731,18 +759,18 @@ function renderModalChartSelectors() {
 
 async function runModalSimfileSearch(query) {
   if (!els.simfileSongList || !sscModalState.targetItem) return;
-  els.simfileSongList.innerHTML = '<div class="simfile-empty">검색 중...</div>';
+  els.simfileSongList.innerHTML = `<div class="simfile-empty">${t("simfile.searching", null, "검색 중...")}</div>`;
   try {
     const lt = sscModalState.targetItem.layout_type;
     const mode = lt === "coop_2" || lt === "coop_3" ? "coop" : lt === "double" ? "double" : "single";
     const data = await searchSimfiles(query, query.trim() ? null : mode, 30);
     if (!data.available) {
-      els.simfileSongList.innerHTML = '<div class="simfile-empty">로컬 data/PIU-Simfiles 클론이 없습니다.</div>';
+      els.simfileSongList.innerHTML = `<div class="simfile-empty">${t("simfile.no_local_clone_short", null, "로컬 data/PIU-Simfiles 클론이 없습니다.")}</div>`;
       return;
     }
     const songs = data.songs || [];
     if (!songs.length) {
-      els.simfileSongList.innerHTML = '<div class="simfile-empty">일치하는 곡이 없습니다.</div>';
+      els.simfileSongList.innerHTML = `<div class="simfile-empty">${t("simfile.no_match", null, "일치하는 곡이 없습니다.")}</div>`;
       return;
     }
     els.simfileSongList.innerHTML = "";
@@ -848,7 +876,7 @@ els.simfileApplyNowBtn?.addEventListener("click", async () => {
   try {
     sscModalState.busy = true;
     els.simfileApplyNowBtn.disabled = true;
-    els.simfileApplyNowBtn.textContent = "연결 중...";
+    els.simfileApplyNowBtn.textContent = t("simfile.batch_applying_now", null, "연결 중...");
     if (els.simfileApplyBtn) els.simfileApplyBtn.disabled = true;
     if (els.simfileCloseBtn) els.simfileCloseBtn.disabled = true;
     await executeSscBatchApply([
@@ -865,7 +893,7 @@ els.simfileApplyNowBtn?.addEventListener("click", async () => {
   } finally {
     sscModalState.busy = false;
     els.simfileApplyNowBtn.disabled = false;
-    els.simfileApplyNowBtn.textContent = "이 곡 즉시 연결";
+    els.simfileApplyNowBtn.textContent = t("simfile.batch_apply_now", null, "이 곡 즉시 연결");
     if (els.simfileApplyBtn) els.simfileApplyBtn.disabled = false;
     if (els.simfileCloseBtn) els.simfileCloseBtn.disabled = false;
     if (ok) closeBatchSimfileModal();
@@ -907,7 +935,7 @@ els.queueFilterGroup.addEventListener("click", (e) => {
 els.retryFailedBtn.addEventListener("click", async () => {
   try {
     const res = await retryAllFailed();
-    showFeedback({ enqueued: res.retried || [], skipped: [], errors: [] }, { message: `${(res.retried || []).length}개 작업을 다시 대기열에 추가했습니다.` });
+    showFeedback({ enqueued: res.retried || [], skipped: [], errors: [] }, { message: t("batch.retried_msg", { count: (res.retried || []).length }, `${(res.retried || []).length}개 작업을 다시 대기열에 추가했습니다.`) });
   } catch (err) {
     showFeedback(null, { isError: true, message: err.message });
   }
@@ -916,7 +944,7 @@ els.retryFailedBtn.addEventListener("click", async () => {
 els.clearFinishedBtn.addEventListener("click", async () => {
   try {
     const res = await clearFinishedJobs();
-    showFeedback({ enqueued: [], skipped: [], errors: [] }, { message: `완료·실패·취소 항목 ${res.cleared || 0}개를 정리했습니다.` });
+    showFeedback({ enqueued: [], skipped: [], errors: [] }, { message: t("batch.cleared_msg", { count: res.cleared || 0 }, `완료·실패·취소 항목 ${res.cleared || 0}개를 정리했습니다.`) });
   } catch (err) {
     showFeedback(null, { isError: true, message: err.message });
   }
@@ -942,12 +970,12 @@ function renderQueueList() {
     else failedOrCancelled++;
   }
 
-  els.summaryPill.textContent = `실행 ${running} · 대기 ${queued} · 완료 ${completed}`;
+  els.summaryPill.textContent = t("batch.summary_pill", { running, queued, completed }, `실행 ${running} · 대기 ${queued} · 완료 ${completed}`);
   els.retryFailedBtn.disabled = failedOrCancelled === 0;
   els.clearFinishedBtn.disabled = completed + failedOrCancelled === 0;
 
   if (state.queue.paused) {
-    els.queueBanner.textContent = "큐가 일시정지되어 있습니다. 대기 중인 작업은 '재개'를 누르면 시작됩니다.";
+    els.queueBanner.textContent = t("batch.banner_paused", null, "큐가 일시정지되어 있습니다. 대기 중인 작업은 '재개'를 누르면 시작됩니다.");
     els.queueBanner.classList.remove("hidden");
   } else {
     els.queueBanner.classList.add("hidden");
@@ -959,14 +987,14 @@ function renderQueueList() {
     const empty = document.createElement("div");
     empty.className = "batch-empty";
     empty.textContent = jobs.length
-      ? "선택한 상태 필터에 해당하는 작업이 없습니다."
-      : "아직 등록된 분석 작업이 없습니다. 왼쪽에서 유튜브 URL, 재생목록, MP4 또는 캐시곡을 추가해 보세요.";
+      ? t("batch.empty_filtered", null, "선택한 상태 필터에 해당하는 작업이 없습니다.")
+      : t("batch.empty_queue", null, "아직 등록된 분석 작업이 없습니다. 왼쪽에서 유튜브 URL, 재생목록, MP4 또는 캐시곡을 추가해 보세요.");
     els.queueList.appendChild(empty);
     return;
   }
 
   for (const job of visible) {
-    const st = STATUS_META[job.status] || { label: job.status, cls: "" };
+    const st = getStatusMeta(job.status);
     const card = document.createElement("article");
     card.className = `job-card status-${st.cls}`;
 
@@ -979,7 +1007,7 @@ function renderQueueList() {
 
     const srcTag = document.createElement("span");
     srcTag.className = "mini-tag";
-    srcTag.textContent = SOURCE_META[job.source_type] || job.source_type;
+    srcTag.textContent = getSourceLabel(job.source_type);
 
     const title = document.createElement("span");
     title.className = "job-card-title";
@@ -1016,13 +1044,13 @@ function renderQueueList() {
       const openLink = document.createElement("a");
       openLink.className = "btn primary compact-btn link-btn";
       openLink.href = `/?v=${encodeURIComponent(job.video_id)}`;
-      openLink.textContent = "뷰어에서 열기";
+      openLink.textContent = t("batch.open_viewer", null, "뷰어에서 열기");
       actions.appendChild(openLink);
     } else if (job.status === "queued" || job.status === "running") {
       const cancelBtn = document.createElement("button");
       cancelBtn.type = "button";
       cancelBtn.className = "btn compact-btn";
-      cancelBtn.textContent = "취소";
+      cancelBtn.textContent = t("batch.cancel", null, "취소");
       cancelBtn.addEventListener("click", () => {
         cancelJob(job.job_id).catch((err) => showFeedback(null, { isError: true, message: err.message }));
       });
@@ -1031,7 +1059,7 @@ function renderQueueList() {
       const retryBtn = document.createElement("button");
       retryBtn.type = "button";
       retryBtn.className = "btn compact-btn";
-      retryBtn.textContent = "재시도";
+      retryBtn.textContent = t("batch.retry", null, "재시도");
       retryBtn.addEventListener("click", () => {
         retryJob(job.job_id).catch((err) => showFeedback(null, { isError: true, message: err.message }));
       });
@@ -1053,7 +1081,7 @@ function applyQueueState(qState) {
   for (const b of els.workersGroup.querySelectorAll("button[data-workers]")) {
     b.classList.toggle("active", Number(b.dataset.workers) === qState.max_workers);
   }
-  els.queuePauseBtn.textContent = qState.paused ? "재개" : "일시정지";
+  els.queuePauseBtn.textContent = qState.paused ? t("batch.resume", null, "재개") : t("batch.pause", null, "일시정지");
   els.queuePauseBtn.classList.toggle("active-toggle", Boolean(qState.paused));
 
   renderQueueList();
@@ -1076,8 +1104,11 @@ function connectQueueStream() {
   );
 }
 
-fetchQueueState()
-  .then((qState) => applyQueueState(qState))
-  .catch(() => {});
-refreshCachedVideos();
-connectQueueStream();
+initI18n().then(() => {
+  applyI18n();
+  fetchQueueState()
+    .then((qState) => applyQueueState(qState))
+    .catch(() => {});
+  refreshCachedVideos();
+  connectQueueStream();
+});

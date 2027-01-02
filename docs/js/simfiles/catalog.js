@@ -1,3 +1,4 @@
+import { t } from "../i18n.js";
 import { unescapeSsc } from "./parser.js";
 
 const DEFAULT_RAW_BASE =
@@ -98,7 +99,7 @@ export async function loadSimfileIndex(url = "./simfiles_index.json") {
 }
 
 export async function fetchSscText(songPath, index = null) {
-  if (!songPath) throw new Error("SSC 경로가 비어 있습니다.");
+  if (!songPath) throw new Error(t("simfile.empty_path", null, "SSC 경로가 비어 있습니다."));
   if (sscTextCache.has(songPath)) return sscTextCache.get(songPath);
   const branch = index?.branch || "stepp1-phoenix";
   const repo = index?.repo || "rayden-61/PIU-Simfiles";
@@ -112,7 +113,9 @@ export async function fetchSscText(songPath, index = null) {
     .join("/");
   const res = await fetch(`${base}${encodedPath}`);
   if (!res.ok) {
-    throw new Error(`SSC 파일을 불러오지 못했습니다 (${res.status}): ${songPath}`);
+    throw new Error(
+      t("simfile.fetch_failed", { status: res.status, path: songPath }, `SSC 파일을 불러오지 못했습니다 (${res.status}): ${songPath}`)
+    );
   }
   const text = await res.text();
   sscTextCache.set(songPath, text);

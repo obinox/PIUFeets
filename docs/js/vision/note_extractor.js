@@ -1,3 +1,4 @@
+import { t } from "../i18n.js";
 import { laneColorClass } from "./color_masks.js";
 
 const EVAL_FPS = 50.0; // Output 1D hit-signal grid (20ms bins + parabolic sub-frame refinement)
@@ -1143,7 +1144,10 @@ export function extractChartsFromPrebuiltStrips({
   for (let i = 0; i < layout.playfields.length; i++) {
     const pf = layout.playfields[i];
     if (onProgress) {
-      onProgress(i / totalPfs, `${pf.label} 시공간 궤적 및 롱노트 분석 중...`);
+      onProgress(
+        i / totalPfs,
+        t("worker.extracting_playfield", { label: pf.label }, `${pf.label} 시공간 궤적 및 롱노트 분석 중...`)
+      );
     }
     const { strips, nRaw, stripH } =
       stripMap[pf.id] || extractRawPlayfieldStrips(packedFrames, width, height, pf);
@@ -1185,7 +1189,7 @@ export function extractChartsFromPrebuiltStrips({
     };
   }
 
-  if (onProgress) onProgress(1.0, "노트 추출 완료");
+  if (onProgress) onProgress(1.0, t("worker.extract_done", null, "노트 추출 완료"));
   return charts;
 }
 

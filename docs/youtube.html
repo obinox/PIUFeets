@@ -3,16 +3,16 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>PIUFeets — 유튜브 스캔 분석</title>
+    <title data-i18n="meta.youtube_title">PIUFeets — 유튜브 스캔 분석</title>
     <link rel="stylesheet" href="./styles.css" />
   </head>
   <body data-page="youtube">
     <div class="app-shell">
       <header class="topbar">
-        <div class="brand">PIUFEETS</div>
-        <nav class="page-nav segmented" aria-label="입력 모드">
-          <a href="./index.html">로컬</a>
-          <a href="./youtube.html" class="active">유튜브</a>
+        <div class="brand" data-i18n="brand">PIUFEETS</div>
+        <nav class="page-nav segmented" aria-label="입력 모드" data-i18n-aria="nav.aria_mode">
+          <a href="./index.html" data-i18n="nav.local">로컬</a>
+          <a href="./youtube.html" class="active" data-i18n="nav.youtube">유튜브</a>
         </nav>
 
         <form id="url-form" class="url-form" autocomplete="off">
@@ -20,21 +20,22 @@
             id="url-input"
             type="text"
             placeholder="공식 PIU 유튜브 URL 입력 (예: https://www.youtube.com/watch?v=...)"
+            data-i18n-placeholder="topbar.url_placeholder"
             spellcheck="false"
           />
-          <button id="load-yt-btn" type="submit" class="btn">열기</button>
-          <select id="scan-rate-select" class="select" title="스캔 배속 (1x: 정밀, 2x: 빠름)">
+          <button id="load-yt-btn" type="submit" class="btn" data-i18n="topbar.yt_open">열기</button>
+          <select id="scan-rate-select" class="select" title="스캔 배속 (1x: 정밀, 2x: 빠름)" data-i18n-title="topbar.scan_rate_title">
             <option value="1" selected>1x</option>
             <option value="2">2x</option>
           </select>
-          <button id="scan-btn" type="button" class="btn primary" disabled>스캔</button>
-          <button id="cancel-scan-btn" type="button" class="btn hidden">중단</button>
-          <button id="calibrate-btn" type="button" class="btn" disabled>보정</button>
-          <button id="simfile-btn" type="button" class="btn simfile-btn" title="SSC 공식 채보 선택 및 싱크 설정" disabled>SSC</button>
+          <button id="scan-btn" type="button" class="btn primary" data-i18n="topbar.scan" disabled>스캔</button>
+          <button id="cancel-scan-btn" type="button" class="btn hidden" data-i18n="topbar.cancel_scan">중단</button>
+          <button id="calibrate-btn" type="button" class="btn" data-i18n="topbar.calibrate" disabled>보정</button>
+          <button id="simfile-btn" type="button" class="btn simfile-btn" title="SSC 공식 채보 선택 및 싱크 설정" data-i18n="topbar.simfile" data-i18n-title="topbar.simfile_title" disabled>SSC</button>
         </form>
 
         <div class="topbar-right">
-          <div id="pf-switcher" class="segmented hidden" role="group" aria-label="플레이필드 선택"></div>
+          <div id="pf-switcher" class="segmented hidden" role="group" aria-label="플레이필드 선택" data-i18n-aria="topbar.pf_aria"></div>
         </div>
 
         <div id="job-bar" class="job-bar hidden">
@@ -49,21 +50,21 @@
         </div>
 
         <div id="calibration-bar" class="calibration-bar hidden">
-          <span class="cal-title">레이아웃 보정</span>
+          <span class="cal-title" data-i18n="calibration.title">레이아웃 보정</span>
           <label class="cal-field">
-            모드
+            <span data-i18n="calibration.mode_label">모드</span>
             <select id="cal-layout-type" class="select compact">
-              <option value="single_solo">싱글 (단일 5패널)</option>
-              <option value="dual_single">듀얼 싱글 (P1+P2)</option>
-              <option value="double">더블 (10패널)</option>
-              <option value="coop_2">CO-OP x2 (2인 10패널)</option>
-              <option value="coop_3">CO-OP x3 (3인 10패널)</option>
+              <option value="single_solo" data-i18n="calibration.modes.single_solo">싱글 (단일 5패널)</option>
+              <option value="dual_single" data-i18n="calibration.modes.dual_single">듀얼 싱글 (P1+P2)</option>
+              <option value="double" data-i18n="calibration.modes.double">더블 (10패널)</option>
+              <option value="coop_2" data-i18n="calibration.modes.coop_2">CO-OP x2 (2인 10패널)</option>
+              <option value="coop_3" data-i18n="calibration.modes.coop_3">CO-OP x3 (3인 10패널)</option>
             </select>
           </label>
-          <span class="cal-help">영상 위 노란 리셉터 선과 좌/우 경계 핸들을 드래그해 맞춘 뒤 재추출하세요. (재스캔 불필요)</span>
+          <span class="cal-help" data-i18n="calibration.help_docs">영상 위 노란 리셉터 선과 좌/우 경계 핸들을 드래그해 맞춘 뒤 재추출하세요. (재스캔 불필요)</span>
           <div class="cal-actions">
-            <button id="cal-apply-btn" type="button" class="btn primary">노트 재추출</button>
-            <button id="cal-cancel-btn" type="button" class="btn">닫기</button>
+            <button id="cal-apply-btn" type="button" class="btn primary" data-i18n="calibration.apply_reextract">노트 재추출</button>
+            <button id="cal-cancel-btn" type="button" class="btn" data-i18n="calibration.cancel">닫기</button>
           </div>
         </div>
       </div>
@@ -78,12 +79,12 @@
               <canvas id="overlay-canvas"></canvas>
 
               <div id="empty-state" class="empty-state">
-                <div class="empty-title">공식 PIU 유튜브 URL을 입력하세요</div>
-                <p class="empty-desc">
+                <div class="empty-title" data-i18n="empty.youtube_title">공식 PIU 유튜브 URL을 입력하세요</div>
+                <p class="empty-desc" data-i18n-html="empty.youtube_desc_html">
                   유튜브 URL을 연 뒤 <strong>스캔</strong> 버튼을 눌러 현재 탭 공유를 허용하면<br />
                   브라우저에서 영상을 캡쳐해 노트를 추출하고 발 배치를 계산합니다.
                 </p>
-                <div class="empty-keys mono">
+                <div class="empty-keys mono" data-i18n="empty.keys">
                   Space / 영상 클릭 재생·정지 · ←/→ 스텝 이동 · [ / ] 구간반복 A/B
                 </div>
               </div>
@@ -96,8 +97,8 @@
         <aside class="inspector-pane">
           <div class="panel minimap-panel">
             <div class="panel-head">
-              <span>발판 · 회전</span>
-              <span id="facing-readout" class="mono muted">0° · 정면</span>
+              <span data-i18n="minimap.title">발판 · 회전</span>
+              <span id="facing-readout" class="mono muted" data-i18n="minimap.facing_default">0° · 정면</span>
             </div>
             <div class="minimap-wrap">
               <canvas id="minimap-canvas"></canvas>
@@ -107,67 +108,67 @@
 
           <div class="panel style-panel">
             <div class="panel-head">
-              <span>발 배치 옵션</span>
+              <span data-i18n="options.title">발 배치 옵션</span>
             </div>
 
             <div class="toggle-grid">
               <label class="toggle-row">
                 <input id="opt-heel-toe" type="checkbox" checked />
-                <span>최소동선</span>
+                <span data-i18n="options.heel_toe">최소동선</span>
               </label>
               <label class="toggle-row">
                 <input id="opt-trail" type="checkbox" checked />
-                <span>궤적</span>
+                <span data-i18n="options.trail">궤적</span>
               </label>
               <label class="toggle-row">
                 <input id="opt-com" type="checkbox" checked />
-                <span>무게중심</span>
+                <span data-i18n="options.com">무게중심</span>
               </label>
-              <label class="toggle-row" title="다음 스텝에서 이동할 발의 예정 위치를 점선 원으로 표시">
+              <label class="toggle-row" title="다음 스텝에서 이동할 발의 예정 위치를 점선 원으로 표시" data-i18n-title="options.next_foot_title">
                 <input id="opt-next-foot" type="checkbox" checked />
-                <span>다음발</span>
+                <span data-i18n="options.next_foot">다음발</span>
               </label>
-              <label id="opt-coop-dim-wrap" class="toggle-row hidden" title="CO-OP에서 1P/2P/3P 선택 시 다른 플레이어를 숨기지 않고 흐리게 표시">
+              <label id="opt-coop-dim-wrap" class="toggle-row hidden" title="CO-OP에서 1P/2P/3P 선택 시 다른 플레이어를 숨기지 않고 흐리게 표시" data-i18n-title="options.coop_dim_title">
                 <input id="opt-coop-dim" type="checkbox" checked />
-                <span>타인 흐리게</span>
+                <span data-i18n="options.coop_dim">타인 흐리게</span>
               </label>
             </div>
 
             <label id="com-style-row" class="com-style-row">
-              <span>무게중심 모양</span>
+              <span data-i18n="options.com_style_label">무게중심 모양</span>
               <select id="opt-com-style" class="select compact">
-                <option value="shoulders" selected>어깨바 + 시선</option>
-                <option value="pin">통합 나침반 핀</option>
-                <option value="diamond">마름모 + 꺾쇠</option>
-                <option value="ring">원형 + 짧은 촉</option>
+                <option value="shoulders" data-i18n="options.com_styles.shoulders" selected>어깨바 + 시선</option>
+                <option value="pin" data-i18n="options.com_styles.pin">통합 나침반 핀</option>
+                <option value="diamond" data-i18n="options.com_styles.diamond">마름모 + 꺾쇠</option>
+                <option value="ring" data-i18n="options.com_styles.ring">원형 + 짧은 촉</option>
               </select>
             </label>
 
             <div id="preset-group" class="segmented full" role="group">
-              <button type="button" data-preset="standard" class="active">기본</button>
-              <button type="button" data-preset="bracket">브라켓</button>
-              <button type="button" data-preset="low_twist">틀기 최소</button>
-              <button type="button" data-preset="custom">커스텀</button>
+              <button type="button" data-preset="standard" class="active" data-i18n="presets.standard">기본</button>
+              <button type="button" data-preset="bracket" data-i18n="presets.bracket">브라켓</button>
+              <button type="button" data-preset="low_twist" data-i18n="presets.low_twist">틀기 최소</button>
+              <button type="button" data-preset="custom" data-i18n="presets.custom">커스텀</button>
             </div>
 
             <div class="sliders">
               <label class="slider-row">
-                <span>틀기 페널티</span>
+                <span data-i18n="sliders.twist">틀기 페널티</span>
                 <input id="w-twist" type="range" min="0.2" max="10" step="0.1" value="1.1" />
                 <output id="val-twist" class="mono">1.1</output>
               </label>
               <label class="slider-row">
-                <span>360° 회전 페널티</span>
+                <span data-i18n="sliders.spin">360° 회전 페널티</span>
                 <input id="w-spin" type="range" min="0.1" max="8" step="0.05" value="0.65" />
                 <output id="val-spin" class="mono">0.65</output>
               </label>
               <label class="slider-row">
-                <span>더블스텝 페널티</span>
+                <span data-i18n="sliders.double">더블스텝 페널티</span>
                 <input id="w-double" type="range" min="1" max="24" step="0.5" value="12.5" />
                 <output id="val-double" class="mono">12.5</output>
               </label>
               <label class="slider-row">
-                <span>브라켓 페널티</span>
+                <span data-i18n="sliders.bracket">브라켓 페널티</span>
                 <input id="w-bracket" type="range" min="0.5" max="16" step="0.5" value="8.5" />
                 <output id="val-bracket" class="mono">8.5</output>
               </label>
@@ -176,32 +177,32 @@
 
           <div class="panel summary-panel">
             <div class="panel-head">
-              <span>패턴 요약</span>
+              <span data-i18n="summary.title">패턴 요약</span>
               <span id="step-count-readout" class="mono muted">0 steps</span>
             </div>
             <div class="metric-grid">
               <div class="metric-cell">
-                <span class="metric-label">틀기</span>
+                <span class="metric-label" data-i18n="summary.twist">틀기</span>
                 <span id="cnt-twist" class="metric-val mono">0</span>
               </div>
               <div class="metric-cell">
-                <span class="metric-label">180°</span>
+                <span class="metric-label" data-i18n="summary.back_180">180°</span>
                 <span id="cnt-back" class="metric-val mono">0</span>
               </div>
               <div class="metric-cell">
-                <span class="metric-label">360° 회전</span>
+                <span class="metric-label" data-i18n="summary.spin_360">360° 회전</span>
                 <span id="cnt-spin" class="metric-val mono">0</span>
               </div>
               <div class="metric-cell">
-                <span class="metric-label">브라켓</span>
+                <span class="metric-label" data-i18n="summary.bracket">브라켓</span>
                 <span id="cnt-bracket" class="metric-val mono">0</span>
               </div>
               <div class="metric-cell">
-                <span class="metric-label">더블스텝</span>
+                <span class="metric-label" data-i18n="summary.double_step">더블스텝</span>
                 <span id="cnt-double" class="metric-val mono">0</span>
               </div>
               <div class="metric-cell">
-                <span class="metric-label">저신뢰도</span>
+                <span class="metric-label" data-i18n="summary.low_conf">저신뢰도</span>
                 <span id="cnt-lowconf" class="metric-val mono">0</span>
               </div>
             </div>
@@ -212,14 +213,14 @@
       <footer class="transport-bar">
         <div class="transport-controls">
           <div class="ctrl-group">
-            <button id="play-btn" type="button" class="btn primary" disabled>재생</button>
-            <button id="prev-step-btn" type="button" class="btn" title="이전 스텝 (←)" disabled>◀</button>
-            <button id="next-step-btn" type="button" class="btn" title="다음 스텝 (→)" disabled>▶</button>
+            <button id="play-btn" type="button" class="btn primary" data-i18n="transport.play" disabled>재생</button>
+            <button id="prev-step-btn" type="button" class="btn" title="이전 스텝 (←)" data-i18n-title="transport.prev_step_title" disabled>◀</button>
+            <button id="next-step-btn" type="button" class="btn" title="다음 스텝 (→)" data-i18n-title="transport.next_step_title" disabled>▶</button>
             <span id="time-readout" class="time-readout mono">00:00.000 / 00:00.000</span>
           </div>
 
           <div class="ctrl-group">
-            <div id="speed-group" class="segmented" role="group" aria-label="재생 배속">
+            <div id="speed-group" class="segmented" role="group" aria-label="재생 배속" data-i18n-aria="transport.speed_aria">
               <button type="button" data-rate="0.25">0.25x</button>
               <button type="button" data-rate="0.5">0.5x</button>
               <button type="button" data-rate="0.75">0.75x</button>
@@ -228,11 +229,11 @@
           </div>
 
           <div class="ctrl-group">
-            <button id="loop-a-btn" type="button" class="btn mono" title="구간 시작 A ([)" disabled>A</button>
-            <button id="loop-b-btn" type="button" class="btn mono" title="구간 끝 B (])" disabled>B</button>
-            <button id="loop-clear-btn" type="button" class="btn" disabled>해제</button>
+            <button id="loop-a-btn" type="button" class="btn mono" title="구간 시작 A ([)" data-i18n="transport.loop_a" data-i18n-title="transport.loop_a_title" disabled>A</button>
+            <button id="loop-b-btn" type="button" class="btn mono" title="구간 끝 B (])" data-i18n="transport.loop_b" data-i18n-title="transport.loop_b_title" disabled>B</button>
+            <button id="loop-clear-btn" type="button" class="btn" data-i18n="transport.loop_clear" disabled>해제</button>
             <span class="sep"></span>
-            <span class="ctrl-label">싱크</span>
+            <span class="ctrl-label" data-i18n="transport.sync_label">싱크</span>
             <button id="sync-minus-btn" type="button" class="btn mono" disabled>-10</button>
             <span id="sync-readout" class="mono sync-val">0ms</span>
             <button id="sync-plus-btn" type="button" class="btn mono" disabled>+10</button>
@@ -249,18 +250,18 @@
       <div class="modal-card">
         <div class="modal-head">
           <div class="modal-title-row">
-            <span id="simfile-modal-title" class="modal-title">SSC 채보 선택</span>
-            <span id="simfile-current-badge" class="simfile-status-pill mono">비전</span>
+            <span id="simfile-modal-title" class="modal-title" data-i18n="simfile.modal_title">SSC 채보 선택</span>
+            <span id="simfile-current-badge" class="simfile-status-pill mono" data-i18n="simfile.badge_vision">비전</span>
           </div>
-          <button id="simfile-close-btn" type="button" class="btn">닫기</button>
+          <button id="simfile-close-btn" type="button" class="btn" data-i18n="simfile.close">닫기</button>
         </div>
 
         <div class="modal-body">
           <div class="simfile-search-row">
-            <input id="simfile-search" type="text" placeholder="곡명 · 아티스트 · 시리즈 검색 (예: Euphorianic, Tropicanic)" spellcheck="false" autocomplete="off" />
+            <input id="simfile-search" type="text" placeholder="곡명 · 아티스트 · 시리즈 검색 (예: Euphorianic, Tropicanic)" data-i18n-placeholder="simfile.search_placeholder" spellcheck="false" autocomplete="off" />
             <label class="toggle-row simfile-ucs-toggle">
               <input id="simfile-include-ucs" type="checkbox" />
-              <span>UCS/퀘스트 포함</span>
+              <span data-i18n="simfile.include_ucs">UCS/퀘스트 포함</span>
             </label>
           </div>
           <div id="simfile-song-list" class="simfile-song-list"></div>
@@ -268,7 +269,7 @@
           <div id="simfile-chart-assign" class="simfile-chart-assign hidden"></div>
 
           <label class="slider-row simfile-speed-row">
-            <span>배속 미세조정</span>
+            <span data-i18n="simfile.speed_scale">배속 미세조정</span>
             <input id="simfile-speed-scale" type="range" min="0.85" max="1.15" step="0.01" value="1.00" />
             <output id="simfile-speed-val" class="mono">1.00x</output>
           </label>
@@ -276,11 +277,11 @@
 
         <div class="modal-foot">
           <div class="modal-foot-left">
-            <button id="simfile-upload-btn" type="button" class="btn">.ssc 파일 첨부</button>
+            <button id="simfile-upload-btn" type="button" class="btn" data-i18n="simfile.upload_btn">.ssc 파일 첨부</button>
             <input id="simfile-file-input" type="file" accept=".ssc" hidden />
-            <button id="simfile-revert-btn" type="button" class="btn">비전으로 되돌리기</button>
+            <button id="simfile-revert-btn" type="button" class="btn" data-i18n="simfile.revert_btn">비전으로 되돌리기</button>
           </div>
-          <button id="simfile-apply-btn" type="button" class="btn primary" disabled>적용</button>
+          <button id="simfile-apply-btn" type="button" class="btn primary" data-i18n="simfile.apply_btn" disabled>적용</button>
         </div>
       </div>
     </div>

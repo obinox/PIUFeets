@@ -1,3 +1,4 @@
+import { initI18n, t } from "./i18n.js";
 import { resolveCoopSpacing, solveFooting } from "./footing/solver.js";
 import {
   buildSyncTraceFromCharts,
@@ -47,13 +48,13 @@ async function scanLocalMp4Fast({ id, file, fallbackDurationSec = 0, onProgress 
     typeof EncodedVideoChunk !== "function" ||
     typeof OffscreenCanvas !== "function"
   ) {
-    throw new Error("WEBCODECS_UNSUPPORTED: WebCodecs 또는 OffscreenCanvas를 지원하지 않는 브라우저입니다.");
+    throw new Error(`WEBCODECS_UNSUPPORTED: ${t("worker.unsupported_browser", null, "WebCodecs 또는 OffscreenCanvas를 지원하지 않는 브라우저입니다.")}`);
   }
 
   const track = await parseMp4VideoTrack(file);
   const support = await VideoDecoder.isConfigSupported(track.config);
   if (!support || !support.supported) {
-    throw new Error(`WEBCODECS_UNSUPPORTED: 코덱 미지원 (${track.config.codec})`);
+    throw new Error(`WEBCODECS_UNSUPPORTED: ${t("worker.unsupported_codec", { codec: track.config.codec }, `코덱 미지원 (${track.config.codec})`)}`);
   }
 
   const durationSec = track.durationSec || fallbackDurationSec || 0;
@@ -108,15 +109,15 @@ async function scanLocalMp4Fast({ id, file, fallbackDurationSec = 0, onProgress 
 
     let firstKeyIdx = samples.findIndex((s) => s.isKey);
     if (firstKeyIdx < 0) {
-      throw new Error("WEBCODECS_UNSUPPORTED: 키프레임을 찾을 수 없습니다.");
+      throw new Error(`WEBCODECS_UNSUPPORTED: ${t("worker.no_keyframe", null, "키프레임을 찾을 수 없습니다.")}`);
     }
 
     for (let i = firstKeyIdx; i < totalSamples; i++) {
       if (cancelledIds.has(id)) {
-        throw new Error("스캔이 취소되었습니다.");
+        throw new Error(t("errors.scan_cancelled", null, "스캔이 취소되었습니다."));
       }
       if (decodeErr) {
-        throw new Error(`WEBCODECS_UNSUPPORTED: 디코딩 오류 (${decodeErr.message || decodeErr})`);
+        throw new Error(`WEBCODECS_UNSUPPORTED: ${t("worker.decode_error", { detail: decodeErr.message || decodeErr }, `디코딩 오류 (${decodeErr.message || decodeErr})`)}`);
       }
 
       const s = samples[i];
@@ -141,14 +142,18 @@ async function scanLocalMp4Fast({ id, file, fallbackDurationSec = 0, onProgress 
         const curSec = Math.max(0, s.ptsSec);
         onProgress(
           frac,
-          `고속 디코딩 중... (${Math.floor(curSec)}s / ${Math.floor(durationSec)}s · ${packedFrames.length}프레임)`
+          t(
+            "worker.fast_decoding",
+            { cur: Math.floor(curSec), dur: Math.floor(durationSec), frames: packedFrames.length },
+            `고속 디코딩 중... (${Math.floor(curSec)}s / ${Math.floor(durationSec)}s · ${packedFrames.length}프레임)`
+          )
         );
       }
     }
 
     await decoder.flush();
     if (decodeErr) {
-      throw new Error(`WEBCODECS_UNSUPPORTED: 디코딩 오류 (${decodeErr.message || decodeErr})`);
+      throw new Error(`WEBCODECS_UNSUPPORTED: ${t("worker.decode_error", { detail: decodeErr.message || decodeErr }, `디코딩 오류 (${decodeErr.message || decodeErr})`)}`);
     }
   } finally {
     try {
@@ -159,7 +164,7 @@ async function scanLocalMp4Fast({ id, file, fallbackDurationSec = 0, onProgress 
   }
 
   if (packedFrames.length < 10) {
-    throw new Error("WEBCODECS_UNSUPPORTED: 디코딩된 프레임이 너무 적습니다.");
+    throw new Error(`WEBCODECS_UNSUPPORTED: ${t("worker.too_few_frames", null, "디코딩된 프레임이 너무 적습니다.")}`);
   }
 
   // Ensure timestamps are strictly monotonic if decoder delivered out-of-order PTS
@@ -249,7 +254,7 @@ function runAnalysisPipeline({
     id,
     type: "progress",
     progress: progressBase + progressSpan * 0.15,
-    message: "리셉터 및 싱글/더블 레이아웃 탐지 중...",
+    message: t("worker.detecting_layout", null, "리셉터 및 싱글/더블 레이아웃 탐지 중..."),
   });
   const layout = detectLayoutFromPacked({
     packedFrames,
@@ -276,7 +281,7 @@ function runAnalysisPipeline({
       id,
       type: "progress",
       progress: progressBase + progressSpan * 0.55,
-      message: `SSC 채보(${simfileCandidate.song.title}) 자동 싱크 정렬 중...`,
+      message: t("worker.ssc_auto_syncing", { title: simfileCandidate.song.title }, `SSC 채보(${simfileCandidate.song.title}) 자동 싱크 정렬 중...`),
     });
     try {
       const synced = syncSimfileForLayout({
@@ -323,7 +328,7 @@ function runAnalysisPipeline({
     id,
     type: "progress",
     progress: progressBase + progressSpan * 0.90,
-    message: "생체역학 발 배치(DP) 계산 중...",
+    message: t("worker.solving_footing", null, "생체역학 발 배치(DP) 계산 중..."),
   });
   const footings = solveAllFootings(layout, charts, style || { preset: "standard" }, {});
 
@@ -338,6 +343,7 @@ self.onmessage = async (ev) => {
   }
 
   try {
+    await initI18n();
     if (type === "analyze_local_mp4") {
       const { file, videoId, durationSec, difficultyHints, style, simfileCandidate, forceVision } = payload;
       const scanData = await scanLocalMp4Fast({
@@ -349,7 +355,7 @@ self.onmessage = async (ev) => {
         },
       });
       if (cancelledIds.has(id)) {
-        throw new Error("스캔이 취소되었습니다.");
+        throw new Error(t("errors.scan_cancelled", null, "스캔이 취소되었습니다."));
       }
       const result = runAnalysisPipeline({
         id,
@@ -384,7 +390,7 @@ self.onmessage = async (ev) => {
 
     if (type === "reextract_layout") {
       if (!lastScan) {
-        throw new Error("이전 스캔 데이터가 없습니다. 먼저 영상을 스캔해 주세요.");
+        throw new Error(t("worker.no_previous_scan", null, "이전 스캔 데이터가 없습니다. 먼저 영상을 스캔해 주세요."));
       }
       const { layout, style } = payload;
       const charts = extractChartsFromPacked({
@@ -399,7 +405,7 @@ self.onmessage = async (ev) => {
         },
       });
 
-      self.postMessage({ id, type: "progress", progress: 0.90, message: "발 배치 재계산 중..." });
+      self.postMessage({ id, type: "progress", progress: 0.90, message: t("worker.recalculating_footing", null, "발 배치 재계산 중...") });
       const footings = solveAllFootings(layout, charts, style || { preset: "standard" }, {});
 
       self.postMessage({ id, type: "result", result: { layout, charts, footings } });
@@ -423,7 +429,7 @@ self.onmessage = async (ev) => {
         strict: false,
       });
       if (!synced || !synced.charts) {
-        throw new Error(`SSC 싱크 정렬 실패: ${synced?.info?.reason || "unknown"}`);
+        throw new Error(t("simfile.sync_failed", { reason: synced?.info?.reason || "unknown" }, `SSC 싱크 정렬 실패: ${synced?.info?.reason || "unknown"}`));
       }
       const footings = solveAllFootings(layout, synced.charts, style || { preset: "standard" }, {});
       self.postMessage({ id, type: "result", result: { charts: synced.charts, footings, syncInfo: synced.info } });

@@ -1,3 +1,4 @@
+import { applyI18n, initI18n, t } from "./i18n.js";
 import { PRESET_WEIGHTS } from "./footing/presets.js";
 import {
   fetchSscText,
@@ -140,7 +141,7 @@ function callWorker(type, payload, { transfer = [], onProgress = null, signal = 
     };
     if (signal) {
       if (signal.aborted) {
-        reject(new Error("스캔이 취소되었습니다."));
+        reject(new Error(t("errors.scan_cancelled", null, "스캔이 취소되었습니다.")));
         return;
       }
       signal.addEventListener("abort", onAbort, { once: true });
@@ -284,7 +285,7 @@ function togglePlay() {
 
 function syncPlayButtonUI() {
   const paused = isMediaPaused();
-  els.playBtn.textContent = paused ? "재생" : "정지";
+  els.playBtn.textContent = paused ? t("transport.play", null, "재생") : t("transport.pause", null, "정지");
 }
 
 els.localVideo?.addEventListener("play", syncPlayButtonUI);
@@ -367,9 +368,9 @@ function buildPlayfieldSwitcher() {
     label: pf.label || pf.id.toUpperCase(),
   }));
   if (state.layout.layout_type === "dual_single") {
-    options.push({ key: "both", label: "양쪽" });
+    options.push({ key: "both", label: t("topbar.pf_both_dual", null, "양쪽") });
   } else if (state.layout.layout_type === "coop_2" || state.layout.layout_type === "coop_3") {
-    options.push({ key: "both", label: "전체" });
+    options.push({ key: "both", label: t("topbar.pf_both_coop", null, "전체") });
   }
 
   for (const opt of options) {
@@ -413,7 +414,7 @@ function updateSummaryPanel() {
   const footing = state.footings[state.inspectorPfId];
   if (!footing) return;
   const s = footing.summary;
-  els.stepCountReadout.textContent = `${s.total_steps} steps`;
+  els.stepCountReadout.textContent = t("summary.steps_count", { count: s.total_steps }, `${s.total_steps} steps`);
   els.cntTwist.textContent = s.twist_count;
   els.cntBack.textContent = s.back_180_count;
   els.cntSpin.textContent = s.spin_count;
@@ -448,15 +449,15 @@ function applyAnalysisResult({ layout, charts, footings }) {
 
   const minConf = Math.min(...layout.playfields.map((pf) => pf.confidence ?? 1));
   if (minConf < 0.55) {
-    setStatus("레이아웃 자동 탐지 신뢰도가 낮습니다. 상단 '보정'으로 리셉터 위치를 맞춰주세요.", null, false);
+    setStatus(t("status.low_layout_conf", null, "레이아웃 자동 탐지 신뢰도가 낮습니다. 상단 '보정'으로 리셉터 위치를 맞춰주세요."), null, false);
     toggleCalibration(true);
   } else {
     const totalNotes = Object.values(charts).reduce((s, c) => s + c.notes.length, 0);
     const hasSsc = Object.values(charts).some((c) => c && c.chart_source === "simfile");
     setStatus(
       hasSsc
-        ? `SSC 채보 자동 싱크 완료 (${layout.layout_type} · ${totalNotes}노트)`
-        : `분석 완료 (${layout.layout_type} · ${totalNotes}노트 추출)`,
+        ? t("status.ssc_auto_sync_done", { layout: layout.layout_type, notes: totalNotes }, `SSC 채보 자동 싱크 완료 (${layout.layout_type} · ${totalNotes}노트)`)
+        : t("status.analyze_done", { layout: layout.layout_type, notes: totalNotes }, `분석 완료 (${layout.layout_type} · ${totalNotes}노트 추출)`),
       null,
       false,
       3000
@@ -538,7 +539,7 @@ async function scanAndAnalyzeLocalFile(file, difficultyHints, signal, forceVisio
     await persistCurrentChartToFolder();
   } catch (err) {
     const msg = err?.message || "";
-    if (signal?.aborted || msg.includes("취소")) throw err;
+    if (signal?.aborted || msg === t("errors.scan_cancelled", null, "스캔이 취소되었습니다.") || msg.includes("취소")) throw err;
     if (!msg.startsWith("WEBCODECS_UNSUPPORTED")) throw err;
 
     console.info("WebCodecs fallback to <video> scan:", msg);
@@ -562,7 +563,7 @@ function renderFolderSelect(selectedKey = "") {
   }
   const placeholder = document.createElement("option");
   placeholder.value = "";
-  placeholder.textContent = `폴더 곡 (${state.folderEntries.length})`;
+  placeholder.textContent = t("topbar.folder_count", { count: state.folderEntries.length }, `폴더 곡 (${state.folderEntries.length})`);
   els.folderSelect.appendChild(placeholder);
 
   for (const entry of state.folderEntries) {
@@ -584,12 +585,12 @@ async function activateFolderHandle(dirHandle, writable = true, { silent = false
   state.folderWritable = writable;
   state.folderEntries = await scanLocalFolder(dirHandle, { localOnly: true });
   const analyzedCnt = state.folderEntries.filter((e) => e.hasChart).length;
-  els.folderBtn.textContent = `폴더: ${dirHandle.name}`;
+  els.folderBtn.textContent = t("topbar.folder_connected_btn", { name: dirHandle.name }, `폴더: ${dirHandle.name}`);
   els.folderBtn.classList.add("connected");
   renderFolderSelect(state.activeFolderEntry?.key || "");
   if (!silent) {
     setStatus(
-      `로컬 폴더 연결됨 (${dirHandle.name} · 총 ${state.folderEntries.length}곡, 채보 ${analyzedCnt}곡)`,
+      t("status.folder_connected", { name: dirHandle.name, total: state.folderEntries.length, analyzed: analyzedCnt }, `로컬 폴더 연결됨 (${dirHandle.name} · 총 ${state.folderEntries.length}곡, 채보 ${analyzedCnt}곡)`),
       null,
       false,
       2500
@@ -654,11 +655,11 @@ async function openFolderEntry(entry) {
   state.loopB = null;
 
   try {
-    setStatus("로컬 폴더에서 영상/채보 불러오는 중...", null, false);
+    setStatus(t("status.folder_loading", null, "로컬 폴더에서 영상/채보 불러오는 중..."), null, false);
     const { videoFile, meta, layout, charts } = await loadFolderEntry(entry);
     if (meta?.title) state.title = meta.title;
     if (!videoFile) {
-      throw new Error("로컬 영상 파일을 찾을 수 없습니다.");
+      throw new Error(t("errors.local_video_not_found", null, "로컬 영상 파일을 찾을 수 없습니다."));
     }
 
     state.sourceType = "local";
@@ -670,7 +671,7 @@ async function openFolderEntry(entry) {
 
     await new Promise((resolve, reject) => {
       els.localVideo.onloadedmetadata = () => resolve();
-      els.localVideo.onerror = () => reject(new Error("로컬 영상 파일을 열 수 없습니다."));
+      els.localVideo.onerror = () => reject(new Error(t("errors.local_video_open", null, "로컬 영상 파일을 열 수 없습니다.")));
     });
     state.durationSec = els.localVideo.duration || meta?.duration_sec || 0;
     if (els.reanalyzeBtn) els.reanalyzeBtn.disabled = false;
@@ -683,7 +684,7 @@ async function openFolderEntry(entry) {
         overrides: {},
       });
       applyAnalysisResult({ layout, charts, footings });
-      setStatus(`로컬 폴더 채보 로드 완료 (${state.title})`, null, false, 2500);
+      setStatus(t("status.folder_loaded", { title: state.title }, `로컬 폴더 채보 로드 완료 (${state.title})`), null, false, 2500);
       return;
     }
 
@@ -707,7 +708,7 @@ async function openFolderEntry(entry) {
       syncPlayButtonUI();
     }
   } catch (err) {
-    setStatus(err.message || "로컬 폴더 항목을 열지 못했습니다.", null, true);
+    setStatus(err.message || t("errors.local_folder_open", null, "로컬 폴더 항목을 열지 못했습니다."), null, true);
   }
 }
 
@@ -720,7 +721,7 @@ async function initSavedFolder() {
     await activateFolderHandle(saved, true, { silent: true });
   } else {
     state.pendingFolderHandle = saved;
-    els.folderBtn.textContent = `재연결: ${saved.name}`;
+    els.folderBtn.textContent = t("topbar.folder_reconnect_btn", { name: saved.name }, `재연결: ${saved.name}`);
     els.folderBtn.classList.add("connected");
   }
 }
@@ -745,7 +746,7 @@ if (PAGE_MODE === "local") {
       await activateFolderHandle(handle, writable);
     } catch (err) {
       if (err?.name !== "AbortError") {
-        setStatus(err.message || "로컬 폴더 연결에 실패했습니다.", null, true);
+        setStatus(err.message || t("errors.local_folder_connect", null, "로컬 폴더 연결에 실패했습니다."), null, true);
       }
     }
   });
@@ -757,12 +758,12 @@ if (PAGE_MODE === "local") {
       state.folderHandle = null;
       state.folderWritable = false;
       state.folderEntries = await scanFileListFallback(files, { localOnly: true });
-      els.folderBtn.textContent = `폴더 (${state.folderEntries.length})`;
+      els.folderBtn.textContent = t("topbar.folder_readonly_btn", { count: state.folderEntries.length }, `폴더 (${state.folderEntries.length})`);
       els.folderBtn.classList.add("connected");
       renderFolderSelect("");
-      setStatus(`폴더 연결됨 (읽기 전용 · ${state.folderEntries.length}곡)`, null, false, 2500);
+      setStatus(t("status.folder_readonly_connected", { count: state.folderEntries.length }, `폴더 연결됨 (읽기 전용 · ${state.folderEntries.length}곡)`), null, false, 2500);
     } catch (err) {
-      setStatus(err.message || "폴더를 읽지 못했습니다.", null, true);
+      setStatus(err.message || t("errors.local_folder_read", null, "폴더를 읽지 못했습니다."), null, true);
     } finally {
       els.folderInput.value = "";
     }
@@ -790,7 +791,7 @@ if (PAGE_MODE === "local") {
       const hints = parseDifficultyHints(state.title);
       await scanAndAnalyzeLocalFile(state.activeLocalFile, hints, state.scanAbort.signal);
     } catch (err) {
-      setStatus(err.message || "노트 재분석에 실패했습니다.", null, true);
+      setStatus(err.message || t("errors.reanalyze_failed", null, "노트 재분석에 실패했습니다."), null, true);
     } finally {
       state.isScanning = false;
       state.scanAbort = null;
@@ -829,7 +830,7 @@ if (PAGE_MODE === "local") {
 
     await new Promise((resolve, reject) => {
       els.localVideo.onloadedmetadata = () => resolve();
-      els.localVideo.onerror = () => reject(new Error("MP4 파일을 열 수 없습니다."));
+      els.localVideo.onerror = () => reject(new Error(t("errors.mp4_open", null, "MP4 파일을 열 수 없습니다.")));
     }).catch((err) => {
       setStatus(err.message, null, true);
       return;
@@ -847,7 +848,7 @@ if (PAGE_MODE === "local") {
       const hints = parseDifficultyHints(file.name);
       await scanAndAnalyzeLocalFile(file, hints, state.scanAbort.signal);
     } catch (err) {
-      setStatus(err.message || "로컬 MP4 분석에 실패했습니다.", null, true);
+      setStatus(err.message || t("errors.mp4_analyze_failed", null, "로컬 MP4 분석에 실패했습니다."), null, true);
     } finally {
       state.isScanning = false;
       state.scanAbort = null;
@@ -884,13 +885,13 @@ if (PAGE_MODE === "youtube") {
       els.pfSwitcher.classList.add("hidden");
       els.calibrateBtn.disabled = true;
 
-      setStatus("유튜브 플레이어 불러오는 중...", null, false);
+      setStatus(t("status.yt_loading", null, "유튜브 플레이어 불러오는 중..."), null, false);
       await yt.load(videoId);
       state.title = yt.getTitle();
       state.durationSec = yt.getDuration();
       els.scanBtn.disabled = false;
       enablePlaybackControls(true);
-      setStatus("영상 준비 완료 — 상단 '스캔' 버튼을 눌러 현재 탭 공유를 허용하면 분석이 시작됩니다.", null, false);
+      setStatus(t("status.yt_ready", null, "영상 준비 완료 — 상단 '스캔' 버튼을 눌러 현재 탭 공유를 허용하면 분석이 시작됩니다."), null, false);
     } catch (err) {
       setStatus(err.message, null, true);
     }
@@ -905,7 +906,7 @@ if (PAGE_MODE === "youtube") {
     els.cancelScanBtn.classList.remove("hidden");
     els.loadYtBtn.disabled = true;
     els.scanBlocker.classList.remove("hidden");
-    setStatus("브라우저 상단 팝업에서 '현재 탭' 공유를 허용해 주세요...", 0.02, false);
+    setStatus(t("status.yt_share_prompt", null, "브라우저 상단 팝업에서 '현재 탭' 공유를 허용해 주세요..."), 0.02, false);
 
     try {
       const scanRate = Number(els.scanRateSelect.value || 1);
@@ -921,7 +922,7 @@ if (PAGE_MODE === "youtube") {
       const hints = parseDifficultyHints(state.title);
       await runWorkerOnScan(scanData, hints);
     } catch (err) {
-      setStatus(err.message || "스캔에 실패했습니다.", null, true);
+      setStatus(err.message || t("errors.scan_failed", null, "스캔에 실패했습니다."), null, true);
       yt.pause();
       yt.setPlaybackRate(1.0);
       yt.unMute();
@@ -1099,11 +1100,11 @@ function isSscLayoutOnlyMode(draft) {
 function syncCalibrationApplyUI() {
   const helpEl = els.calBar?.querySelector(".cal-help");
   if (isSscLayoutOnlyMode(state.calDraftLayout)) {
-    els.calApplyBtn.textContent = "레이아웃 저장";
-    if (helpEl) helpEl.textContent = "SSC 채보는 노트를 유지한 채 리셉터·레인 위치만 즉시 저장합니다.";
+    els.calApplyBtn.textContent = t("calibration.apply_save_layout", null, "레이아웃 저장");
+    if (helpEl) helpEl.textContent = t("calibration.help_ssc", null, "SSC 채보는 노트를 유지한 채 리셉터·레인 위치만 즉시 저장합니다.");
   } else {
-    els.calApplyBtn.textContent = "노트 재추출";
-    if (helpEl) helpEl.textContent = "영상 위 노란 리셉터 선과 좌/우 경계 핸들을 드래그해 맞춘 뒤 재추출하세요. (재스캔 불필요)";
+    els.calApplyBtn.textContent = t("calibration.apply_reextract", null, "노트 재추출");
+    if (helpEl) helpEl.textContent = t("calibration.help_docs", null, "영상 위 노란 리셉터 선과 좌/우 경계 핸들을 드래그해 맞춘 뒤 재추출하세요. (재스캔 불필요)");
   }
 }
 
@@ -1139,11 +1140,11 @@ els.calApplyBtn.addEventListener("click", async () => {
       state.layout = draft;
       toggleCalibration(false);
       await persistCurrentChartToFolder();
-      setStatus("레이아웃 위치 저장 완료 (SSC 채보 유지)", null, false, 2500);
+      setStatus(t("status.layout_saved_ssc", null, "레이아웃 위치 저장 완료 (SSC 채보 유지)"), null, false, 2500);
       return;
     }
     toggleCalibration(false);
-    setStatus("보정된 레이아웃으로 노트 재추출 중...", 0.1, false);
+    setStatus(t("status.cal_reextracting", null, "보정된 레이아웃으로 노트 재추출 중..."), 0.1, false);
     const res = await callWorker(
       "reextract_layout",
       { layout: draft, style: state.style },
@@ -1353,34 +1354,44 @@ window.addEventListener("keydown", (e) => {
 
 const TAG_HOLD_SEC = 0.9;
 
-const TAG_META = {
-  TWIST: { full: "틀기", short: "T", cls: "twist" },
-  BACK_180: { full: "180° 등지기", short: "180°", cls: "back180" },
-  SPIN_360: { full: "360° 회전", short: "360°", cls: "spin" },
-  BRACKET: { full: "브라켓", short: "B", cls: "bracket" },
-  DOUBLE_STEP: { full: "더블스텝", short: "D", cls: "double" },
-  HOLD_SWITCH: { full: "홀드 전환", short: "H", cls: "warn" },
-  UNRESOLVED: { full: "해석 불가", short: "?", cls: "danger" },
+const TAG_CLASSES = {
+  TWIST: "twist",
+  BACK_180: "back180",
+  SPIN_360: "spin",
+  BRACKET: "bracket",
+  DOUBLE_STEP: "double",
+  HOLD_SWITCH: "warn",
+  UNRESOLVED: "danger",
 };
+
+function getTagMeta(tag) {
+  const cls = TAG_CLASSES[tag];
+  if (!cls) return { full: tag, short: tag, cls: "" };
+  return {
+    full: t(`tags.${tag}.full`, null, tag),
+    short: t(`tags.${tag}.short`, null, tag),
+    cls,
+  };
+}
 
 function collectStepTags(steps, stepIdx, tNow) {
   const tagState = new Map();
   if (!steps || stepIdx < 0) return tagState;
   const step = steps[stepIdx];
-  for (const t of step.tags || []) tagState.set(t, "current");
+  for (const tag of step.tags || []) tagState.set(tag, "current");
   for (let k = stepIdx - 1; k >= 0; k--) {
     const s = steps[k];
     if (tNow - s.time_sec > TAG_HOLD_SEC) break;
-    for (const t of s.tags || []) {
-      if (!tagState.has(t)) tagState.set(t, "recent");
+    for (const tag of s.tags || []) {
+      if (!tagState.has(tag)) tagState.set(tag, "recent");
     }
   }
   return tagState;
 }
 
 function appendTagBadges(container, tagState, compact) {
-  for (const [t, mode] of tagState.entries()) {
-    const meta = TAG_META[t] || { full: t, short: t, cls: "" };
+  for (const [tag, mode] of tagState.entries()) {
+    const meta = getTagMeta(tag);
     const span = document.createElement("span");
     span.className = `step-tag ${meta.cls}${compact ? " compact" : ""}${mode === "recent" ? " recent" : ""}`;
     span.textContent = compact ? meta.short : meta.full;
@@ -1393,7 +1404,7 @@ function updateStepTagsUI(entries, tNow) {
   if (!entries || entries.length === 0) {
     if (state.lastTagKey !== "EMPTY") {
       state.lastTagKey = "EMPTY";
-      els.facingReadout.textContent = "0° · 정면";
+      els.facingReadout.textContent = t("minimap.facing_default", null, "0° · 정면");
       els.stepTags.classList.remove("split", "split-3");
       els.stepTags.innerHTML = "";
     }
@@ -1421,12 +1432,22 @@ function updateStepTagsUI(entries, tNow) {
   } else {
     const step = resolved[0].step;
     if (!step) {
-      els.facingReadout.textContent = "0° · 정면";
+      els.facingReadout.textContent = t("minimap.facing_default", null, "0° · 정면");
     } else {
       const f = step.facing_deg;
       const dirLabel =
-        f === 0 ? "정면" : Math.abs(f) >= 165 ? "뒤돌기" : f > 0 ? "우측 틀기" : "좌측 틀기";
-      els.facingReadout.textContent = `${f >= 0 ? "+" : ""}${f}° · ${dirLabel}`;
+        f === 0
+          ? t("minimap.facing_front", null, "정면")
+          : Math.abs(f) >= 165
+            ? t("minimap.facing_back", null, "뒤돌기")
+            : f > 0
+              ? t("minimap.facing_right", null, "우측 틀기")
+              : t("minimap.facing_left", null, "좌측 틀기");
+      els.facingReadout.textContent = t(
+        "minimap.facing_readout",
+        { deg: `${f >= 0 ? "+" : ""}${f}`, dir: dirLabel },
+        `${f >= 0 ? "+" : ""}${f}° · ${dirLabel}`
+      );
     }
   }
 
@@ -1472,13 +1493,18 @@ function updateSimfileBadge() {
   els.simfileBtn.disabled = !state.layout;
   const ref = getActiveSimfileRef();
   if (ref) {
-    els.simfileBtn.textContent = "SSC";
+    els.simfileBtn.textContent = t("simfile.badge_ssc", null, "SSC");
     els.simfileBtn.classList.add("is-simfile");
-    els.simfileBtn.title = `SSC 적용됨: ${ref.title} · ${ref.chart_desc} (싱크 ${ref.sync_offset_sec >= 0 ? "+" : ""}${Math.round(ref.sync_offset_sec * 1000)}ms, Z=${ref.sync_confidence})`;
+    const syncStr = `${ref.sync_offset_sec >= 0 ? "+" : ""}${Math.round(ref.sync_offset_sec * 1000)}`;
+    els.simfileBtn.title = t(
+      "simfile.btn_ssc_title",
+      { title: ref.title, desc: ref.chart_desc, sync: syncStr, z: ref.sync_confidence },
+      `SSC 적용됨: ${ref.title} · ${ref.chart_desc} (싱크 ${syncStr}ms, Z=${ref.sync_confidence})`
+    );
   } else {
-    els.simfileBtn.textContent = "비전";
+    els.simfileBtn.textContent = t("simfile.badge_vision", null, "비전");
     els.simfileBtn.classList.remove("is-simfile");
-    els.simfileBtn.title = "비전 추출 채보 — 클릭해 SSC 공식 채보 선택";
+    els.simfileBtn.title = t("simfile.btn_vision_title", null, "비전 추출 채보 — 클릭해 SSC 공식 채보 선택");
   }
 }
 
@@ -1496,7 +1522,7 @@ function setSimfileModalBusy(busy, statusText = "") {
   const hasRef = Boolean(getActiveSimfileRef());
   if (els.simfileApplyBtn) {
     els.simfileApplyBtn.disabled = busy || !hasAssign;
-    els.simfileApplyBtn.textContent = busy ? "적용 중..." : "적용";
+    els.simfileApplyBtn.textContent = busy ? t("simfile.applying_btn", null, "적용 중...") : t("simfile.apply_btn", null, "적용");
   }
   if (els.simfileRevertBtn) {
     els.simfileRevertBtn.classList.toggle("hidden", !hasRef);
@@ -1515,13 +1541,13 @@ function setSimfileModalBusy(busy, statusText = "") {
   if (els.simfileCurrentBadge) {
     if (busy) {
       els.simfileCurrentBadge.classList.remove("is-simfile");
-      els.simfileCurrentBadge.textContent = statusText || "싱크 · 발 배치 계산 중...";
+      els.simfileCurrentBadge.textContent = statusText || t("simfile.computing", null, "싱크 · 발 배치 계산 중...");
     } else {
       const ref = getActiveSimfileRef();
       els.simfileCurrentBadge.classList.toggle("is-simfile", Boolean(ref));
       els.simfileCurrentBadge.textContent = ref
         ? `${ref.title} · ${ref.chart_desc} (Z=${ref.sync_confidence})`
-        : "비전 추출";
+        : t("simfile.badge_vision_extract", null, "비전 추출");
     }
   }
 }
@@ -1565,7 +1591,7 @@ function renderSimfileChartSelectors() {
     for (const c of list) {
       const opt = document.createElement("option");
       opt.value = String(c.i);
-      opt.textContent = `${c.l}${c.d && c.d !== c.l ? ` (${c.d})` : ""}${c.o ? "" : " · 비공식"}`;
+      opt.textContent = `${c.l}${c.d && c.d !== c.l ? ` (${c.d})` : ""}${c.o ? "" : t("simfile.unofficial_suffix", null, " · 비공식")}`;
       sel.appendChild(opt);
     }
     if (list.length) {
@@ -1584,12 +1610,12 @@ function renderSimfileChartSelectors() {
 async function runSimfileSearch(query) {
   if (!els.simfileSongList) return;
   if (!simfileModalState.index) {
-    els.simfileSongList.innerHTML = '<div class="simfile-empty">카탈로그 불러오는 중...</div>';
+    els.simfileSongList.innerHTML = `<div class="simfile-empty">${t("simfile.loading_catalog", null, "카탈로그 불러오는 중...")}</div>`;
     simfileModalState.index = await loadSimfileIndex();
   }
   if (!simfileModalState.index) {
     els.simfileSongList.innerHTML =
-      '<div class="simfile-empty">simfiles_index.json을 불러오지 못했습니다. .ssc 파일 첨부는 가능합니다.</div>';
+      `<div class="simfile-empty">${t("simfile.catalog_load_error", null, "simfiles_index.json을 불러오지 못했습니다. .ssc 파일 첨부는 가능합니다.")}</div>`;
     return;
   }
   const mode =
@@ -1600,7 +1626,7 @@ async function runSimfileSearch(query) {
         : "single";
   const songs = searchSongs(simfileModalState.index, query, query.trim() ? null : mode, 30);
   if (!songs.length) {
-    els.simfileSongList.innerHTML = '<div class="simfile-empty">일치하는 곡이 없습니다.</div>';
+    els.simfileSongList.innerHTML = `<div class="simfile-empty">${t("simfile.no_match", null, "일치하는 곡이 없습니다.")}</div>`;
     return;
   }
   els.simfileSongList.innerHTML = "";
@@ -1704,8 +1730,8 @@ els.simfileFileInput?.addEventListener("change", async () => {
     id: "custom",
     path: file.name,
     title: hdr.title || file.name,
-    artist: hdr.artist || "로컬 파일",
-    series: "첨부",
+    artist: hdr.artist || t("simfile.local_file_artist", null, "로컬 파일"),
+    series: t("simfile.local_file_series", null, "첨부"),
     charts,
   };
   renderSimfileChartSelectors();
@@ -1716,8 +1742,8 @@ els.simfileApplyBtn?.addEventListener("click", async () => {
   const chosenTitle = simfileModalState.selectedSong.title;
   let ok = false;
   try {
-    setSimfileModalBusy(true, "싱크 · 발 배치 계산 중...");
-    setStatus("SSC 채보 불러오는 중...", null, false);
+    setSimfileModalBusy(true, t("simfile.computing", null, "싱크 · 발 배치 계산 중..."));
+    setStatus(t("simfile.loading", null, "SSC 채보 불러오는 중..."), null, false);
     const sscText =
       simfileModalState.customSscText ||
       (await fetchSscText(simfileModalState.selectedSong.path, simfileModalState.index));
@@ -1740,7 +1766,7 @@ els.simfileApplyBtn?.addEventListener("click", async () => {
     updateSummaryPanel();
     await persistCurrentChartToFolder();
     ok = true;
-    setStatus(`SSC 채보 적용 완료 (${chosenTitle})`, null, false, 3000);
+    setStatus(t("simfile.applied", { title: chosenTitle }, `SSC 채보 적용 완료 (${chosenTitle})`), null, false, 3000);
   } catch (err) {
     setStatus(err.message, null, true);
   } finally {
@@ -1766,7 +1792,7 @@ els.simfileRevertBtn?.addEventListener("click", async () => {
     }
   } else {
     try {
-      setStatus("비전으로 노트 재추출 중...", 0.2, false);
+      setStatus(t("simfile.reverting_vision", null, "비전으로 노트 재추출 중..."), 0.2, false);
       const res = await callWorker(
         "reextract_layout",
         { layout: state.layout, style: state.style },
@@ -1848,8 +1874,11 @@ function tick() {
   requestAnimationFrame(tick);
 }
 
-if (PAGE_MODE === "local") {
-  initSavedFolder();
-}
-loadSimfileIndex().catch(() => null);
+initI18n().then(() => {
+  applyI18n();
+  if (PAGE_MODE === "local") {
+    initSavedFolder();
+  }
+  loadSimfileIndex().catch(() => null);
+});
 requestAnimationFrame(tick);

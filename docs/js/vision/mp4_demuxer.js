@@ -1,3 +1,5 @@
+import { t } from "../i18n.js";
+
 // Zero-dependency ISO BMFF (MP4) video track demuxer for WebCodecs VideoDecoder.
 // Works in both Web Workers and Node.js with any File/Blob-like object ({ size, slice(start, end) }).
 
@@ -206,7 +208,7 @@ function parseElstOffsetSec(dv, trakBox, movieTimescale, trackTimescale) {
  */
 export async function parseMp4VideoTrack(fileLike) {
   if (!fileLike || typeof fileLike.slice !== "function" || !Number.isFinite(fileLike.size)) {
-    throw new Error("WEBCODECS_UNSUPPORTED: 유효하지 않은 파일 객체입니다.");
+    throw new Error(`WEBCODECS_UNSUPPORTED: ${t("worker.demux_invalid_file", null, "유효하지 않은 파일 객체입니다.")}`);
   }
 
   const fileSize = fileLike.size;
@@ -246,10 +248,10 @@ export async function parseMp4VideoTrack(fileLike) {
   }
 
   if (!hasFtyp && moovOffset < 0) {
-    throw new Error("WEBCODECS_UNSUPPORTED: MP4 컨테이너가 아닙니다.");
+    throw new Error(`WEBCODECS_UNSUPPORTED: ${t("worker.demux_not_mp4", null, "MP4 컨테이너가 아닙니다.")}`);
   }
   if (moovOffset < 0) {
-    throw new Error("WEBCODECS_UNSUPPORTED: moov 박스를 찾을 수 없습니다.");
+    throw new Error(`WEBCODECS_UNSUPPORTED: ${t("worker.demux_no_moov", null, "moov 박스를 찾을 수 없습니다.")}`);
   }
 
   const moovBuf = await fileLike
@@ -285,13 +287,13 @@ export async function parseMp4VideoTrack(fileLike) {
     }
   }
   if (!chosen) {
-    throw new Error("WEBCODECS_UNSUPPORTED: MP4 비디오 트랙을 찾을 수 없습니다.");
+    throw new Error(`WEBCODECS_UNSUPPORTED: ${t("worker.demux_no_video_track", null, "MP4 비디오 트랙을 찾을 수 없습니다.")}`);
   }
 
   const { trak, mdia } = chosen;
   const mdhd = findChild(dv, u8, mdia.dataStart, mdia.end, "mdhd");
   if (!mdhd || mdhd.dataStart + 24 > mdhd.end) {
-    throw new Error("WEBCODECS_UNSUPPORTED: mdhd 박스가 손상되었습니다.");
+    throw new Error(`WEBCODECS_UNSUPPORTED: ${t("worker.demux_bad_mdhd", null, "mdhd 박스가 손상되었습니다.")}`);
   }
   const mdhdVer = u8[mdhd.dataStart];
   const timescale =
@@ -303,33 +305,33 @@ export async function parseMp4VideoTrack(fileLike) {
       ? readU64(dv, mdhd.dataStart + 24)
       : dv.getUint32(mdhd.dataStart + 16, false);
   if (!timescale) {
-    throw new Error("WEBCODECS_UNSUPPORTED: 유효하지 않은 timescale입니다.");
+    throw new Error(`WEBCODECS_UNSUPPORTED: ${t("worker.demux_bad_timescale", null, "유효하지 않은 timescale입니다.")}`);
   }
 
   const minf = findChild(dv, u8, mdia.dataStart, mdia.end, "minf");
   const stbl = minf && findChild(dv, u8, minf.dataStart, minf.end, "stbl");
   if (!stbl) {
-    throw new Error("WEBCODECS_UNSUPPORTED: stbl 테이블이 없습니다.");
+    throw new Error(`WEBCODECS_UNSUPPORTED: ${t("worker.demux_no_stbl", null, "stbl 테이블이 없습니다.")}`);
   }
 
   const stsd = findChild(dv, u8, stbl.dataStart, stbl.end, "stsd");
   const config = stsd && parseVisualSampleEntry(dv, u8, stsd);
   if (!config) {
-    throw new Error("WEBCODECS_UNSUPPORTED: 지원하지 않는 비디오 코덱입니다.");
+    throw new Error(`WEBCODECS_UNSUPPORTED: ${t("worker.demux_unsupported_codec", null, "지원하지 않는 비디오 코덱입니다.")}`);
   }
 
   // stsz (sample sizes)
   const stsz = findChild(dv, u8, stbl.dataStart, stbl.end, "stsz");
   if (!stsz || stsz.dataStart + 12 > stsz.end) {
-    throw new Error("WEBCODECS_UNSUPPORTED: stsz 테이블이 없습니다.");
+    throw new Error(`WEBCODECS_UNSUPPORTED: ${t("worker.demux_no_stsz", null, "stsz 테이블이 없습니다.")}`);
   }
   const defaultSampleSize = dv.getUint32(stsz.dataStart + 4, false);
   const sampleCount = dv.getUint32(stsz.dataStart + 8, false);
   if (sampleCount === 0) {
     throw new Error(
       hasMoof
-        ? "WEBCODECS_UNSUPPORTED: Fragmented MP4는 현재 기본 스캐너로 처리합니다."
-        : "WEBCODECS_UNSUPPORTED: 비디오 샘플이 0개입니다."
+        ? `WEBCODECS_UNSUPPORTED: ${t("worker.demux_fragmented", null, "Fragmented MP4는 현재 기본 스캐너로 처리합니다.")}`
+        : `WEBCODECS_UNSUPPORTED: ${t("worker.demux_zero_samples", null, "비디오 샘플이 0개입니다.")}`
     );
   }
   const sampleSizes = new Uint32Array(sampleCount);
@@ -358,13 +360,13 @@ export async function parseMp4VideoTrack(fileLike) {
       chunkOffsets[i] = readU64(dv, co64.dataStart + 8 + i * 8);
     }
   } else {
-    throw new Error("WEBCODECS_UNSUPPORTED: stco/co64 테이블이 없습니다.");
+    throw new Error(`WEBCODECS_UNSUPPORTED: ${t("worker.demux_no_stco", null, "stco/co64 테이블이 없습니다.")}`);
   }
 
   // stsc (sample-to-chunk)
   const stsc = findChild(dv, u8, stbl.dataStart, stbl.end, "stsc");
   if (!stsc || stsc.dataStart + 8 > stsc.end) {
-    throw new Error("WEBCODECS_UNSUPPORTED: stsc 테이블이 없습니다.");
+    throw new Error(`WEBCODECS_UNSUPPORTED: ${t("worker.demux_no_stsc", null, "stsc 테이블이 없습니다.")}`);
   }
   const stscCount = dv.getUint32(stsc.dataStart + 4, false);
   const stscEntries = new Array(stscCount);
@@ -397,7 +399,7 @@ export async function parseMp4VideoTrack(fileLike) {
   // stts (decoding time-to-sample)
   const stts = findChild(dv, u8, stbl.dataStart, stbl.end, "stts");
   if (!stts || stts.dataStart + 8 > stts.end) {
-    throw new Error("WEBCODECS_UNSUPPORTED: stts 테이블이 없습니다.");
+    throw new Error(`WEBCODECS_UNSUPPORTED: ${t("worker.demux_no_stts", null, "stts 테이블이 없습니다.")}`);
   }
   const sttsCount = dv.getUint32(stts.dataStart + 4, false);
   const sampleDts = new Float64Array(sampleCount);

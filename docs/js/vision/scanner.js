@@ -1,3 +1,4 @@
+import { t } from "../i18n.js";
 import { encodeRgbaToPacked } from "./color_masks.js";
 
 export const SCAN_W = 320;
@@ -16,7 +17,9 @@ export async function scanYouTubeViaTabCapture({
   onProgress = null,
 }) {
   if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
-    throw new Error("이 브라우저는 탭 화면 캡처(getDisplayMedia)를 지원하지 않습니다. Chrome 또는 Edge를 사용해 주세요.");
+    throw new Error(
+      t("errors.scan_unsupported_browser", null, "이 브라우저는 탭 화면 캡처(getDisplayMedia)를 지원하지 않습니다. Chrome 또는 Edge를 사용해 주세요.")
+    );
   }
 
   // Request current-tab capture (exclude mouse cursor)
@@ -68,13 +71,15 @@ export async function scanYouTubeViaTabCapture({
     // Wait briefly until playback actually starts and duration is known
     const startWait = performance.now();
     while (performance.now() - startWait < 8000) {
-      if (signal?.aborted) throw new Error("스캔이 취소되었습니다.");
+      if (signal?.aborted) throw new Error(t("errors.scan_cancelled", null, "스캔이 취소되었습니다."));
       if (yt.isPlaying && yt.getDuration() > 1) break;
       await new Promise((r) => setTimeout(r, 80));
     }
     const duration = yt.getDuration();
     if (!duration || duration <= 1) {
-      throw new Error("유튜브 영상 길이를 읽지 못했습니다. 재생이 차단된 영상일 수 있습니다.");
+      throw new Error(
+        t("errors.scan_yt_duration", null, "유튜브 영상 길이를 읽지 못했습니다. 재생이 차단된 영상일 수 있습니다.")
+      );
     }
 
     // Re-apply caption-off + HD quality hint and let stream stabilize cleanly at 0s
@@ -96,12 +101,12 @@ export async function scanYouTubeViaTabCapture({
         else resolve();
       };
 
-      track.addEventListener("ended", () => done(new Error("탭 공유가 중단되었습니다.")), { once: true });
+      track.addEventListener("ended", () => done(new Error(t("errors.scan_tab_ended", null, "탭 공유가 중단되었습니다."))), { once: true });
 
       const sampleFrame = () => {
         if (finished) return;
         if (signal?.aborted) {
-          done(new Error("스캔이 취소되었습니다."));
+          done(new Error(t("errors.scan_cancelled", null, "스캔이 취소되었습니다.")));
           return;
         }
 
@@ -152,7 +157,11 @@ export async function scanYouTubeViaTabCapture({
             const frac = Math.min(0.99, tNow / duration);
             onProgress(
               frac,
-              `유튜브 스캔 중... (${Math.floor(tNow)}s / ${Math.floor(duration)}s · ${packedFrames.length}프레임)`
+              t(
+                "worker.yt_scanning",
+                { cur: Math.floor(tNow), dur: Math.floor(duration), frames: packedFrames.length },
+                `유튜브 스캔 중... (${Math.floor(tNow)}s / ${Math.floor(duration)}s · ${packedFrames.length}프레임)`
+              )
             );
           }
         } else if (!yt.isPlaying && packedFrames.length > 0) {
@@ -214,7 +223,7 @@ export async function scanLocalMp4InBrowser({
 
   const duration = videoEl.duration || 0;
   if (!duration || duration <= 0.5) {
-    throw new Error("로컬 MP4 영상 길이를 읽지 못했습니다.");
+    throw new Error(t("errors.scan_local_duration", null, "로컬 MP4 영상 길이를 읽지 못했습니다."));
   }
 
   const packedFrames = [];
@@ -245,7 +254,7 @@ export async function scanLocalMp4InBrowser({
       const sampleFrame = () => {
         if (finished) return;
         if (signal?.aborted) {
-          done(new Error("스캔이 취소되었습니다."));
+          done(new Error(t("errors.scan_cancelled", null, "스캔이 취소되었습니다.")));
           return;
         }
         const tNow = videoEl.currentTime;
@@ -270,7 +279,11 @@ export async function scanLocalMp4InBrowser({
             const frac = Math.min(0.99, tNow / duration);
             onProgress(
               frac,
-              `로컬 MP4 스캔 중... (${Math.floor(tNow)}s / ${Math.floor(duration)}s · ${packedFrames.length}프레임)`
+              t(
+                "worker.local_scanning",
+                { cur: Math.floor(tNow), dur: Math.floor(duration), frames: packedFrames.length },
+                `로컬 MP4 스캔 중... (${Math.floor(tNow)}s / ${Math.floor(duration)}s · ${packedFrames.length}프레임)`
+              )
             );
           }
         }

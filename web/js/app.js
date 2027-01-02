@@ -11,6 +11,7 @@ import {
   subscribeJob,
   uploadLocalVideo,
 } from "./api.js";
+import { applyI18n, initI18n, t } from "./i18n.js";
 import { MinimapRenderer, findActiveStepIndex } from "./minimap.js";
 import { OverlayRenderer, getVideoContentRect } from "./overlay.js";
 import { TimelineRenderer } from "./timeline.js";
@@ -195,7 +196,7 @@ function setMediaRate(rate) {
 }
 
 function syncPlayButtonUI() {
-  els.playBtn.textContent = isMediaPaused() ? "재생" : "정지";
+  els.playBtn.textContent = isMediaPaused() ? t("transport.play", null, "재생") : t("transport.pause", null, "정지");
 }
 
 function formatTime(sec) {
@@ -232,13 +233,13 @@ async function refreshHistory() {
     if (!videos.length) {
       const opt = document.createElement("option");
       opt.value = "";
-      opt.textContent = "캐시된 영상 없음";
+      opt.textContent = t("topbar.history_empty", null, "캐시된 영상 없음");
       els.historySelect.appendChild(opt);
       return;
     }
     const placeholder = document.createElement("option");
     placeholder.value = "";
-    placeholder.textContent = `캐시된 영상 (${videos.length})`;
+    placeholder.textContent = t("topbar.history_count", { count: videos.length }, `캐시된 영상 (${videos.length})`);
     els.historySelect.appendChild(placeholder);
     for (const v of videos) {
       const opt = document.createElement("option");
@@ -290,9 +291,9 @@ function buildPlayfieldSwitcher() {
     label: pf.label || pf.id.toUpperCase(),
   }));
   if (state.layout.layout_type === "dual_single") {
-    options.push({ key: "both", label: "양쪽" });
+    options.push({ key: "both", label: t("topbar.pf_both_dual", null, "양쪽") });
   } else if (state.layout.layout_type === "coop_2" || state.layout.layout_type === "coop_3") {
-    options.push({ key: "both", label: "전체" });
+    options.push({ key: "both", label: t("topbar.pf_both_coop", null, "전체") });
   }
 
   for (const opt of options) {
@@ -338,7 +339,7 @@ function updateSummaryPanel() {
   const footing = state.footings[state.inspectorPfId];
   if (!footing) return;
   const s = footing.summary;
-  els.stepCountReadout.textContent = `${s.total_steps} steps`;
+  els.stepCountReadout.textContent = t("summary.steps_count", { count: s.total_steps }, `${s.total_steps} steps`);
   els.cntTwist.textContent = s.twist_count;
   els.cntBack.textContent = s.back_180_count;
   els.cntSpin.textContent = s.spin_count;
@@ -348,7 +349,7 @@ function updateSummaryPanel() {
 }
 
 async function loadVideo(videoId) {
-  setStatus("분석 데이터 불러오는 중...", null, false);
+  setStatus(t("status.loading_data", null, "분석 데이터 불러오는 중..."), null, false);
   const bundle = await fetchVideoBundle(videoId);
   state.videoId = videoId;
   state.meta = bundle.meta;
@@ -409,7 +410,7 @@ async function loadVideo(videoId) {
   // Auto-prompt calibration if layout confidence is low
   const minConf = Math.min(...state.layout.playfields.map((pf) => pf.confidence ?? 1));
   if (minConf < 0.55) {
-    setStatus("레이아웃 자동 탐지 신뢰도가 낮습니다. 상단 '보정'으로 리셉터 위치를 맞춰주세요.", null, false);
+    setStatus(t("status.low_layout_conf", null, "레이아웃 자동 탐지 신뢰도가 낮습니다. 상단 '보정'으로 리셉터 위치를 맞춰주세요."), null, false);
     toggleCalibration(true);
   } else {
     setStatus("");
@@ -418,7 +419,7 @@ async function loadVideo(videoId) {
 
 function trackJob(job) {
   if (state.unsubJob) state.unsubJob();
-  setStatus(job.message || "분석 시작...", job.progress || 0.02, false);
+  setStatus(job.message || t("status.analyze_start", null, "분석 시작..."), job.progress || 0.02, false);
   els.analyzeBtn.disabled = true;
   if (els.reanalyzeBtn) els.reanalyzeBtn.disabled = true;
 
@@ -426,7 +427,7 @@ function trackJob(job) {
     if (update.status === "failed") {
       els.analyzeBtn.disabled = false;
       if (els.reanalyzeBtn) els.reanalyzeBtn.disabled = !state.videoId;
-      setStatus(update.error || update.message || "분석에 실패했습니다.", null, true);
+      setStatus(update.error || update.message || t("status.analyze_failed", null, "분석에 실패했습니다."), null, true);
       return;
     }
     setStatus(update.message, update.progress, false);
@@ -588,11 +589,11 @@ function isSscLayoutOnlyMode(draft) {
 function syncCalibrationApplyUI() {
   const helpEl = els.calBar?.querySelector(".cal-help");
   if (isSscLayoutOnlyMode(state.calDraftLayout)) {
-    els.calApplyBtn.textContent = "레이아웃 저장";
-    if (helpEl) helpEl.textContent = "SSC 채보는 노트를 유지한 채 리셉터·레인 위치만 즉시 저장합니다.";
+    els.calApplyBtn.textContent = t("calibration.apply_save_layout", null, "레이아웃 저장");
+    if (helpEl) helpEl.textContent = t("calibration.help_ssc", null, "SSC 채보는 노트를 유지한 채 리셉터·레인 위치만 즉시 저장합니다.");
   } else {
-    els.calApplyBtn.textContent = "노트 재추출";
-    if (helpEl) helpEl.textContent = "영상 위 주황색 리셉터 선과 좌/우 경계 핸들을 드래그해 맞춘 뒤 재추출하세요.";
+    els.calApplyBtn.textContent = t("calibration.apply_reextract", null, "노트 재추출");
+    if (helpEl) helpEl.textContent = t("calibration.help_web", null, "영상 위 주황색 리셉터 선과 좌/우 경계 핸들을 드래그해 맞춘 뒤 재추출하세요.");
   }
 }
 
@@ -672,7 +673,7 @@ els.calApplyBtn.addEventListener("click", async () => {
       const res = await saveLayoutOnly(state.videoId, state.calDraftLayout);
       state.layout = res.layout;
       toggleCalibration(false);
-      setStatus("레이아웃 위치 저장 완료 (SSC 채보 유지)", null, false, 2500);
+      setStatus(t("status.layout_saved_ssc", null, "레이아웃 위치 저장 완료 (SSC 채보 유지)"), null, false, 2500);
       return;
     }
     const job = await saveLayoutAndReextract(state.videoId, state.calDraftLayout);
@@ -894,34 +895,44 @@ window.addEventListener("keydown", (e) => {
 
 const TAG_HOLD_SEC = 0.9;
 
-const TAG_META = {
-  TWIST: { full: "틀기", short: "T", cls: "twist" },
-  BACK_180: { full: "180° 등지기", short: "180°", cls: "back180" },
-  SPIN_360: { full: "360° 회전", short: "360°", cls: "spin" },
-  BRACKET: { full: "브라켓", short: "B", cls: "bracket" },
-  DOUBLE_STEP: { full: "더블스텝", short: "D", cls: "double" },
-  HOLD_SWITCH: { full: "홀드 전환", short: "H", cls: "warn" },
-  UNRESOLVED: { full: "해석 불가", short: "?", cls: "danger" },
+const TAG_CLASSES = {
+  TWIST: "twist",
+  BACK_180: "back180",
+  SPIN_360: "spin",
+  BRACKET: "bracket",
+  DOUBLE_STEP: "double",
+  HOLD_SWITCH: "warn",
+  UNRESOLVED: "danger",
 };
+
+function getTagMeta(tag) {
+  const cls = TAG_CLASSES[tag];
+  if (!cls) return { full: tag, short: tag, cls: "" };
+  return {
+    full: t(`tags.${tag}.full`, null, tag),
+    short: t(`tags.${tag}.short`, null, tag),
+    cls,
+  };
+}
 
 function collectStepTags(steps, stepIdx, tNow) {
   const tagState = new Map();
   if (!steps || stepIdx < 0) return tagState;
   const step = steps[stepIdx];
-  for (const t of step.tags || []) tagState.set(t, "current");
+  for (const tag of step.tags || []) tagState.set(tag, "current");
   for (let k = stepIdx - 1; k >= 0; k--) {
     const s = steps[k];
     if (tNow - s.time_sec > TAG_HOLD_SEC) break;
-    for (const t of s.tags || []) {
-      if (!tagState.has(t)) tagState.set(t, "recent");
+    for (const tag of s.tags || []) {
+      if (!tagState.has(tag)) tagState.set(tag, "recent");
     }
   }
   return tagState;
 }
 
 function appendTagBadges(container, tagState, compact) {
-  for (const [t, mode] of tagState.entries()) {
-    const meta = TAG_META[t] || { full: t, short: t, cls: "" };
+  for (const [tag, mode] of tagState.entries()) {
+    const meta = getTagMeta(tag);
     const span = document.createElement("span");
     span.className = `step-tag ${meta.cls}${compact ? " compact" : ""}${mode === "recent" ? " recent" : ""}`;
     span.textContent = compact ? meta.short : meta.full;
@@ -934,7 +945,7 @@ function updateStepTagsUI(entries, tNow) {
   if (!entries || entries.length === 0) {
     if (state.lastTagKey !== "EMPTY") {
       state.lastTagKey = "EMPTY";
-      els.facingReadout.textContent = "0° · 정면";
+      els.facingReadout.textContent = t("minimap.facing_default", null, "0° · 정면");
       els.stepTags.classList.remove("split", "split-3");
       els.stepTags.innerHTML = "";
     }
@@ -962,12 +973,22 @@ function updateStepTagsUI(entries, tNow) {
   } else {
     const step = resolved[0].step;
     if (!step) {
-      els.facingReadout.textContent = "0° · 정면";
+      els.facingReadout.textContent = t("minimap.facing_default", null, "0° · 정면");
     } else {
       const f = step.facing_deg;
       const dirLabel =
-        f === 0 ? "정면" : Math.abs(f) >= 165 ? "뒤돌기" : f > 0 ? "우측 틀기" : "좌측 틀기";
-      els.facingReadout.textContent = `${f >= 0 ? "+" : ""}${f}° · ${dirLabel}`;
+        f === 0
+          ? t("minimap.facing_front", null, "정면")
+          : Math.abs(f) >= 165
+            ? t("minimap.facing_back", null, "뒤돌기")
+            : f > 0
+              ? t("minimap.facing_right", null, "우측 틀기")
+              : t("minimap.facing_left", null, "좌측 틀기");
+      els.facingReadout.textContent = t(
+        "minimap.facing_readout",
+        { deg: `${f >= 0 ? "+" : ""}${f}`, dir: dirLabel },
+        `${f >= 0 ? "+" : ""}${f}° · ${dirLabel}`
+      );
     }
   }
 
@@ -1013,13 +1034,18 @@ function updateSimfileBadge() {
   els.simfileBtn.disabled = !state.videoId || !state.layout;
   const ref = getActiveSimfileRef();
   if (ref) {
-    els.simfileBtn.textContent = "SSC";
+    els.simfileBtn.textContent = t("simfile.badge_ssc", null, "SSC");
     els.simfileBtn.classList.add("is-simfile");
-    els.simfileBtn.title = `SSC 적용됨: ${ref.title} · ${ref.chart_desc} (싱크 ${ref.sync_offset_sec >= 0 ? "+" : ""}${Math.round(ref.sync_offset_sec * 1000)}ms, Z=${ref.sync_confidence})`;
+    const syncStr = `${ref.sync_offset_sec >= 0 ? "+" : ""}${Math.round(ref.sync_offset_sec * 1000)}`;
+    els.simfileBtn.title = t(
+      "simfile.btn_ssc_title",
+      { title: ref.title, desc: ref.chart_desc, sync: syncStr, z: ref.sync_confidence },
+      `SSC 적용됨: ${ref.title} · ${ref.chart_desc} (싱크 ${syncStr}ms, Z=${ref.sync_confidence})`
+    );
   } else {
-    els.simfileBtn.textContent = "비전";
+    els.simfileBtn.textContent = t("simfile.badge_vision", null, "비전");
     els.simfileBtn.classList.remove("is-simfile");
-    els.simfileBtn.title = "비전 추출 채보 — 클릭해 SSC 공식 채보 선택";
+    els.simfileBtn.title = t("simfile.btn_vision_title", null, "비전 추출 채보 — 클릭해 SSC 공식 채보 선택");
   }
 }
 
@@ -1037,7 +1063,9 @@ function setSimfileModalBusy(busy, statusText = "") {
   const hasRef = Boolean(getActiveSimfileRef());
   if (els.simfileApplyBtn) {
     els.simfileApplyBtn.disabled = busy || !hasAssign;
-    els.simfileApplyBtn.textContent = busy ? "적용 중..." : "적용";
+    els.simfileApplyBtn.textContent = busy
+      ? t("simfile.applying_btn", null, "적용 중...")
+      : t("simfile.apply_btn", null, "적용");
   }
   if (els.simfileRevertBtn) {
     els.simfileRevertBtn.classList.toggle("hidden", !hasRef);
@@ -1056,13 +1084,13 @@ function setSimfileModalBusy(busy, statusText = "") {
   if (els.simfileCurrentBadge) {
     if (busy) {
       els.simfileCurrentBadge.classList.remove("is-simfile");
-      els.simfileCurrentBadge.textContent = statusText || "싱크 · 발 배치 계산 중...";
+      els.simfileCurrentBadge.textContent = statusText || t("simfile.computing", null, "싱크 · 발 배치 계산 중...");
     } else {
       const ref = getActiveSimfileRef();
       els.simfileCurrentBadge.classList.toggle("is-simfile", Boolean(ref));
       els.simfileCurrentBadge.textContent = ref
         ? `${ref.title} · ${ref.chart_desc} (Z=${ref.sync_confidence})`
-        : "비전 추출";
+        : t("simfile.badge_vision_extract", null, "비전 추출");
     }
   }
 }
@@ -1106,7 +1134,7 @@ function renderSimfileChartSelectors() {
     for (const c of list) {
       const opt = document.createElement("option");
       opt.value = String(c.i);
-      opt.textContent = `${c.l}${c.d && c.d !== c.l ? ` (${c.d})` : ""}${c.o ? "" : " · 비공식"}`;
+      opt.textContent = `${c.l}${c.d && c.d !== c.l ? ` (${c.d})` : ""}${c.o ? "" : t("simfile.unofficial_suffix", null, " · 비공식")}`;
       sel.appendChild(opt);
     }
     if (list.length) {
@@ -1124,7 +1152,7 @@ function renderSimfileChartSelectors() {
 
 async function runSimfileSearch(query) {
   if (!els.simfileSongList) return;
-  els.simfileSongList.innerHTML = '<div class="simfile-empty">검색 중...</div>';
+  els.simfileSongList.innerHTML = `<div class="simfile-empty">${t("simfile.searching", null, "검색 중...")}</div>`;
   try {
     const mode =
       state.layout?.layout_type === "coop_2" || state.layout?.layout_type === "coop_3"
@@ -1135,12 +1163,12 @@ async function runSimfileSearch(query) {
     const data = await searchSimfiles(query, query.trim() ? null : mode, 30);
     if (!data.available) {
       els.simfileSongList.innerHTML =
-        '<div class="simfile-empty">로컬 data/PIU-Simfiles 클론이 없습니다. .ssc 파일 첨부는 가능합니다.</div>';
+        `<div class="simfile-empty">${t("simfile.no_local_clone", null, "로컬 data/PIU-Simfiles 클론이 없습니다. .ssc 파일 첨부는 가능합니다.")}</div>`;
       return;
     }
     const songs = data.songs || [];
     if (!songs.length) {
-      els.simfileSongList.innerHTML = '<div class="simfile-empty">일치하는 곡이 없습니다.</div>';
+      els.simfileSongList.innerHTML = `<div class="simfile-empty">${t("simfile.no_match", null, "일치하는 곡이 없습니다.")}</div>`;
       return;
     }
     els.simfileSongList.innerHTML = "";
@@ -1251,7 +1279,14 @@ els.simfileFileInput?.addEventListener("change", async () => {
   }
   const title = (/#TITLE:([^;]*);/i.exec(blocks[0])?.[1] || file.name).trim();
   simfileModalState.customSscText = text;
-  simfileModalState.selectedSong = { id: "custom", path: file.name, title, artist: "로컬 파일", series: "첨부", charts };
+  simfileModalState.selectedSong = {
+    id: "custom",
+    path: file.name,
+    title,
+    artist: t("simfile.local_file_artist", null, "로컬 파일"),
+    series: t("simfile.local_file_series", null, "첨부"),
+    charts,
+  };
   renderSimfileChartSelectors();
   els.simfileFileInput.value = "";
 });
@@ -1260,8 +1295,8 @@ els.simfileApplyBtn?.addEventListener("click", async () => {
   const chosenTitle = simfileModalState.selectedSong.title;
   let ok = false;
   try {
-    setSimfileModalBusy(true, "싱크 · 발 배치 계산 중...");
-    setStatus("SSC 채보 싱크 정렬 중...", null, false);
+    setSimfileModalBusy(true, t("simfile.computing", null, "싱크 · 발 배치 계산 중..."));
+    setStatus(t("simfile.syncing", null, "SSC 채보 싱크 정렬 중..."), null, false);
     const speedScale = Number(els.simfileSpeedScale?.value || 1.0);
     const res = await applySimfile(state.videoId, {
       song_path: simfileModalState.customSscText ? null : simfileModalState.selectedSong.path,
@@ -1276,7 +1311,7 @@ els.simfileApplyBtn?.addEventListener("click", async () => {
     updateSimfileBadge();
     updateSummaryPanel();
     ok = true;
-    setStatus(`SSC 채보 적용 완료 (${chosenTitle})`, null, false, 3000);
+    setStatus(t("simfile.applied", { title: chosenTitle }, `SSC 채보 적용 완료 (${chosenTitle})`), null, false, 3000);
   } catch (err) {
     setStatus(err.message, null, true);
   } finally {
@@ -1368,9 +1403,14 @@ function tick() {
 }
 
 const initialVideoId = new URLSearchParams(window.location.search).get("v");
-refreshHistory().then(() => {
-  if (initialVideoId) {
-    loadVideo(initialVideoId).catch((err) => setStatus(err.message, null, true));
-  }
-});
+initI18n()
+  .then(() => {
+    applyI18n();
+    return refreshHistory();
+  })
+  .then(() => {
+    if (initialVideoId) {
+      loadVideo(initialVideoId).catch((err) => setStatus(err.message, null, true));
+    }
+  });
 requestAnimationFrame(tick);

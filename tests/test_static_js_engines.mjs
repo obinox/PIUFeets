@@ -15,6 +15,7 @@ import {
   extractChartsFromPacked,
 } from "../docs/js/vision/note_extractor.js";
 import { extractYouTubeId, parseDifficultyHints } from "../docs/js/youtube.js";
+import { hasKey, setI18nDict, t } from "../docs/js/i18n.js";
 
 function makeChart(items, mode = "single") {
   const notes = items.map((item, i) =>
@@ -1252,4 +1253,87 @@ test("JS simfiles: skips #FAKES beat ranges and ignores extreme blink #SPEEDS sp
     ]
   );
   assert.ok(parsed.rel_scroll_segments.every(([, , r]) => r <= 1.2));
+});
+
+test("i18n: parity between web/ and docs/, lookup, interpolation, and fallback", () => {
+  const webJson = fs.readFileSync(path.resolve("web/i18n/ko.json"), "utf8");
+  const docsJson = fs.readFileSync(path.resolve("docs/i18n/ko.json"), "utf8");
+  assert.equal(webJson, docsJson, "web/i18n/ko.json and docs/i18n/ko.json must match byte-for-byte");
+
+  const webHelper = fs.readFileSync(path.resolve("web/js/i18n.js"), "utf8");
+  const docsHelper = fs.readFileSync(path.resolve("docs/js/i18n.js"), "utf8");
+  assert.equal(webHelper, docsHelper, "web/js/i18n.js and docs/js/i18n.js must match byte-for-byte");
+
+  const webMinimap = fs.readFileSync(path.resolve("web/js/minimap.js"), "utf8");
+  const docsMinimap = fs.readFileSync(path.resolve("docs/js/minimap.js"), "utf8");
+  assert.equal(webMinimap, docsMinimap, "web/js/minimap.js and docs/js/minimap.js must match byte-for-byte");
+
+  const dict = JSON.parse(webJson);
+
+  // Before loading dict, fallback works cleanly
+  setI18nDict(null);
+  assert.equal(t("missing.key", { x: 42 }, "기본값 {x}"), "기본값 42");
+  assert.equal(t("missing.key"), "missing.key");
+
+  // After loading dict, dot lookup & interpolation work
+  setI18nDict(dict, "ko");
+  assert.equal(hasKey("meta.player_title"), true);
+  assert.equal(hasKey("no.such.key"), false);
+  assert.equal(t("batch.selected_count", { count: 5 }), "5곡 선택");
+  assert.equal(t("tags.TWIST.short"), "T");
+  assert.equal(t("batch.summary_pill", { running: 1, queued: 2, completed: 3 }), "실행 1 · 대기 2 · 완료 3");
+  assert.equal(t("batch.selected_count", {}), "{count}곡 선택");
+
+  // Reset dict so other tests keep fallback behavior
+  setI18nDict(null);
+});
+
+test("i18n: all data-i18n* HTML keys and literal JS t() keys exist in ko.json", () => {
+  const dict = JSON.parse(fs.readFileSync(path.resolve("web/i18n/ko.json"), "utf8"));
+  setI18nDict(dict, "ko");
+
+  const htmlFiles = ["web/index.html", "web/batch.html", "docs/index.html", "docs/youtube.html"];
+  const attrRe = /data-i18n(?:-(?:html|placeholder|title|aria))?="([^"]+)"/g;
+  const missing = [];
+  for (const rel of htmlFiles) {
+    const html = fs.readFileSync(path.resolve(rel), "utf8");
+    let m;
+    while ((m = attrRe.exec(html)) !== null) {
+      if (!hasKey(m[1])) missing.push(`${rel}: ${m[1]}`);
+    }
+  }
+
+  const jsCallRe = /\bt\(\s*["']([a-zA-Z0-9_.-]+)["']/g;
+  const walkJs = (dir) => {
+    const out = [];
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) out.push(...walkJs(full));
+      else if (ent.name.endsWith(".js")) out.push(full);
+    }
+    return out;
+  };
+  for (const full of [...walkJs(path.resolve("web/js")), ...walkJs(path.resolve("docs/js"))]) {
+    if (full.endsWith("i18n.js")) continue;
+    const src = fs.readFileSync(full, "utf8");
+    let m;
+    while ((m = jsCallRe.exec(src)) !== null) {
+      if (!hasKey(m[1])) missing.push(`${path.relative(process.cwd(), full)}: ${m[1]}`);
+    }
+  }
+
+  // Also check dynamic key families used via template strings
+  for (const tag of ["TWIST", "BACK_180", "SPIN_360", "BRACKET", "DOUBLE_STEP", "HOLD_SWITCH", "UNRESOLVED"]) {
+    if (!hasKey(`tags.${tag}.full`)) missing.push(`tags.${tag}.full`);
+    if (!hasKey(`tags.${tag}.short`)) missing.push(`tags.${tag}.short`);
+  }
+  for (const st of ["queued", "running", "completed", "failed", "cancelled"]) {
+    if (!hasKey(`batch.status.${st}`)) missing.push(`batch.status.${st}`);
+  }
+  for (const sr of ["duplicate_in_batch", "already_queued", "already_cached"]) {
+    if (!hasKey(`batch.skip_reason.${sr}`)) missing.push(`batch.skip_reason.${sr}`);
+  }
+
+  setI18nDict(null);
+  assert.deepEqual(missing, [], `Missing i18n keys:\n${missing.join("\n")}`);
 });

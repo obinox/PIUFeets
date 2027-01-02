@@ -1,3 +1,5 @@
+import { t } from "./i18n.js";
+
 // Physical panel layout in grid units (+x right, +y up toward screen).
 // Screen canvas draws +y downward, so panel y is inverted when mapping to pixels.
 const PANEL_GRID = {
@@ -843,7 +845,7 @@ export class MinimapRenderer {
     ctx.textBaseline = "middle";
     const text = compact
       ? `${label || ""} ${facingDeg >= 0 ? "+" : ""}${facingDeg}°`
-      : `${label ? label + " · " : ""}${facingDeg >= 0 ? "+" : ""}${facingDeg}° (누적 ${Math.round(yawDeg)}°)`;
+      : `${label ? label + " · " : ""}${facingDeg >= 0 ? "+" : ""}${facingDeg}° (${t("minimap.cumulative_yaw", { yaw: Math.round(yawDeg) }, `누적 ${Math.round(yawDeg)}°`)})`;
     ctx.fillText(text, circleX + r + 7, cy + 0.5);
     ctx.restore();
   }

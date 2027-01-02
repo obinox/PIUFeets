@@ -1,3 +1,5 @@
+import { t } from "./i18n.js";
+
 const YT_ID_RE = /^[A-Za-z0-9_-]{11}$/;
 const DIFF_RE = /(?<![A-Za-z0-9])([SDsd])(?:[Pp])?(\d{1,2})(?![A-Za-z0-9])/g;
 const COOP_RE = /(?<![A-Za-z0-9])CO[\s-]?OP\s*[xX×]?\s*([23])(?![A-Za-z0-9])/gi;
@@ -29,7 +31,7 @@ export function extractYouTubeId(input) {
   } catch {
     // invalid URL
   }
-  throw new Error("유효한 유튜브 영상 URL이 아닙니다.");
+  throw new Error(t("errors.yt_invalid_url", null, "유효한 유튜브 영상 URL이 아닙니다."));
 }
 
 export function parseDifficultyHints(title) {
@@ -66,7 +68,7 @@ export function loadYouTubeApi() {
     };
     const script = document.createElement("script");
     script.src = "https://www.youtube.com/iframe_api";
-    script.onerror = () => reject(new Error("YouTube IFrame API를 불러오지 못했습니다."));
+    script.onerror = () => reject(new Error(t("errors.yt_iframe_load", null, "YouTube IFrame API를 불러오지 못했습니다.")));
     document.head.appendChild(script);
   });
   return ytApiPromise;
@@ -134,7 +136,7 @@ export class YouTubeController {
             this.forceCleanHighQuality();
             resolve();
           },
-          onError: (ev) => reject(new Error(`유튜브 재생 오류 (코드 ${ev.data})`)),
+          onError: (ev) => reject(new Error(t("errors.yt_play_error", { code: ev.data }, `유튜브 재생 오류 (코드 ${ev.data})`))),
           onStateChange: (ev) => {
             const state = ev.data;
             this.isPlaying = state === YT.PlayerState.PLAYING;
