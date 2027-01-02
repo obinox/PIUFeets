@@ -31,6 +31,67 @@ function lerp(a, b, t) {
   return a + (b - a) * t;
 }
 
+function clamp(v, lo, hi) {
+  return v < lo ? lo : v > hi ? hi : v;
+}
+
+function shortestAngleDiffDeg(fromDeg, toDeg) {
+  return ((((toDeg - fromDeg) % 360) + 540) % 360) - 180;
+}
+
+function vecToPiuDeg(dx, dy) {
+  // PIU convention: 0° = up (0, -1), +90° = right (1, 0), -90° = left (-1, 0), 180° = down (0, 1)
+  return (Math.atan2(dx, -dy) * 180) / Math.PI;
+}
+
+/**
+ * Compute natural anatomical foot angle offset (degrees relative to torso facing_deg).
+ * Each foot rotates independently within realistic ankle/hip bounds:
+ *   - Brackets follow the exact heel -> toe panel axis.
+ *   - Single-panel toe/heel contacts angle naturally toward/away from the contacted panel.
+ *   - Natural slight outward turnout + stride stance opening.
+ */
+function computeFootRelDeg(step, side, pose, comPx, cell) {
+  if (!pose) return side === "L" ? -10 : 10;
+  const facing = step.facing_deg || 0;
+  if (pose.isBracket && Math.hypot(pose.tx - pose.hx, pose.ty - pose.hy) > 1) {
+    const bracketDeg = vecToPiuDeg(pose.tx - pose.hx, pose.ty - pose.hy);
+    return shortestAngleDiffDeg(facing, bracketDeg);
+  }
+
+  const sideSign = side === "L" ? -1 : 1;
+  const minRel = side === "L" ? -42 : -22;
+  const maxRel = side === "L" ? 22 : 42;
+  let rel = sideSign * 10; // natural outward turnout
+
+  if (comPx && cell > 0) {
+    const fRad = (facing * Math.PI) / 180;
+    const dx = pose.cx - comPx.x;
+    const dy = pose.cy - comPx.y;
+    const lat = (dx * Math.cos(fRad) + dy * Math.sin(fRad)) / cell;
+    const fwd = (dx * Math.sin(fRad) - dy * Math.cos(fRad)) / cell;
+    rel += sideSign * clamp((lat * sideSign - 0.35) * 7.5, -8, 12);
+    if (fwd < -0.35) rel += sideSign * clamp((-fwd - 0.35) * 6.0, 0, 7);
+  }
+
+  // Toe / heel contact-driven alignment when minimum-movement places shoe off panel center
+  if (pose.part === "toe" || pose.part === "heel") {
+    const vx = pose.tx - pose.cx;
+    const vy = pose.ty - pose.cy;
+    const dist = Math.hypot(vx, vy);
+    if (dist > 2.0) {
+      const dirX = pose.part === "toe" ? vx : -vx;
+      const dirY = pose.part === "toe" ? vy : -vy;
+      const contactDeg = vecToPiuDeg(dirX, dirY);
+      const contactRel = clamp(shortestAngleDiffDeg(facing, contactDeg), minRel, maxRel);
+      const w = clamp01((dist - 2.0) / Math.max(6, cell * 0.22)) * 0.78;
+      rel = lerp(rel, contactRel, w);
+    }
+  }
+
+  return clamp(rel, minRel, maxRel);
+}
+
 export function findActiveStepIndex(steps, tNow) {
   if (!steps || steps.length === 0) return -1;
   let lo = 0;
@@ -104,21 +165,41 @@ function samePanels(a, b) {
  * Compute continuous interpolated foot/torso pose at exact playback time tNow.
  * Feet stay planted on prevStep, then lift & glide smoothly onto nextStep right before nextStep.time_sec.
  */
-function sampleContinuousPose(steps, tNow, panelCenter, gridToPx) {
+function sampleContinuousPose(steps, tNow, panelCenter, gridToPx, cell) {
   if (!steps || steps.length === 0) return null;
 
   const idx = findActiveStepIndex(steps, tNow);
   if (idx < 0) {
     // Before first step: gently move into step[0] during the 0.25s lead-in
     const s0 = steps[0];
+    const baseYaw = s0.cumulative_yaw_deg ?? s0.facing_deg;
+    const pL0 = getFootPosePx(s0, "L", panelCenter, gridToPx);
+    const pR0 = getFootPosePx(s0, "R", panelCenter, gridToPx);
+    const com0 =
+      pL0 && pR0 ? { x: (pL0.cx + pR0.cx) * 0.5, y: (pL0.cy + pR0.cy) * 0.5, wL: 0.5 } : null;
     return {
       stepIdx: -1,
       displayStep: s0,
       nextStep: s0,
-      yawDeg: s0.cumulative_yaw_deg ?? s0.facing_deg,
+      yawDeg: baseYaw,
       facingDeg: s0.facing_deg,
-      L: { pose: getFootPosePx(s0, "L", panelCenter, gridToPx), fromPose: null, moveU: 0, landingPulse: 0, trail: [] },
-      R: { pose: getFootPosePx(s0, "R", panelCenter, gridToPx), fromPose: null, moveU: 0, landingPulse: 0, trail: [] },
+      com: com0,
+      L: {
+        pose: pL0,
+        fromPose: null,
+        moveU: 0,
+        landingPulse: 0,
+        trail: [],
+        footYawDeg: baseYaw + computeFootRelDeg(s0, "L", pL0, com0, cell),
+      },
+      R: {
+        pose: pR0,
+        fromPose: null,
+        moveU: 0,
+        landingPulse: 0,
+        trail: [],
+        footYawDeg: baseYaw + computeFootRelDeg(s0, "R", pR0, com0, cell),
+      },
       pressedNow: new Set(),
       tags: [],
     };
@@ -162,21 +243,35 @@ function sampleContinuousPose(steps, tNow, panelCenter, gridToPx) {
     return pts;
   };
 
+  const p0L = getFootPosePx(prev, "L", panelCenter, gridToPx);
+  const p0R = getFootPosePx(prev, "R", panelCenter, gridToPx);
+  const com0 =
+    p0L && p0R ? { x: (p0L.cx + p0R.cx) * 0.5, y: (p0L.cy + p0R.cy) * 0.5 } : null;
+  const p1L = next ? getFootPosePx(next, "L", panelCenter, gridToPx) : p0L;
+  const p1R = next ? getFootPosePx(next, "R", panelCenter, gridToPx) : p0R;
+  const com1 =
+    p1L && p1R ? { x: (p1L.cx + p1R.cx) * 0.5, y: (p1L.cy + p1R.cy) * 0.5 } : com0;
+
   const buildFoot = (side) => {
-    const p0 = getFootPosePx(prev, side, panelCenter, gridToPx);
-    const p1 = next ? getFootPosePx(next, side, panelCenter, gridToPx) : p0;
-    if (!p0) return { pose: p1, fromPose: null, moveU: 0, landingPulse: 0, trail: [] };
+    const p0 = side === "L" ? p0L : p0R;
+    const p1 = side === "L" ? p1L : p1R;
+    const rel0 = computeFootRelDeg(prev, side, p0, com0, cell);
+    const rel1 = next && p1 ? computeFootRelDeg(next, side, p1, com1, cell) : rel0;
+    const interpRel = rel0 + shortestAngleDiffDeg(rel0, rel1) * eased;
+    const footYawDeg = interpYaw + interpRel;
+
+    if (!p0) return { pose: p1, fromPose: null, moveU: 0, landingPulse: 0, trail: [], footYawDeg };
     const nextPressesSide =
       next &&
       Object.values(next.assignments || {}).some(
         (a) => a.foot === side && !a.is_hold_continuation
       );
     if (!p1 || eased <= 0.001) {
-      return { pose: p0, fromPose: null, toPose: p1, moveU: 0, landingPulse, trail: collectTrail(side, p0) };
+      return { pose: p0, fromPose: null, toPose: p1, moveU: 0, landingPulse, trail: collectTrail(side, p0), footYawDeg: prevYaw + rel0 };
     }
     if (samePanels(p0.panels, p1.panels) && Math.hypot(p0.cx - p1.cx, p0.cy - p1.cy) < 1.5) {
       // Same-panel jack tap: subtle lift bounce before next hit
-      return { pose: p0, fromPose: null, toPose: p1, moveU: nextPressesSide ? moveU : 0, landingPulse, trail: collectTrail(side, p0) };
+      return { pose: p0, fromPose: null, toPose: p1, moveU: nextPressesSide ? moveU : 0, landingPulse, trail: collectTrail(side, p0), footYawDeg };
     }
     // Interpolate smoothly from p0 -> p1
     const interpPose = {
@@ -198,15 +293,40 @@ function sampleContinuousPose(steps, tNow, panelCenter, gridToPx) {
       moveU,
       landingPulse: 0,
       trail: collectTrail(side, interpPose),
+      footYawDeg,
     };
   };
 
+  const footL = buildFoot("L");
+  const footR = buildFoot("R");
+
+  let lPressed = false;
+  let rPressed = false;
   const pressedNow = new Set();
   for (const asn of Object.values(prev.assignments)) {
+    if (asn.foot === "L" && !asn.is_hold_continuation) lPressed = true;
+    if (asn.foot === "R" && !asn.is_hold_continuation) rPressed = true;
     if (asn.is_hold_continuation || dtSincePrev < 0.14) {
       pressedNow.add(asn.lane);
     }
   }
+
+  // Dynamic Center of Mass shifts smoothly toward the planted/stance foot during steps
+  const lLift = footL.moveU > 0 ? Math.sin(Math.PI * footL.moveU) : 0;
+  const rLift = footR.moveU > 0 ? Math.sin(Math.PI * footR.moveU) : 0;
+  let wL = 0.5 + 0.22 * (rLift - lLift);
+  if (lPressed && !rPressed) wL += 0.08 * landingPulse;
+  else if (rPressed && !lPressed) wL -= 0.08 * landingPulse;
+  wL = clamp(wL, 0.24, 0.76);
+  const wR = 1 - wL;
+  const com =
+    footL.pose && footR.pose
+      ? {
+          x: footL.pose.cx * wL + footR.pose.cx * wR,
+          y: footL.pose.cy * wL + footR.pose.cy * wR,
+          wL,
+        }
+      : null;
 
   return {
     stepIdx: idx,
@@ -214,8 +334,9 @@ function sampleContinuousPose(steps, tNow, panelCenter, gridToPx) {
     nextStep: next,
     yawDeg: interpYaw,
     facingDeg: prev.facing_deg,
-    L: buildFoot("L"),
-    R: buildFoot("R"),
+    com,
+    L: footL,
+    R: footR,
     pressedNow,
     tags: prev.tags || [],
   };
@@ -298,7 +419,7 @@ export class MinimapRenderer {
     };
 
     const sample =
-      footing && footing.steps ? sampleContinuousPose(footing.steps, tNow, panelCenter, gridToPx) : null;
+      footing && footing.steps ? sampleContinuousPose(footing.steps, tNow, panelCenter, gridToPx, cell) : null;
 
     // Stage frame
     ctx.strokeStyle = "#2b2b30";
@@ -355,10 +476,11 @@ export class MinimapRenderer {
     this._drawTravelTrail(ctx, sample.L, FOOT_STYLE.L.stroke);
     this._drawTravelTrail(ctx, sample.R, FOOT_STYLE.R.stroke);
 
-    // Draw compass + smoothly rotated & gliding feet
+    // Draw compass + independently rotated feet + Center of Mass & facing arrow
     this._drawTorsoCompass(ctx, box, label, sample.yawDeg, sample.facingDeg, sample.tags, compact);
-    this._drawContinuousFoot(ctx, "L", sample.L, sample.yawDeg, cell);
-    this._drawContinuousFoot(ctx, "R", sample.R, sample.yawDeg, cell);
+    this._drawContinuousFoot(ctx, "L", sample.L, sample.L.footYawDeg, cell);
+    this._drawContinuousFoot(ctx, "R", sample.R, sample.R.footYawDeg, cell);
+    this._drawCenterOfMass(ctx, sample.com, sample.L.pose, sample.R.pose, sample.yawDeg, sample.facingDeg, sample.tags, cell, compact);
   }
 
   _drawMinMovementTrail(ctx, footSample, color) {
@@ -441,7 +563,7 @@ export class MinimapRenderer {
     ctx.strokeStyle = tags.includes("SPIN_360")
       ? "#2dd4bf"
       : Math.abs(facingDeg) >= 135
-        ? "#eab308"
+        ? "#c054ff"
         : "#e6e6e8";
     ctx.lineWidth = 2;
     ctx.beginPath();
@@ -457,6 +579,77 @@ export class MinimapRenderer {
       ? `${label || ""} ${facingDeg >= 0 ? "+" : ""}${facingDeg}°`
       : `${label ? label + " · " : ""}${facingDeg >= 0 ? "+" : ""}${facingDeg}° (누적 ${Math.round(yawDeg)}°)`;
     ctx.fillText(text, circleX + r + 7, cy + 0.5);
+    ctx.restore();
+  }
+
+  _drawCenterOfMass(ctx, com, lPose, rPose, yawDeg, facingDeg, tags, cell, compact) {
+    if (!com) return;
+    const accent = tags.includes("SPIN_360")
+      ? "#2dd4bf"
+      : Math.abs(facingDeg) >= 135
+        ? "#c054ff"
+        : "#e6e6e8";
+
+    ctx.save();
+
+    // Subtle hip-line connector between left & right foot anchors
+    if (lPose && rPose) {
+      ctx.strokeStyle = "rgba(230, 230, 232, 0.18)";
+      ctx.lineWidth = 1.2;
+      ctx.setLineDash([2, 3]);
+      ctx.beginPath();
+      ctx.moveTo(lPose.cx, lPose.cy);
+      ctx.lineTo(rPose.cx, rPose.cy);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+
+    // Torso facing direction arrow originating at Center of Mass
+    const rad = (yawDeg * Math.PI) / 180;
+    const ux = Math.sin(rad);
+    const uy = -Math.cos(rad);
+    const px = -uy;
+    const py = ux;
+    const r = compact ? 4.0 : 5.0;
+    const arrowLen = Math.max(compact ? 14 : 18, cell * (compact ? 0.38 : 0.44));
+    const headLen = compact ? 5.5 : 6.5;
+    const headW = compact ? 3.8 : 4.6;
+
+    const tipX = com.x + ux * arrowLen;
+    const tipY = com.y + uy * arrowLen;
+    const baseX = com.x + ux * (arrowLen - headLen);
+    const baseY = com.y + uy * (arrowLen - headLen);
+
+    ctx.strokeStyle = accent;
+    ctx.lineWidth = compact ? 1.8 : 2.1;
+    ctx.lineCap = "round";
+    ctx.beginPath();
+    ctx.moveTo(com.x + ux * (r + 1), com.y + uy * (r + 1));
+    ctx.lineTo(com.x + ux * (arrowLen - headLen * 0.6), com.y + uy * (arrowLen - headLen * 0.6));
+    ctx.stroke();
+
+    ctx.fillStyle = accent;
+    ctx.beginPath();
+    ctx.moveTo(tipX, tipY);
+    ctx.lineTo(baseX + px * headW, baseY + py * headW);
+    ctx.lineTo(baseX - px * headW, baseY - py * headW);
+    ctx.closePath();
+    ctx.fill();
+
+    // Center of Mass marker
+    ctx.beginPath();
+    ctx.arc(com.x, com.y, r, 0, Math.PI * 2);
+    ctx.fillStyle = "rgba(15, 15, 18, 0.92)";
+    ctx.fill();
+    ctx.strokeStyle = accent;
+    ctx.lineWidth = 1.6;
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.arc(com.x, com.y, compact ? 1.6 : 2.0, 0, Math.PI * 2);
+    ctx.fillStyle = accent;
+    ctx.fill();
+
     ctx.restore();
   }
 
