@@ -1123,6 +1123,21 @@ X000000000
   assert.ok(m1 && m1.song.title === "Euphorianic");
   const m2 = matchVideoToSimfile(index, "[PUMP IT UP PHOENIX] Tropicanic (트로피카닉) CO-OPx3", ["COOP3"]);
   assert.ok(m2 && m2.song.title === "Tropicanic" && m2.chart_assignments.coop !== undefined);
+  const dualLayout = {
+    layout_type: "dual_single",
+    playfields: [{ id: "p1", mode: "single" }, { id: "p2", mode: "single" }],
+  };
+  const mMirror = matchVideoToSimfile(
+    index,
+    "[PUMP IT UP XX] Re：End of a Dream (Re：엔드 오브 어 드림) S23",
+    ["S23"],
+    dualLayout
+  );
+  assert.ok(
+    mMirror &&
+      mMirror.song.title === "Re : End of a Dream" &&
+      mMirror.chart_assignments.p1 === mMirror.chart_assignments.p2
+  );
   const mBad = matchVideoToSimfile(index, "Beethoven Virus (EZ2ON SHD15) S24 [FEFEMZ*]", ["S24"]);
   assert.equal(mBad, null);
   assert.ok(searchSongs(index, "euphor").length > 0);

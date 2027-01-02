@@ -375,6 +375,14 @@ def match_video_to_simfile(
                         chart_assignments={layout.playfields[0].id: c0["i"], layout.playfields[1].id: c1["i"]},
                         score=score,
                     )
+            elif len(s_hints) == 1:
+                c0 = _find_official_chart(charts, "s", s_hints[0])
+                if c0 is not None:
+                    return SimfileMatch(
+                        song=song,
+                        chart_assignments={layout.playfields[0].id: c0["i"], layout.playfields[1].id: c0["i"]},
+                        score=score,
+                    )
             continue
 
         if lt == "double" and layout is not None:

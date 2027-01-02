@@ -162,6 +162,7 @@ def test_title_matching_and_variants():
                 "charts": [
                     {"i": 0, "t": "s", "m": 19, "l": "S19", "d": "S19", "o": 1},
                     {"i": 1, "t": "s", "m": 21, "l": "S21", "d": "S21", "o": 1},
+                    {"i": 2, "t": "s", "m": 23, "l": "S23", "d": "S23", "o": 1},
                 ],
             },
             {
@@ -215,6 +216,11 @@ def test_title_matching_and_variants():
     # Full-width colon + Korean alias
     m2 = match_video_to_simfile(index, "[PUMP IT UP XX] Re：End of a Dream (Re：엔드 오브 어 드림) S19, S21", ["S19", "S21"], dual_layout)
     assert m2 is not None and m2.song["id"] == "14/ReEnd"
+
+    # Mirrored single chart displayed on both 1P and 2P sides (1 hint on dual_single layout)
+    m2_mirror = match_video_to_simfile(index, "[PUMP IT UP XX] Re：End of a Dream (Re：엔드 오브 어 드림) S23", ["S23"], dual_layout)
+    assert m2_mirror is not None and m2_mirror.song["id"] == "14/ReEnd"
+    assert m2_mirror.chart_assignments == {"p1": 2, "p2": 2}
 
     # Korean outside, English inside parens
     m3 = match_video_to_simfile(index, "[PUMP IT UP XX] 판매왕 (King of Sales) D23", ["D23"])

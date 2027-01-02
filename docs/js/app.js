@@ -1547,6 +1547,26 @@ async function runSimfileSearch(query) {
   }
 }
 
+function extractDefaultSimfileQuery(rawTitle) {
+  const cleaned = String(rawTitle || "").normalize("NFKC").replace(/\[[^\]]*\]/g, " ");
+  const parenRe = /\(([^)]*)\)/g;
+  let m;
+  while ((m = parenRe.exec(cleaned)) !== null) {
+    const inner = (m[1] || "").trim();
+    if (!inner) continue;
+    if (!/[A-Za-z]/.test(inner) || /[가-힣]/.test(inner)) continue;
+    if (/^\d+$|SHD\d+|EZ2ON|BEMANI|OFFICIAL|VER\.|SHORT\s*CUT|FULL\s*SONG|REMIX|CO[\s\-_]?OP/i.test(inner)) continue;
+    return inner;
+  }
+  return cleaned
+    .replace(/\([^)]*\)/g, " ")
+    .replace(/\b(?:CO[\s\-_]?OP\s*(?:X?\s*[234]\s*P?|\(\s*[234]\s*\))?|SP\s*\d{1,2}|DP\s*\d{1,2}|[SD]\s*\d{1,2}|HD\s*\d{1,2})\b/gi, " ")
+    .replace(/[,/|]+/g, " ")
+    .replace(/\s+/g, " ")
+    .replace(/[\s:\-]+$/g, "")
+    .trim();
+}
+
 function openSimfileModal() {
   if (!els.simfileModal || !state.layout) return;
   const ref = getActiveSimfileRef();
@@ -1560,7 +1580,7 @@ function openSimfileModal() {
   if (els.simfileSpeedScale) els.simfileSpeedScale.value = String(initScale);
   if (els.simfileSpeedVal) els.simfileSpeedVal.textContent = `${Number(initScale).toFixed(2)}x`;
   if (els.simfileSearch) {
-    els.simfileSearch.value = ref?.title || (state.title || "").replace(/\[[^\]]*\]/g, "").replace(/\([^)]*\)/g, "").replace(/\b[SD]\d{1,2}\b|CO-OPx?\d?/gi, "").trim();
+    els.simfileSearch.value = ref?.title || extractDefaultSimfileQuery(state.title || "");
   }
   simfileModalState.selectedSong = null;
   simfileModalState.customSscText = null;

@@ -250,6 +250,15 @@ export function matchVideoToSimfile(index, title, difficultyHints = [], layout =
             score,
           };
         }
+      } else if (sHints.length === 1) {
+        const c0 = findOfficialChart(charts, "s", sHints[0]);
+        if (c0) {
+          return {
+            song,
+            chart_assignments: { [layout.playfields[0].id]: c0.i, [layout.playfields[1].id]: c0.i },
+            score,
+          };
+        }
       }
       continue;
     }
