@@ -5,6 +5,7 @@ import {
   recomputeFooting,
   reanalyzeVideo,
   saveLayoutAndReextract,
+  saveLayoutOnly,
   searchSimfiles,
   startAnalyzeUrl,
   subscribeJob,
@@ -570,6 +571,26 @@ function buildDefaultLayoutForType(type) {
   };
 }
 
+function isSscLayoutOnlyMode(draft) {
+  return Boolean(
+    getActiveSimfileRef() &&
+      state.layout &&
+      draft &&
+      draft.layout_type === state.layout.layout_type
+  );
+}
+
+function syncCalibrationApplyUI() {
+  const helpEl = els.calBar?.querySelector(".cal-help");
+  if (isSscLayoutOnlyMode(state.calDraftLayout)) {
+    els.calApplyBtn.textContent = "레이아웃 저장";
+    if (helpEl) helpEl.textContent = "SSC 채보는 노트를 유지한 채 리셉터·레인 위치만 즉시 저장합니다.";
+  } else {
+    els.calApplyBtn.textContent = "노트 재추출";
+    if (helpEl) helpEl.textContent = "영상 위 주황색 리셉터 선과 좌/우 경계 핸들을 드래그해 맞춘 뒤 재추출하세요.";
+  }
+}
+
 function toggleCalibration(forceOn = null) {
   if (!state.layout) return;
   const next = forceOn !== null ? forceOn : !state.calibrationMode;
@@ -580,6 +601,7 @@ function toggleCalibration(forceOn = null) {
     pauseMedia();
     state.calDraftLayout = structuredClone(state.layout);
     els.calLayoutType.value = state.calDraftLayout.layout_type;
+    syncCalibrationApplyUI();
   } else {
     state.calDraftLayout = null;
     state.calDrag = null;
@@ -636,10 +658,18 @@ els.calibrateBtn.addEventListener("click", () => toggleCalibration());
 els.calCancelBtn.addEventListener("click", () => toggleCalibration(false));
 els.calLayoutType.addEventListener("change", () => {
   state.calDraftLayout = buildDefaultLayoutForType(els.calLayoutType.value);
+  syncCalibrationApplyUI();
 });
 els.calApplyBtn.addEventListener("click", async () => {
   if (!state.videoId || !state.calDraftLayout) return;
   try {
+    if (isSscLayoutOnlyMode(state.calDraftLayout)) {
+      const res = await saveLayoutOnly(state.videoId, state.calDraftLayout);
+      state.layout = res.layout;
+      toggleCalibration(false);
+      setStatus("레이아웃 위치 저장 완료 (SSC 채보 유지)", null, false, 2500);
+      return;
+    }
     const job = await saveLayoutAndReextract(state.videoId, state.calDraftLayout);
     toggleCalibration(false);
     trackJob(job);
@@ -983,7 +1013,44 @@ const simfileModalState = {
   customSscText: null,
   assignments: {},
   searchTimer: null,
+  busy: false,
 };
+
+function setSimfileModalBusy(busy, statusText = "") {
+  simfileModalState.busy = busy;
+  const hasAssign = Object.keys(simfileModalState.assignments).length > 0;
+  const hasRef = Boolean(getActiveSimfileRef());
+  if (els.simfileApplyBtn) {
+    els.simfileApplyBtn.disabled = busy || !hasAssign;
+    els.simfileApplyBtn.textContent = busy ? "적용 중..." : "적용";
+  }
+  if (els.simfileRevertBtn) {
+    els.simfileRevertBtn.classList.toggle("hidden", !hasRef);
+    els.simfileRevertBtn.disabled = busy || !hasRef;
+  }
+  if (els.simfileUploadBtn) els.simfileUploadBtn.disabled = busy;
+  if (els.simfileCloseBtn) els.simfileCloseBtn.disabled = busy;
+  if (els.simfileSearch) els.simfileSearch.disabled = busy;
+  if (els.simfileIncludeUcs) els.simfileIncludeUcs.disabled = busy;
+  if (els.simfileSpeedScale) els.simfileSpeedScale.disabled = busy;
+  if (els.simfileChartAssign) {
+    for (const sel of els.simfileChartAssign.querySelectorAll("select")) {
+      sel.disabled = busy;
+    }
+  }
+  if (els.simfileCurrentBadge) {
+    if (busy) {
+      els.simfileCurrentBadge.classList.remove("is-simfile");
+      els.simfileCurrentBadge.textContent = statusText || "싱크 · 발 배치 계산 중...";
+    } else {
+      const ref = getActiveSimfileRef();
+      els.simfileCurrentBadge.classList.toggle("is-simfile", Boolean(ref));
+      els.simfileCurrentBadge.textContent = ref
+        ? `${ref.title} · ${ref.chart_desc} (Z=${ref.sync_confidence})`
+        : "비전 추출";
+    }
+  }
+}
 
 function renderSimfileChartSelectors() {
   const box = els.simfileChartAssign;
@@ -1111,13 +1178,8 @@ function extractDefaultSimfileQuery(rawTitle) {
 
 function openSimfileModal() {
   if (!els.simfileModal || !state.videoId) return;
+  if (state.calibrationMode) toggleCalibration(false);
   const ref = getActiveSimfileRef();
-  if (els.simfileCurrentBadge) {
-    els.simfileCurrentBadge.classList.toggle("is-simfile", Boolean(ref));
-    els.simfileCurrentBadge.textContent = ref
-      ? `${ref.title} · ${ref.chart_desc} (Z=${ref.sync_confidence})`
-      : "비전 추출";
-  }
   const initScale = ref?.speed_scale || 1.0;
   if (els.simfileSpeedScale) els.simfileSpeedScale.value = String(initScale);
   if (els.simfileSpeedVal) els.simfileSpeedVal.textContent = `${Number(initScale).toFixed(2)}x`;
@@ -1127,11 +1189,13 @@ function openSimfileModal() {
   simfileModalState.selectedSong = null;
   simfileModalState.customSscText = null;
   renderSimfileChartSelectors();
+  setSimfileModalBusy(false);
   els.simfileModal.classList.remove("hidden");
   runSimfileSearch(els.simfileSearch?.value || "");
 }
 
 function closeSimfileModal() {
+  if (simfileModalState.busy) return;
   els.simfileModal?.classList.add("hidden");
 }
 
@@ -1177,9 +1241,11 @@ els.simfileFileInput?.addEventListener("change", async () => {
   els.simfileFileInput.value = "";
 });
 els.simfileApplyBtn?.addEventListener("click", async () => {
-  if (!state.videoId || !simfileModalState.selectedSong) return;
+  if (simfileModalState.busy || !state.videoId || !simfileModalState.selectedSong) return;
+  const chosenTitle = simfileModalState.selectedSong.title;
+  let ok = false;
   try {
-    els.simfileApplyBtn.disabled = true;
+    setSimfileModalBusy(true, "싱크 · 발 배치 계산 중...");
     setStatus("SSC 채보 싱크 정렬 중...", null, false);
     const speedScale = Number(els.simfileSpeedScale?.value || 1.0);
     const res = await applySimfile(state.videoId, {
@@ -1194,16 +1260,17 @@ els.simfileApplyBtn?.addEventListener("click", async () => {
     state.lastStepIdx = -999;
     updateSimfileBadge();
     updateSummaryPanel();
-    closeSimfileModal();
-    setStatus(`SSC 채보 적용 완료 (${simfileModalState.selectedSong.title})`, null, false, 3000);
+    ok = true;
+    setStatus(`SSC 채보 적용 완료 (${chosenTitle})`, null, false, 3000);
   } catch (err) {
     setStatus(err.message, null, true);
   } finally {
-    els.simfileApplyBtn.disabled = false;
+    setSimfileModalBusy(false);
+    if (ok) closeSimfileModal();
   }
 });
 els.simfileRevertBtn?.addEventListener("click", async () => {
-  if (!state.videoId) return;
+  if (simfileModalState.busy || !state.videoId || !getActiveSimfileRef()) return;
   closeSimfileModal();
   try {
     pauseMedia();

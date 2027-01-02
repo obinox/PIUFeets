@@ -527,6 +527,14 @@ def create_app(
             },
         )
 
+    @app.put("/api/videos/{video_id}/layout")
+    def save_layout_only(video_id: str, layout: LayoutData) -> dict:
+        meta = cache.load_meta(video_id)
+        if meta is None:
+            raise HTTPException(status_code=404, detail="캐시된 영상을 찾을 수 없습니다.")
+        cache.save_layout(video_id, layout)
+        return {"layout": layout.model_dump()}
+
     @app.post("/api/videos/{video_id}/layout")
     def update_layout_and_reextract(video_id: str, layout: LayoutData) -> dict:
         meta = cache.load_meta(video_id)

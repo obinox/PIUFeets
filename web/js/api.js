@@ -69,6 +69,19 @@ export async function recomputeFooting(videoId, payload) {
   return res.json();
 }
 
+export async function saveLayoutOnly(videoId, layout) {
+  const res = await fetch(`/api/videos/${encodeURIComponent(videoId)}/layout`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(layout),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || "레이아웃 저장에 실패했습니다.");
+  }
+  return res.json();
+}
+
 export async function saveLayoutAndReextract(videoId, layout) {
   const res = await fetch(`/api/videos/${encodeURIComponent(videoId)}/layout`, {
     method: "POST",

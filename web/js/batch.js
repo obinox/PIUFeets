@@ -671,6 +671,7 @@ const sscModalState = {
   selectedSong: null,
   assignments: {},
   searchTimer: null,
+  busy: false,
 };
 
 function renderModalChartSelectors() {
@@ -791,6 +792,7 @@ function openBatchSimfileModal(item) {
 }
 
 function closeBatchSimfileModal() {
+  if (sscModalState.busy) return;
   els.simfileModal?.classList.add("hidden");
 }
 
@@ -837,12 +839,18 @@ els.simfileApplyBtn?.addEventListener("click", () => {
   renderSimfileBatchList();
 });
 els.simfileApplyNowBtn?.addEventListener("click", async () => {
+  if (sscModalState.busy) return;
   const target = sscModalState.targetItem;
   const song = sscModalState.selectedSong;
   if (!target || !song) return;
   const speedScale = Number(els.simfileSpeedScale?.value || 1.0);
-  closeBatchSimfileModal();
+  let ok = false;
   try {
+    sscModalState.busy = true;
+    els.simfileApplyNowBtn.disabled = true;
+    els.simfileApplyNowBtn.textContent = "연결 중...";
+    if (els.simfileApplyBtn) els.simfileApplyBtn.disabled = true;
+    if (els.simfileCloseBtn) els.simfileCloseBtn.disabled = true;
     await executeSscBatchApply([
       {
         video_id: target.video_id,
@@ -851,8 +859,16 @@ els.simfileApplyNowBtn?.addEventListener("click", async () => {
         speed_scale: speedScale,
       },
     ]);
+    ok = true;
   } catch (err) {
     showFeedback(null, { isError: true, message: err.message });
+  } finally {
+    sscModalState.busy = false;
+    els.simfileApplyNowBtn.disabled = false;
+    els.simfileApplyNowBtn.textContent = "이 곡 즉시 연결";
+    if (els.simfileApplyBtn) els.simfileApplyBtn.disabled = false;
+    if (els.simfileCloseBtn) els.simfileCloseBtn.disabled = false;
+    if (ok) closeBatchSimfileModal();
   }
 });
 

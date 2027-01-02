@@ -469,3 +469,45 @@ def test_server_simfile_batch_preview_and_apply(tmp_path, monkeypatch):
     assert not res["errors"]
     assert cache.load_chart("v_a", "p1").chart_source == "simfile"
     assert cache.load_chart("v_b", "p1").chart_source == "simfile"
+
+
+def test_put_layout_only_preserves_simfile_chart(tmp_path):
+    from piufeets.models import VideoMeta
+
+    cache = CacheStorage(tmp_path / "cache")
+    cache.save_meta(VideoMeta(video_id="vssc", title="Test", source_type="youtube"))
+    layout = LayoutData(
+        layout_type="single_solo",
+        width=1280,
+        height=720,
+        fps=60.0,
+        duration_sec=20.0,
+        play_start_sec=0.0,
+        play_end_sec=20.0,
+        playfields=[
+            PlayfieldLayout(id="p1", label="S19", mode="single", receptor_y=0.14, lane_x=[0.3, 0.4, 0.5, 0.6, 0.7], lane_width=0.05, scan_y_top=0.1, scan_y_bottom=0.9)
+        ],
+    )
+    cache.save_layout("vssc", layout)
+    parsed = parse_ssc_chart(SAMPLE_SSC, 0)
+    cache.save_chart(
+        ChartData(
+            video_id="vssc",
+            playfield_id="p1",
+            label="S19",
+            mode="single",
+            notes=parsed.notes_by_player["main"],
+            chart_source="simfile",
+        )
+    )
+    app = create_app(storage=cache, web_dir=tmp_path)
+    client = TestClient(app)
+
+    updated_layout = layout.model_dump()
+    updated_layout["playfields"][0]["receptor_y"] = 0.165
+    res = client.put("/api/videos/vssc/layout", json=updated_layout)
+    assert res.status_code == 200
+    assert abs(cache.load_layout("vssc").playfields[0].receptor_y - 0.165) < 1e-6
+    kept = cache.load_chart("vssc", "p1")
+    assert kept.chart_source == "simfile"
+    assert len(kept.notes) == len(parsed.notes_by_player["main"])
