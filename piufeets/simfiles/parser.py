@@ -556,6 +556,23 @@ def _build_rel_scroll_segments(
     return segments, ref_rate
 
 
+def _dedup_player_notes(notes: list[ChartNote], min_sep_sec: float = 0.02) -> list[ChartNote]:
+    """Merge simultaneous same-lane notes (e.g. PIU 0-sec combo-tick holds stacked on taps)."""
+    ordered = sorted(notes, key=lambda n: (n.time_sec, n.lane, n.id))
+    out: list[ChartNote] = []
+    last_by_lane: dict[int, ChartNote] = {}
+    for n in ordered:
+        prev = last_by_lane.get(n.lane)
+        if prev is not None and (n.time_sec - prev.time_sec) < min_sep_sec:
+            if n.kind == "hold" and (prev.kind != "hold" or (n.end_sec or 0.0) > (prev.end_sec or 0.0)):
+                prev.kind = "hold"
+                prev.end_sec = n.end_sec
+            continue
+        out.append(n)
+        last_by_lane[n.lane] = n
+    return out
+
+
 def _parse_grid_notes(
     grid_text: str,
     timing: _TimingMap,
@@ -567,10 +584,20 @@ def _parse_grid_notes(
     cleaned = _strip_comments(grid_text)
     measures = cleaned.split(",")
     notes_by_player: dict[str, list[ChartNote]] = {}
-    # Open hold heads keyed by (player_key, mapped_lane)
-    open_holds: dict[tuple[str, int], ChartNote] = {}
+    # Open hold heads keyed by (player_key, mapped_lane) -> (head_note, raw_start_t)
+    open_holds: dict[tuple[str, int], tuple[ChartNote, float]] = {}
     note_seq = 0
     max_t = 0.0
+
+    def _close_hold(entry: tuple[ChartNote, float], t_sec: float) -> None:
+        nonlocal max_t
+        head, raw_start_t = entry
+        if (t_sec - raw_start_t) < 0.02:
+            head.kind = "tap"
+            head.end_sec = None
+        else:
+            head.end_sec = round(max(head.time_sec + 0.04, t_sec), 4)
+            max_t = max(max_t, head.end_sec)
 
     def _add_note(player: str, lane: int, t_sec: float, kind: str) -> ChartNote:
         nonlocal note_seq, max_t
@@ -614,21 +641,21 @@ def _parse_grid_notes(
                         player = _COOP_HOLD_PLAYER[code]
                         key = (player, lane)
                         if key in open_holds:
-                            open_holds[key].end_sec = round(max(open_holds[key].time_sec + 0.04, t_sec), 4)
-                        open_holds[key] = _add_note(player, lane, t_sec, "hold")
+                            _close_hold(open_holds.pop(key), t_sec)
+                        open_holds[key] = (_add_note(player, lane, t_sec, "hold"), t_sec)
                     elif code == "1":
                         _add_note("p1", lane, t_sec, "tap")
                     elif code in ("2", "4"):
                         key = ("p1", lane)
-                        open_holds[key] = _add_note("p1", lane, t_sec, "hold")
+                        if key in open_holds:
+                            _close_hold(open_holds.pop(key), t_sec)
+                        open_holds[key] = (_add_note("p1", lane, t_sec, "hold"), t_sec)
                     elif code == "3":
                         # Close whichever player currently has an open hold on this lane
                         for pk in ("p1", "p2", "p3", "p4"):
                             key = (pk, lane)
                             if key in open_holds:
-                                head = open_holds.pop(key)
-                                head.end_sec = round(max(head.time_sec + 0.04, t_sec), 4)
-                                max_t = max(max_t, head.end_sec)
+                                _close_hold(open_holds.pop(key), t_sec)
                                 break
                 else:
                     player = fixed_player or "main"
@@ -636,22 +663,22 @@ def _parse_grid_notes(
                         _add_note(player, lane, t_sec, "tap")
                     elif code in ("2", "4", "x", "y", "z", "w"):
                         key = (player, lane)
-                        open_holds[key] = _add_note(player, lane, t_sec, "hold")
+                        if key in open_holds:
+                            _close_hold(open_holds.pop(key), t_sec)
+                        open_holds[key] = (_add_note(player, lane, t_sec, "hold"), t_sec)
                     elif code == "3":
                         key = (player, lane)
                         if key in open_holds:
-                            head = open_holds.pop(key)
-                            head.end_sec = round(max(head.time_sec + 0.04, t_sec), 4)
-                            max_t = max(max_t, head.end_sec)
+                            _close_hold(open_holds.pop(key), t_sec)
 
     # Close any dangling holds minimally
-    for head in open_holds.values():
+    for head, _ in open_holds.values():
         head.end_sec = round(head.time_sec + 0.20, 4)
         max_t = max(max_t, head.end_sec)
 
-    # Sort each player's notes chronologically
-    for plist in notes_by_player.values():
-        plist.sort(key=lambda n: (n.time_sec, n.lane, n.id))
+    # Sort and deduplicate simultaneous same-lane gimmick notes
+    for pk, plist in list(notes_by_player.items()):
+        notes_by_player[pk] = _dedup_player_notes(plist)
 
     return notes_by_player, max_t
 

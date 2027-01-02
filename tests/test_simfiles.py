@@ -359,3 +359,27 @@ def test_server_simfile_search_and_apply_endpoint(tmp_path):
     assert data["charts"]["p1"]["chart_source"] == "simfile"
     assert abs(data["charts"]["p1"]["simfile_ref"]["sync_offset_sec"] - 1.5) <= 0.05
     assert data["charts"]["p1"]["simfile_ref"]["speed_scale"] == 1.02
+
+
+def test_ssc_deduplicates_zero_second_combo_gimmick_holds():
+    # Mirrors King of Sales D23: real tap followed immediately by 100,000,000 BPM 0-sec combo-tick hold
+    gimmick_ssc = """#TITLE:GimmickTest;
+#OFFSET:0.000;
+#BPMS:0.000=120.000,1.000=100000000.000,3.000=120.000;
+#SCROLLS:0.000=1.000,1.000=0.000,3.000=1.000;
+#NOTEDATA:;
+#STEPSTYPE:pump-single;
+#METER:23;
+#DESCRIPTION:S23;
+#NOTES:
+10000
+00100
+00200
+00300
+;
+"""
+    parsed = parse_ssc_chart(gimmick_ssc, 0)
+    notes = parsed.notes_by_player["main"]
+    assert len(notes) == 2
+    assert notes[0].lane == 0 and notes[0].kind == "tap"
+    assert notes[1].lane == 2 and notes[1].kind == "tap" and notes[1].end_sec is None

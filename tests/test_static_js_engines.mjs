@@ -1186,3 +1186,29 @@ X000000000
   assert.ok(Math.abs(aligned.info.delta_t - trueDelta) <= 0.015, `got ${aligned.info.delta_t}`);
   assert.equal(aligned.charts.p1.chart_source, "simfile");
 });
+
+test("JS simfiles: deduplicates 0-second combo-gimmick holds and simultaneous same-lane notes", () => {
+  const gimmickSsc = `#TITLE:GimmickTest;
+#OFFSET:0.000;
+#BPMS:0.000=120.000,1.000=100000000.000,3.000=120.000;
+#SCROLLS:0.000=1.000,1.000=0.000,3.000=1.000;
+#NOTEDATA:;
+#STEPSTYPE:pump-single;
+#METER:23;
+#DESCRIPTION:S23;
+#NOTES:
+10000
+00100
+00200
+00300
+;
+`;
+  const parsed = parseSscChart(gimmickSsc, 0);
+  const notes = parsed.notes_by_player.main;
+  assert.equal(notes.length, 2);
+  assert.equal(notes[0].lane, 0);
+  assert.equal(notes[0].kind, "tap");
+  assert.equal(notes[1].lane, 2);
+  assert.equal(notes[1].kind, "tap");
+  assert.equal(notes[1].end_sec, null);
+});

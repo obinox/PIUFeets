@@ -452,13 +452,45 @@ function buildRelScrollSegments(timing, scrolls, speeds, noteTimes, maxT) {
   return { segments, refRate };
 }
 
+function dedupPlayerNotes(notes, minSepSec = 0.02) {
+  const ordered = [...notes].sort(
+    (a, b) => a.time_sec - b.time_sec || a.lane - b.lane || a.id.localeCompare(b.id)
+  );
+  const out = [];
+  const lastByLane = new Map();
+  for (const n of ordered) {
+    const prev = lastByLane.get(n.lane);
+    if (prev && n.time_sec - prev.time_sec < minSepSec) {
+      if (n.kind === "hold" && (prev.kind !== "hold" || (n.end_sec || 0) > (prev.end_sec || 0))) {
+        prev.kind = "hold";
+        prev.end_sec = n.end_sec;
+      }
+      continue;
+    }
+    out.push(n);
+    lastByLane.set(n.lane, n);
+  }
+  return out;
+}
+
 function parseGridNotes(gridText, timing, rawLanes, laneMap, isCoop, fixedPlayer = null) {
   const cleaned = stripComments(gridText);
   const measures = cleaned.split(",");
   const notesByPlayer = {};
-  const openHolds = new Map();
+  const openHolds = new Map(); // key -> { head, rawStartT }
   let seq = 0;
   let maxT = 0;
+
+  const closeHold = (entry, tSec) => {
+    const { head, rawStartT } = entry;
+    if (tSec - rawStartT < 0.02) {
+      head.kind = "tap";
+      head.end_sec = null;
+    } else {
+      head.end_sec = Number(Math.max(head.time_sec + 0.04, tSec).toFixed(4));
+      if (head.end_sec > maxT) maxT = head.end_sec;
+    }
+  };
 
   const addNote = (player, lane, tSec, kind) => {
     seq++;
@@ -502,21 +534,27 @@ function parseGridNotes(gridText, timing, rawLanes, laneMap, isCoop, fixedPlayer
             const key = `${p}:${lane}`;
             if (openHolds.has(key)) {
               const prev = openHolds.get(key);
-              prev.end_sec = Number(Math.max(prev.time_sec + 0.04, tSec).toFixed(4));
+              openHolds.delete(key);
+              closeHold(prev, tSec);
             }
-            openHolds.set(key, addNote(p, lane, tSec, "hold"));
+            openHolds.set(key, { head: addNote(p, lane, tSec, "hold"), rawStartT: tSec });
           } else if (code === "1") {
             addNote("p1", lane, tSec, "tap");
           } else if (code === "2" || code === "4") {
-            openHolds.set(`p1:${lane}`, addNote("p1", lane, tSec, "hold"));
+            const key = `p1:${lane}`;
+            if (openHolds.has(key)) {
+              const prev = openHolds.get(key);
+              openHolds.delete(key);
+              closeHold(prev, tSec);
+            }
+            openHolds.set(key, { head: addNote("p1", lane, tSec, "hold"), rawStartT: tSec });
           } else if (code === "3") {
             for (const pk of ["p1", "p2", "p3", "p4"]) {
               const key = `${pk}:${lane}`;
               if (openHolds.has(key)) {
-                const head = openHolds.get(key);
+                const entry = openHolds.get(key);
                 openHolds.delete(key);
-                head.end_sec = Number(Math.max(head.time_sec + 0.04, tSec).toFixed(4));
-                if (head.end_sec > maxT) maxT = head.end_sec;
+                closeHold(entry, tSec);
                 break;
               }
             }
@@ -526,14 +564,19 @@ function parseGridNotes(gridText, timing, rawLanes, laneMap, isCoop, fixedPlayer
           if ("1XYZW".includes(code)) {
             addNote(p, lane, tSec, "tap");
           } else if ("24xyzw".includes(code)) {
-            openHolds.set(`${p}:${lane}`, addNote(p, lane, tSec, "hold"));
+            const key = `${p}:${lane}`;
+            if (openHolds.has(key)) {
+              const prev = openHolds.get(key);
+              openHolds.delete(key);
+              closeHold(prev, tSec);
+            }
+            openHolds.set(key, { head: addNote(p, lane, tSec, "hold"), rawStartT: tSec });
           } else if (code === "3") {
             const key = `${p}:${lane}`;
             if (openHolds.has(key)) {
-              const head = openHolds.get(key);
+              const entry = openHolds.get(key);
               openHolds.delete(key);
-              head.end_sec = Number(Math.max(head.time_sec + 0.04, tSec).toFixed(4));
-              if (head.end_sec > maxT) maxT = head.end_sec;
+              closeHold(entry, tSec);
             }
           }
         }
@@ -541,13 +584,13 @@ function parseGridNotes(gridText, timing, rawLanes, laneMap, isCoop, fixedPlayer
     }
   }
 
-  for (const head of openHolds.values()) {
+  for (const { head } of openHolds.values()) {
     head.end_sec = Number((head.time_sec + 0.2).toFixed(4));
     if (head.end_sec > maxT) maxT = head.end_sec;
   }
 
-  for (const plist of Object.values(notesByPlayer)) {
-    plist.sort((a, b) => a.time_sec - b.time_sec || a.lane - b.lane || a.id.localeCompare(b.id));
+  for (const [pk, plist] of Object.entries(notesByPlayer)) {
+    notesByPlayer[pk] = dedupPlayerNotes(plist);
   }
 
   return { notesByPlayer, maxT };
