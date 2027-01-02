@@ -261,6 +261,8 @@ test("JS youtube URL & difficulty hint parsing", () => {
 
   assert.deepEqual(parseDifficultyHints("[PUMP IT UP XX] Tropicanic (트로피카닉) S16, S19"), ["S16", "S19"]);
   assert.deepEqual(parseDifficultyHints("[PUMP IT UP XX] Tropicanic (트로피카닉) D21"), ["D21"]);
+  assert.deepEqual(parseDifficultyHints("[PUMP IT UP XX] Beethoven Virus(베토벤 바이러스) CO-OPx2"), ["COOP2"]);
+  assert.deepEqual(parseDifficultyHints("[PUMP IT UP PHOENIX] Tropicanic (트로피카닉) CO-OPx3"), ["COOP3"]);
 });
 
 test("JS MP4 demuxer: synthetic avc1 + ctts v1 + buffered reader & real asset check", async () => {
@@ -788,5 +790,112 @@ test("JS footing solver: fast single-to-chord brackets with free foot while rela
   assert.deepEqual(htLast.right_panels, [5]);
   assert.deepEqual(htLast.left_panels, [2, 4]);
   assert.ok(htLast.tags.includes("BRACKET"));
+});
+
+test("JS vision pipeline: CO-OPx3 hintless detection and per-player color separation", () => {
+  const W = 320;
+  const H = 180;
+  const recY = Math.round(H * 0.14);
+  const lw = Math.round(W * 0.062);
+  const arrowR = Math.max(3, Math.round(lw * 0.36));
+  const xs = Array.from({ length: 10 }, (_, k) => Math.round(W * 0.5 + (k - 4.5) * lw));
+  const CH_RGB = {
+    red: [240, 50, 75],
+    blue: [30, 185, 245],
+    yellow: [245, 210, 35],
+  };
+
+  const p1Exp = [{ lane: 0, t: 1.5, end: null }, { lane: 4, t: 1.9, end: null }, { lane: 7, t: 2.3, end: null }, { lane: 9, t: 2.7, end: null }];
+  const p2Exp = [{ lane: 1, t: 1.6, end: null }, { lane: 2, t: 2.0, end: null }, { lane: 6, t: 2.4, end: null }, { lane: 8, t: 2.8, end: null }];
+  const p3Exp = [{ lane: 0, t: 1.75, end: null }, { lane: 3, t: 2.15, end: null }, { lane: 5, t: 2.55, end: 3.25 }, { lane: 8, t: 3.0, end: null }];
+
+  const duration = 4.2;
+  const fps = 30.0;
+  const vy = 1.05 * H;
+  const nF = Math.floor(duration * fps) + 1;
+  const timestamps = Array.from({ length: nF }, (_, i) => i / fps);
+  const rgba = new Uint8Array(W * H * 4);
+  const packedFrames = [];
+  const grayThumbnails = [];
+
+  const fillRect = (x0, y0, x1, y1, rgb) => {
+    const lx0 = Math.max(0, Math.round(x0));
+    const ly0 = Math.max(0, Math.round(y0));
+    const lx1 = Math.min(W - 1, Math.round(x1));
+    const ly1 = Math.min(H - 1, Math.round(y1));
+    for (let y = ly0; y <= ly1; y++) {
+      let p = (y * W + lx0) * 4;
+      for (let x = lx0; x <= lx1; x++, p += 4) {
+        rgba[p] = rgb[0];
+        rgba[p + 1] = rgb[1];
+        rgba[p + 2] = rgb[2];
+        rgba[p + 3] = 255;
+      }
+    }
+  };
+
+  for (let f = 0; f < nF; f++) {
+    const t = timestamps[f];
+    rgba.fill(18);
+    for (const cx of xs) {
+      fillRect(cx - arrowR, recY - arrowR, cx + arrowR, recY + arrowR, [185, 185, 195]);
+      fillRect(cx - arrowR + 2, recY - arrowR + 2, cx + arrowR - 2, recY + arrowR - 2, [35, 35, 42]);
+    }
+    for (const [ch, list] of [["red", p1Exp], ["blue", p2Exp], ["yellow", p3Exp]]) {
+      const rgb = CH_RGB[ch];
+      for (const n of list) {
+        const cx = xs[n.lane];
+        const yHead = recY + (n.t - t) * vy;
+        if (n.end != null) {
+          const yTail = recY + (n.end - t) * vy;
+          const yStart = Math.max(recY, yHead);
+          if (yTail > recY && yStart < H) {
+            fillRect(cx - Math.max(2, arrowR >> 1), yStart, cx + Math.max(2, arrowR >> 1), yTail, rgb);
+          }
+        }
+        if (yHead >= recY - 4 && yHead <= H + arrowR) {
+          fillRect(cx - arrowR, yHead - arrowR, cx + arrowR, yHead + arrowR, rgb);
+        }
+      }
+    }
+    const keepGray = f % 3 === 0;
+    const gray = keepGray ? new Uint8Array(W * H) : null;
+    packedFrames.push(encodeRgbaToPacked(rgba, W, H, null, gray));
+    if (gray) grayThumbnails.push(gray);
+  }
+
+  const layout = detectLayoutFromPacked({
+    packedFrames,
+    grayThumbnails,
+    timestamps,
+    width: W,
+    height: H,
+    durationSec: duration,
+    difficultyHints: [],
+  });
+  assert.equal(layout.layout_type, "coop_3");
+  assert.deepEqual(layout.playfields.map((pf) => [pf.id, pf.color_channel, pf.mode]), [
+    ["p1", "red", "double"],
+    ["p2", "blue", "double"],
+    ["p3", "yellow", "double"],
+  ]);
+
+  const charts = extractChartsFromPacked({
+    videoId: "syn_coop3_js",
+    packedFrames,
+    timestamps,
+    width: W,
+    height: H,
+    layout,
+  });
+  for (const [pid, exp] of [["p1", p1Exp], ["p2", p2Exp], ["p3", p3Exp]]) {
+    const det = charts[pid].notes;
+    assert.equal(det.length, exp.length, `${pid}: expected ${exp.length}, got ${JSON.stringify(det)}`);
+    for (const e of exp) {
+      const hit = det.find((d) => d.lane === e.lane && Math.abs(d.time_sec - e.t) < 0.05);
+      assert.ok(hit, `${pid}: missing ${JSON.stringify(e)} in ${JSON.stringify(det)}`);
+      if (e.end != null) assert.equal(hit.kind, "hold");
+    }
+  }
 });
 

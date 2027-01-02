@@ -3,6 +3,12 @@ const FOOT_COLORS = {
   R: { stroke: "#38bdf8", bg: "rgba(10, 22, 34, 0.90)", hold: "rgba(56, 189, 248, 0.30)" },
 };
 
+const PLAYER_OVERLAY_COLORS = {
+  red: { stroke: "#f43f5e", bg: "rgba(38, 10, 16, 0.90)", hold: "rgba(244, 63, 94, 0.30)" },
+  blue: { stroke: "#38bdf8", bg: "rgba(10, 22, 34, 0.90)", hold: "rgba(56, 189, 248, 0.30)" },
+  yellow: { stroke: "#facc15", bg: "rgba(38, 30, 6, 0.90)", hold: "rgba(250, 204, 21, 0.28)" },
+};
+
 export function integrateScrollY(segments, tStart, tEnd) {
   if (!segments || segments.length === 0) {
     return (tEnd - tStart) * 1.1;
@@ -84,15 +90,31 @@ export class OverlayRenderer {
       ctx.restore();
     }
 
-    for (const pf of activePlayfields) {
+    const isCoopMulti =
+      activePlayfields.length >= 2 &&
+      (state.layout.layout_type === "coop_2" ||
+        state.layout.layout_type === "coop_3" ||
+        activePlayfields.every((pf) => pf.color_channel));
+
+    for (let i = 0; i < activePlayfields.length; i++) {
+      const pf = activePlayfields[i];
       const chart = state.charts[pf.id];
       const footing = state.footings[pf.id];
       if (!chart || !footing) continue;
-      this._renderPlayfieldOverlay(rect, pf, chart, footing, state.overrides[pf.id] || {}, tNow);
+      const playerColor =
+        isCoopMulti || (pf.color_channel && state.layout.layout_type.startsWith("coop_"))
+          ? PLAYER_OVERLAY_COLORS[pf.color_channel] || null
+          : null;
+      this._renderPlayfieldOverlay(rect, pf, chart, footing, state.overrides[pf.id] || {}, tNow, {
+        playerColor,
+        drawReceptorLine: !isCoopMulti || i === 0,
+      });
     }
   }
 
-  _renderPlayfieldOverlay(rect, pf, chart, footing, overrides, tNow) {
+  _renderPlayfieldOverlay(rect, pf, chart, footing, overrides, tNow, options = {}) {
+    const playerColor = options.playerColor || null;
+    const drawReceptorLine = options.drawReceptorLine !== false;
     const ctx = this.ctx;
     const recY = pf.receptor_y * rect.h;
     const lanePxW = pf.lane_width * rect.w;
@@ -112,14 +134,16 @@ export class OverlayRenderer {
       }
     }
 
-    const xLeft = (pf.lane_x[0] - pf.lane_width * 0.5) * rect.w;
-    const xRight = (pf.lane_x[pf.lane_x.length - 1] + pf.lane_width * 0.5) * rect.w;
-    ctx.strokeStyle = "rgba(230, 230, 232, 0.22)";
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.moveTo(xLeft, recY);
-    ctx.lineTo(xRight, recY);
-    ctx.stroke();
+    if (drawReceptorLine) {
+      const xLeft = (pf.lane_x[0] - pf.lane_width * 0.5) * rect.w;
+      const xRight = (pf.lane_x[pf.lane_x.length - 1] + pf.lane_width * 0.5) * rect.w;
+      ctx.strokeStyle = "rgba(230, 230, 232, 0.22)";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(xLeft, recY);
+      ctx.lineTo(xRight, recY);
+      ctx.stroke();
+    }
 
     for (const br of bracketPairsByTime) {
       const dyNorm = integrateScrollY(chart.scroll_segments, tNow, br.t);
@@ -129,7 +153,7 @@ export class OverlayRenderer {
       const x1 = pf.lane_x[br.panels[0]] * rect.w;
       const x2 = pf.lane_x[br.panels[1]] * rect.w;
       ctx.save();
-      ctx.strokeStyle = FOOT_COLORS[br.foot].stroke;
+      ctx.strokeStyle = (playerColor || FOOT_COLORS[br.foot]).stroke;
       ctx.lineWidth = 2.5;
       ctx.setLineDash([4, 3]);
       ctx.beginPath();
@@ -142,9 +166,11 @@ export class OverlayRenderer {
     for (const note of chart.notes) {
       const asn = asnByNote.get(note.id);
       const foot = asn ? asn.foot : null;
-      const col = foot
-        ? FOOT_COLORS[foot]
-        : { stroke: "#eab308", bg: "rgba(32, 26, 10, 0.88)", hold: "rgba(234,179,8,0.22)" };
+      const col =
+        playerColor ||
+        (foot
+          ? FOOT_COLORS[foot]
+          : { stroke: "#eab308", bg: "rgba(32, 26, 10, 0.88)", hold: "rgba(234,179,8,0.22)" });
 
       const dyHead = integrateScrollY(chart.scroll_segments, tNow, note.time_sec);
       const yHeadNorm = pf.receptor_y + dyHead;
@@ -209,7 +235,9 @@ export class OverlayRenderer {
   _renderCalibration(rect, layout) {
     const ctx = this.ctx;
     ctx.save();
-    for (let pfIdx = 0; pfIdx < layout.playfields.length; pfIdx++) {
+    const isCoop = layout.layout_type === "coop_2" || layout.layout_type === "coop_3";
+    const calCount = isCoop ? 1 : layout.playfields.length;
+    for (let pfIdx = 0; pfIdx < calCount; pfIdx++) {
       const pf = layout.playfields[pfIdx];
       const recY = pf.receptor_y * rect.h;
       const scanBotY = pf.scan_y_bottom * rect.h;
@@ -241,7 +269,8 @@ export class OverlayRenderer {
 
       ctx.fillStyle = "#eab308";
       ctx.font = '700 12px "JetBrains Mono", monospace';
-      ctx.fillText(`${pf.label} (${pf.mode})`, xFirst - halfW + 4, recY - 8);
+      const boxLabel = isCoop ? `CO-OP (${layout.playfields.length}P)` : `${pf.label} (${pf.mode})`;
+      ctx.fillText(boxLabel, xFirst - halfW + 4, recY - 8);
 
       const midX = (xFirst + xLast) * 0.5;
       const handles = [

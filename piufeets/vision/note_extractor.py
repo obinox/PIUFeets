@@ -18,6 +18,7 @@ CHORD_ALIGN_SEC = 0.022
 CHORD_ALIGN_MIX_SEC = 0.032
 CHORD_ALIGN_BOTTOM_SEC = 0.038
 LANE_SAMPLE_W = 4  # horizontal samples per lane inside inner 60% width (25x faster than full-res HSV)
+LANE_SAMPLE_W_COOP = 12  # wider sampling for CO-OP preserves colored outer rims around white L/R badges
 
 
 def _extract_spacetime_strips(
@@ -47,21 +48,25 @@ def _extract_spacetime_strips(
         h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or layout.height)
 
         # Precompute pixel ROIs per playfield & lane
-        pf_rois: dict[str, tuple[int, int, list[tuple[int, int, str]]]] = {}
-        rec_rois: dict[str, tuple[int, int, list[tuple[int, int]]]] = {}
+        pf_rois: dict[str, tuple[int, int, list[tuple[int, int, str]], int, tuple]] = {}
+        rec_rois: dict[str, tuple[int, int, list[tuple[int, int]], tuple]] = {}
         buffers: dict[str, list[np.ndarray]] = {}
         rec_buffers: dict[str, list[np.ndarray]] = {}
         for pf in layout.playfields:
             y0 = max(0, int(round(pf.receptor_y * h)))
             y1 = min(h, max(y0 + 16, int(round(pf.scan_y_bottom * h))))
-            half_w = max(3, int(round(pf.lane_width * w * 0.30)))
+            is_coop_pf = pf.color_channel is not None
+            half_w = max(3, int(round(pf.lane_width * w * (0.40 if is_coop_pf else 0.30))))
+            sample_w = LANE_SAMPLE_W_COOP if is_coop_pf else LANE_SAMPLE_W
             lane_slices: list[tuple[int, int, str]] = []
             for k, lx in enumerate(pf.lane_x):
                 cx = int(round(lx * w))
                 x0 = max(0, cx - half_w)
                 x1 = min(w, max(x0 + 2, cx + half_w))
-                lane_slices.append((x0, x1, lane_color_name(k)))
-            pf_rois[pf.id] = (y0, y1, lane_slices)
+                cname = pf.color_channel if pf.color_channel else lane_color_name(k)
+                lane_slices.append((x0, x1, cname))
+            geom_key = (y0, y1, sample_w, tuple((x0, x1) for x0, x1, _ in lane_slices))
+            pf_rois[pf.id] = (y0, y1, lane_slices, sample_w, geom_key)
             buffers[pf.id] = []
 
             ry = int(round(pf.receptor_y * h))
@@ -75,7 +80,8 @@ def _extract_spacetime_strips(
                 rx0 = max(0, cx - rw)
                 rx1 = min(w, max(rx0 + 2, cx + rw))
                 rec_lanes.append((rx0, rx1))
-            rec_rois[pf.id] = (ry0, ry1, rec_lanes)
+            rec_key = (ry0, ry1, tuple(rec_lanes))
+            rec_rois[pf.id] = (ry0, ry1, rec_lanes, rec_key)
             rec_buffers[pf.id] = []
 
         frame_idx = 0
@@ -84,36 +90,54 @@ def _extract_spacetime_strips(
             if not ok or frame is None:
                 break
 
+            # Deduplicate HSV & receptor-flash computation across CO-OP playfields sharing identical geometry
+            cmaps_cache: dict[tuple, dict[str, np.ndarray]] = {}
+            rec_cache: dict[tuple, np.ndarray] = {}
+
             for pf in layout.playfields:
-                y0, y1, lane_slices = pf_rois[pf.id]
+                y0, y1, lane_slices, sample_w, geom_key = pf_rois[pf.id]
                 n_lanes = len(lane_slices)
-                # Pack all resized lane strips side-by-side into one tiny (STRIP_HEIGHT, n_lanes*LANE_SAMPLE_W, 3) BGR image
-                packed = np.empty((STRIP_HEIGHT, n_lanes * LANE_SAMPLE_W, 3), dtype=np.uint8)
-                for k, (x0, x1, _) in enumerate(lane_slices):
-                    sub_roi = frame[y0:y1, x0:x1]
-                    packed[:, k * LANE_SAMPLE_W : (k + 1) * LANE_SAMPLE_W] = cv2.resize(
-                        sub_roi, (LANE_SAMPLE_W, STRIP_HEIGHT), interpolation=cv2.INTER_AREA
-                    )
-                cmaps = compute_hsv_color_maps(packed)
+                cmaps = cmaps_cache.get(geom_key)
+                if cmaps is None:
+                    # Pack all resized lane strips side-by-side into one tiny (STRIP_HEIGHT, n_lanes*sample_w, 3) BGR image
+                    packed = np.empty((STRIP_HEIGHT, n_lanes * sample_w, 3), dtype=np.uint8)
+                    for k, (x0, x1, _) in enumerate(lane_slices):
+                        sub_roi = frame[y0:y1, x0:x1]
+                        packed[:, k * sample_w : (k + 1) * sample_w] = cv2.resize(
+                            sub_roi, (sample_w, STRIP_HEIGHT), interpolation=cv2.INTER_AREA
+                        )
+                    cmaps = compute_hsv_color_maps(packed)
+                    cmaps_cache[geom_key] = cmaps
+
+                is_coop_pf = pf.color_channel is not None
                 row_strips = np.empty((n_lanes, STRIP_HEIGHT), dtype=np.float32)
                 for k, (_, _, cname) in enumerate(lane_slices):
-                    col_band = cmaps[cname][:, k * LANE_SAMPLE_W : (k + 1) * LANE_SAMPLE_W]
-                    # Top-2 mean across 4 horizontal inner samples keeps crisp arrow cores & runs 15x faster
+                    sl_x0 = k * sample_w
+                    sl_x1 = (k + 1) * sample_w
+                    col_band = cmaps[cname][:, sl_x0:sl_x1]
+                    if is_coop_pf:
+                        others = [cmaps[oc][:, sl_x0:sl_x1] for oc in ("blue", "red", "yellow") if oc != cname]
+                        other_max = np.maximum(others[0], others[1])
+                        col_band = np.maximum(0.0, col_band - 0.65 * other_max)
+                    # Top-2 mean across inner horizontal samples keeps crisp arrow cores & runs fast
                     part = np.sort(col_band, axis=1)
                     row_strips[k] = 0.5 * (part[:, -1] + part[:, -2])
                 buffers[pf.id].append(row_strips)
 
-                ry0, ry1, rec_lanes = rec_rois[pf.id]
-                rpack = np.empty((6, n_lanes * 6, 3), dtype=np.uint8)
-                for k, (rx0, rx1) in enumerate(rec_lanes):
-                    rpack[:, k * 6 : (k + 1) * 6] = cv2.resize(
-                        frame[ry0:ry1, rx0:rx1], (6, 6), interpolation=cv2.INTER_AREA
-                    )
-                min_rgb = rpack.min(axis=2).astype(np.float32) / 255.0
-                white = np.clip((min_rgb - 0.78) / 0.20, 0.0, 1.0)
-                rec_row = np.empty(n_lanes, dtype=np.float32)
-                for k in range(n_lanes):
-                    rec_row[k] = float(white[:, k * 6 : (k + 1) * 6].mean())
+                ry0, ry1, rec_lanes, rec_key = rec_rois[pf.id]
+                rec_row = rec_cache.get(rec_key)
+                if rec_row is None:
+                    rpack = np.empty((6, n_lanes * 6, 3), dtype=np.uint8)
+                    for k, (rx0, rx1) in enumerate(rec_lanes):
+                        rpack[:, k * 6 : (k + 1) * 6] = cv2.resize(
+                            frame[ry0:ry1, rx0:rx1], (6, 6), interpolation=cv2.INTER_AREA
+                        )
+                    min_rgb = rpack.min(axis=2).astype(np.float32) / 255.0
+                    white = np.clip((min_rgb - 0.78) / 0.20, 0.0, 1.0)
+                    rec_row = np.empty(n_lanes, dtype=np.float32)
+                    for k in range(n_lanes):
+                        rec_row[k] = float(white[:, k * 6 : (k + 1) * 6].mean())
+                    rec_cache[rec_key] = rec_row
                 rec_buffers[pf.id].append(rec_row)
 
             frame_idx += 1
@@ -656,10 +680,12 @@ def _calibrate_with_receptor_flash(
     notes: list[ChartNote],
     receptor_flash: np.ndarray | None,
     fps: float,
+    color_channel: str | None = None,
 ) -> list[ChartNote]:
     """
     Auto-calibrate per-color-group timing offsets (blue: 1/3, red: 7/9, yellow: 5)
     using pure-white receptor explosion onsets on clean isolated notes.
+    When `color_channel` is set (CO-OP), all lanes share that single color group.
     """
     if (
         not notes
@@ -682,6 +708,8 @@ def _calibrate_with_receptor_flash(
             by_lane_t[n.lane].append(n.time_sec)
 
     def _group_name(lane: int) -> str:
+        if color_channel in ("blue", "red", "yellow"):
+            return color_channel
         m = lane % 5
         if m in (0, 4):
             return "blue"
@@ -777,9 +805,13 @@ def extract_chart_for_playfield(
     min_note_t: float | None = None,
     max_note_t: float | None = None,
     receptor_flash: np.ndarray | None = None,
+    shared_velocity: tuple[np.ndarray, list[ScrollSegment]] | None = None,
 ) -> ChartData:
     """Run Pass 2 & Pass 3 on pre-extracted spacetime strips for one playfield."""
-    v_arr, segments = _estimate_scroll_velocity(raw_strips, fps, pf)
+    if shared_velocity is not None:
+        v_arr, segments = shared_velocity
+    else:
+        v_arr, segments = _estimate_scroll_velocity(raw_strips, fps, pf)
     all_notes: list[ChartNote] = []
     for lane in range(raw_strips.shape[1]):
         lane_notes = _extract_lane_notes(raw_strips[:, lane, :], v_arr, fps, pf, lane)
@@ -790,7 +822,9 @@ def extract_chart_for_playfield(
         hi = max_note_t if max_note_t is not None else 1e9
         all_notes = [n for n in all_notes if lo <= n.time_sec <= hi]
 
-    calibrated = _calibrate_with_receptor_flash(all_notes, receptor_flash, fps)
+    calibrated = _calibrate_with_receptor_flash(
+        all_notes, receptor_flash, fps, color_channel=pf.color_channel
+    )
     quantized = _quantize_notes_96th(calibrated, v_arr=v_arr, fps=fps)
     final_notes = _align_chords_and_number(quantized)
     return ChartData(
@@ -817,6 +851,20 @@ def extract_all_charts(
     n_pfs = max(1, len(layout.playfields))
     min_note_t = layout.play_start_sec + 0.40
     max_note_t = layout.play_end_sec + 0.15
+
+    # CO-OP players share the exact same scrolling pad: pool all players' strips to estimate one scroll velocity
+    shared_velocity: tuple[np.ndarray, list[ScrollSegment]] | None = None
+    is_coop = layout.layout_type in ("coop_2", "coop_3") or (
+        len(layout.playfields) >= 2 and all(pf.color_channel is not None for pf in layout.playfields)
+    )
+    if is_coop and layout.playfields:
+        valid_strips = [strips_by_pf[pf.id] for pf in layout.playfields if strips_by_pf[pf.id].shape[0] > 0]
+        if valid_strips:
+            combined = np.maximum.reduce(valid_strips)
+            if progress_cb:
+                progress_cb(0.67, "CO-OP 공용 스크롤 속도 추정 중...")
+            shared_velocity = _estimate_scroll_velocity(combined, fps, layout.playfields[0])
+
     for i, pf in enumerate(layout.playfields):
         if progress_cb:
             progress_cb(
@@ -831,6 +879,7 @@ def extract_all_charts(
             min_note_t=min_note_t,
             max_note_t=max_note_t,
             receptor_flash=receptor_by_pf[pf.id],
+            shared_velocity=shared_velocity,
         )
     if progress_cb:
         progress_cb(1.0, "노트 추출 완료")

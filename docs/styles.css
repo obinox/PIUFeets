@@ -522,6 +522,12 @@ body {
   gap: 0;
 }
 
+.step-tags.split-3 {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 0;
+}
+
 .step-tags-col {
   display: flex;
   flex-wrap: wrap;

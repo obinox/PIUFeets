@@ -1,3 +1,5 @@
+import { LANE_COLOR_CLASS } from "./color_masks.js";
+
 function boxSmooth1D(arr, k) {
   const n = arr.length;
   const out = new Float32Array(n);
@@ -139,6 +141,152 @@ function refine5LaneX(xCenter, dx, blueCol, redCol, yellowCol) {
   const fitted = [];
   for (let k = 0; k < 5; k++) fitted.push((intercept + k * slope) / w);
   return { laneX: fitted, laneWidth: slope / w };
+}
+
+function match10PanelCoopComb(totalCol) {
+  const w = totalCol.length;
+  const minDx = Math.max(6, Math.round(w * 0.042));
+  const maxDx = Math.round(w * 0.092);
+  const kw = Math.max(3, Math.round(w * 0.022) | 1);
+  const s = boxSmooth1D(totalCol, kw);
+
+  let bestScore = 0;
+  let bestCand = null;
+  const laneOffsets = new Int32Array(10);
+  const valOffsets = new Int32Array(9);
+
+  for (let dx = minDx; dx <= maxDx; dx++) {
+    const halfSpan = Math.ceil(4.5 * dx);
+    const xStart = halfSpan + 3;
+    const xEnd = w - halfSpan - 3;
+    if (xEnd <= xStart) continue;
+    for (let k = 0; k < 10; k++) laneOffsets[k] = Math.round((k - 4.5) * dx);
+    for (let k = 0; k < 9; k++) valOffsets[k] = Math.round((k - 4.0) * dx);
+
+    const vals = new Float32Array(10);
+    for (let x = xStart; x < xEnd; x++) {
+      let peakSum = 0;
+      for (let k = 0; k < 10; k++) {
+        const v = s[x + laneOffsets[k]];
+        vals[k] = v;
+        peakSum += v;
+      }
+      let valSum = 0;
+      for (let k = 0; k < 9; k++) valSum += s[x + valOffsets[k]];
+      vals.sort();
+      const support = 0.5 * vals[2] + 0.5 * vals[4];
+      const centerBias = 1.0 - 0.18 * Math.abs((x - 0.5 * w) / (0.5 * w));
+      const sc = (0.55 * (peakSum / 10) + 0.45 * support - 0.30 * (valSum / 9)) * centerBias;
+      if (sc > bestScore) {
+        bestScore = sc;
+        bestCand = { score: sc, xCenter: x, dx };
+      }
+    }
+  }
+  return bestScore > 1e-4 ? bestCand : null;
+}
+
+function refine10LaneCoopX(xCenter, dx, totalCol) {
+  const w = totalCol.length;
+  const searchR = Math.max(3, Math.round(dx * 0.24));
+  const points = [];
+
+  for (let k = 0; k < 10; k++) {
+    const approx = xCenter + (k - 4.5) * dx;
+    const lo = Math.max(0, Math.round(approx - searchR));
+    const hi = Math.min(w, Math.round(approx + searchR + 1));
+    let pk = lo;
+    let pkVal = 0;
+    for (let x = lo; x < hi; x++) {
+      if (totalCol[x] > pkVal) {
+        pkVal = totalCol[x];
+        pk = x;
+      }
+    }
+    if (pkVal > 1e-4) {
+      let ws = 0;
+      let xs = 0;
+      for (let x = Math.max(lo, pk - 2); x <= Math.min(hi - 1, pk + 2); x++) {
+        ws += totalCol[x];
+        xs += x * totalCol[x];
+      }
+      points.push({ k, x: ws > 1e-6 ? xs / ws : approx, pkVal });
+    } else {
+      points.push({ k, x: approx, pkVal: 0 });
+    }
+  }
+
+  let maxPk = 0;
+  for (const p of points) if (p.pkVal > maxPk) maxPk = p.pkVal;
+  const strong = points.filter((p) => maxPk > 0 && p.pkVal >= 0.20 * maxPk);
+  const fitPts = strong.length >= 4 ? strong : points;
+
+  let { slope, intercept } = linearFit(
+    fitPts.map((p) => p.k),
+    fitPts.map((p) => p.x)
+  );
+  if (slope < dx * 0.965 || slope > dx * 1.035) {
+    slope = dx;
+    if (strong.length > 0) {
+      intercept = strong.reduce((s, p) => s + (p.x - p.k * dx), 0) / strong.length;
+    } else {
+      intercept = xCenter - 4.5 * dx;
+    }
+  }
+  const fitted = [];
+  for (let k = 0; k < 10; k++) fitted.push((intercept + k * slope) / w);
+  return { laneX: fitted, laneWidth: slope / w };
+}
+
+function measureCoopColorStats(laneXNorm, laneWNorm, blueCol, redCol, yellowCol) {
+  const w = blueCol.length;
+  const halfW = Math.max(2, Math.round(laneWNorm * w * 0.30));
+  const profs = { 1: blueCol, 2: redCol, 3: yellowCol };
+  let canonSum = 0;
+  let offSum = 0;
+  const totals = { blue: 0, red: 0, yellow: 0 };
+
+  for (let k = 0; k < laneXNorm.length; k++) {
+    const cx = Math.round(laneXNorm[k] * w);
+    const lo = Math.max(0, cx - halfW);
+    const hi = Math.min(w, cx + halfW + 1);
+    if (hi <= lo) continue;
+    const cnt = hi - lo;
+    const canonCls = LANE_COLOR_CLASS[k % 5];
+    for (const [clsStr, prof] of Object.entries(profs)) {
+      const cls = Number(clsStr);
+      let sum = 0;
+      for (let x = lo; x < hi; x++) sum += prof[x];
+      const val = sum / cnt;
+      if (cls === 1) totals.blue += val;
+      else if (cls === 2) totals.red += val;
+      else totals.yellow += val;
+      if (cls === canonCls) canonSum += val;
+      else offSum += val;
+    }
+  }
+  return { ratio: offSum / Math.max(1e-6, canonSum), totals };
+}
+
+function buildCoopPlayfields(layoutType, allLanes, avgLw, recY, conf) {
+  const specs = [
+    ["p1", "1P", "red"],
+    ["p2", "2P", "blue"],
+  ];
+  if (layoutType === "coop_3") specs.push(["p3", "3P", "yellow"]);
+  const lanesRounded = allLanes.map((x) => Number(x.toFixed(4)));
+  return specs.map(([id, label, colorChannel]) => ({
+    id,
+    label,
+    mode: "double",
+    receptor_y: Number(recY.toFixed(4)),
+    lane_x: lanesRounded,
+    lane_width: Number(avgLw.toFixed(4)),
+    scan_y_top: Number(Math.min(0.9, recY + avgLw * 0.65).toFixed(4)),
+    scan_y_bottom: 0.92,
+    confidence: conf,
+    color_channel: colorChannel,
+  }));
 }
 
 function computeMedianGray(grayThumbnails, width, height) {
@@ -415,15 +563,65 @@ export function detectLayoutFromPacked({
   }
 
   const medianGray = computeMedianGray(grayThumbnails, width, height);
+  const totalColArr = new Float32Array(width);
+  for (let x = 0; x < width; x++) {
+    totalColArr[x] = blueCol[x] + redCol[x] + yellowCol[x];
+  }
   const candidates = match5PanelComb(blueCol, redCol, yellowCol);
+  const coopCand = match10PanelCoopComb(totalColArr);
 
   const singleHints = difficultyHints.filter((h) => h.startsWith("S"));
   const doubleHints = difficultyHints.filter((h) => h.startsWith("D"));
+  const coop2Hint = difficultyHints.includes("COOP2");
+  const coop3Hint = difficultyHints.includes("COOP3");
 
   const playStart = timestamps.length ? timestamps[0] : 0;
   const playEnd = timestamps.length ? timestamps[timestamps.length - 1] : durationSec;
 
+  const totalColSorted = Array.from(totalColArr).sort((a, b) => a - b);
+  const colBg = totalColSorted[width >> 1] + 1e-4;
+  const peakConf = (sc) => {
+    const ratio = sc / Math.max(1e-4, colBg);
+    return Number(Math.max(0.25, Math.min(0.99, ratio / (ratio + 0.55))).toFixed(3));
+  };
+
+  const finishLayout = (lType, pfs) => {
+    const rw = refinePlayWindowByReceptors(grayThumbnails, timestamps, medianGray, width, height, pfs);
+    return {
+      layout_type: lType,
+      width: 1280,
+      height: 720,
+      fps: 50,
+      duration_sec: Number(durationSec.toFixed(3)),
+      play_start_sec: Number(rw.playStart.toFixed(3)),
+      play_end_sec: Number(rw.playEnd.toFixed(3)),
+      playfields: pfs,
+    };
+  };
+
+  const forceCoop = coop3Hint ? "coop_3" : coop2Hint ? "coop_2" : null;
+  if (forceCoop && coopCand) {
+    const refC = refine10LaneCoopX(coopCand.xCenter, coopCand.dx, totalColArr);
+    const recY = detectReceptorY(medianGray, activityMap, width, height, refC.laneX, refC.laneWidth);
+    return finishLayout(
+      forceCoop,
+      buildCoopPlayfields(forceCoop, refC.laneX, refC.laneWidth, recY, peakConf(coopCand.score))
+    );
+  }
+
   if (candidates.length === 0) {
+    if (coopCand) {
+      const refC = refine10LaneCoopX(coopCand.xCenter, coopCand.dx, totalColArr);
+      const { ratio, totals } = measureCoopColorStats(refC.laneX, refC.laneWidth, blueCol, redCol, yellowCol);
+      if (ratio >= 0.30) {
+        const coopType = totals.yellow >= 0.15 * Math.max(totals.red, totals.blue, 1e-6) ? "coop_3" : "coop_2";
+        const recY = detectReceptorY(medianGray, activityMap, width, height, refC.laneX, refC.laneWidth);
+        return finishLayout(
+          coopType,
+          buildCoopPlayfields(coopType, refC.laneX, refC.laneWidth, recY, peakConf(coopCand.score))
+        );
+      }
+    }
     return {
       layout_type: "single_solo",
       width: 1280,
@@ -448,19 +646,10 @@ export function detectLayoutFromPacked({
     };
   }
 
-  const totalCol = Array.from({ length: width }, (_, x) => blueCol[x] + redCol[x] + yellowCol[x]).sort(
-    (a, b) => a - b
-  );
-  const colBg = totalCol[width >> 1] + 1e-4;
-  const peakConf = (sc) => {
-    const ratio = sc / Math.max(1e-4, colBg);
-    return Number(Math.max(0.25, Math.min(0.99, ratio / (ratio + 0.55))).toFixed(3));
-  };
-
   const top1 = candidates[0];
   const hasSecond = candidates.length >= 2 && candidates[1].score >= top1.score * 0.35;
   let layoutType;
-  const playfields = [];
+  let playfields = [];
 
   if (hasSecond) {
     const [gLeft, gRight] = [candidates[0], candidates[1]].sort((a, b) => a.xCenter - b.xCenter);
@@ -476,66 +665,112 @@ export function detectLayoutFromPacked({
     }
 
     if (isDouble) {
-      layoutType = "double";
       const raw10 = [...leftRef.laneX, ...rightRef.laneX];
       const { slope, intercept } = linearFit([0, 1, 2, 3, 4, 5, 6, 7, 8, 9], raw10);
-      const allLanes = Array.from({ length: 10 }, (_, k) => Number((intercept + k * slope).toFixed(4)));
+      let allLanes = Array.from({ length: 10 }, (_, k) => Number((intercept + k * slope).toFixed(4)));
       avgLw = slope;
-      const recY = detectReceptorY(medianGray, activityMap, width, height, allLanes, avgLw);
-      playfields.push({
-        id: "double",
-        label: doubleHints[0] || "DOUBLE",
-        mode: "double",
-        receptor_y: Number(recY.toFixed(4)),
-        lane_x: allLanes,
-        lane_width: Number(avgLw.toFixed(4)),
-        scan_y_top: Number(Math.min(0.9, recY + avgLw * 0.65).toFixed(4)),
-        scan_y_bottom: 0.92,
-        confidence: peakConf(0.5 * (gLeft.score + gRight.score)),
-      });
+      const { ratio, totals } = measureCoopColorStats(allLanes, avgLw, blueCol, redCol, yellowCol);
+      let conf = peakConf(0.5 * (gLeft.score + gRight.score));
+      if (ratio >= 0.30 && !doubleHints.length) {
+        layoutType = totals.yellow >= 0.15 * Math.max(totals.red, totals.blue, 1e-6) ? "coop_3" : "coop_2";
+        if (coopCand) {
+          const refC = refine10LaneCoopX(coopCand.xCenter, coopCand.dx, totalColArr);
+          allLanes = refC.laneX;
+          avgLw = refC.laneWidth;
+          conf = peakConf(coopCand.score);
+        }
+        const recY = detectReceptorY(medianGray, activityMap, width, height, allLanes, avgLw);
+        playfields = buildCoopPlayfields(layoutType, allLanes, avgLw, recY, conf);
+      } else {
+        layoutType = "double";
+        const recY = detectReceptorY(medianGray, activityMap, width, height, allLanes, avgLw);
+        playfields.push({
+          id: "double",
+          label: doubleHints[0] || "DOUBLE",
+          mode: "double",
+          receptor_y: Number(recY.toFixed(4)),
+          lane_x: allLanes,
+          lane_width: Number(avgLw.toFixed(4)),
+          scan_y_top: Number(Math.min(0.9, recY + avgLw * 0.65).toFixed(4)),
+          scan_y_bottom: 0.92,
+          confidence: conf,
+        });
+      }
     } else {
-      layoutType = "dual_single";
-      const recYL = detectReceptorY(medianGray, activityMap, width, height, leftRef.laneX, leftRef.laneWidth);
-      const recYR = detectReceptorY(medianGray, activityMap, width, height, rightRef.laneX, rightRef.laneWidth);
-      const recY = Math.abs(recYL - recYR) < 0.04 ? 0.5 * (recYL + recYR) : recYL;
+      let usedCoopFallback = false;
+      if (
+        !singleHints.length &&
+        !doubleHints.length &&
+        coopCand &&
+        Math.max(leftRef.laneWidth, rightRef.laneWidth) >
+          1.22 * Math.max(1e-6, Math.min(leftRef.laneWidth, rightRef.laneWidth))
+      ) {
+        const refC = refine10LaneCoopX(coopCand.xCenter, coopCand.dx, totalColArr);
+        const { ratio, totals } = measureCoopColorStats(refC.laneX, refC.laneWidth, blueCol, redCol, yellowCol);
+        if (ratio >= 0.35) {
+          layoutType = totals.yellow >= 0.15 * Math.max(totals.red, totals.blue, 1e-6) ? "coop_3" : "coop_2";
+          const recY = detectReceptorY(medianGray, activityMap, width, height, refC.laneX, refC.laneWidth);
+          playfields = buildCoopPlayfields(layoutType, refC.laneX, refC.laneWidth, recY, peakConf(coopCand.score));
+          usedCoopFallback = true;
+        }
+      }
+      if (!usedCoopFallback) {
+        layoutType = "dual_single";
+        const recYL = detectReceptorY(medianGray, activityMap, width, height, leftRef.laneX, leftRef.laneWidth);
+        const recYR = detectReceptorY(medianGray, activityMap, width, height, rightRef.laneX, rightRef.laneWidth);
+        const recY = Math.abs(recYL - recYR) < 0.04 ? 0.5 * (recYL + recYR) : recYL;
+        playfields.push({
+          id: "p1",
+          label: singleHints[0] || "P1",
+          mode: "single",
+          receptor_y: Number((Math.abs(recYL - recYR) < 0.04 ? recY : recYL).toFixed(4)),
+          lane_x: leftRef.laneX.map((x) => Number(x.toFixed(4))),
+          lane_width: Number(leftRef.laneWidth.toFixed(4)),
+          scan_y_top: Number(Math.min(0.9, recY + leftRef.laneWidth * 0.65).toFixed(4)),
+          scan_y_bottom: 0.92,
+          confidence: peakConf(gLeft.score),
+        });
+        playfields.push({
+          id: "p2",
+          label: singleHints[1] || "P2",
+          mode: "single",
+          receptor_y: Number((Math.abs(recYL - recYR) < 0.04 ? recY : recYR).toFixed(4)),
+          lane_x: rightRef.laneX.map((x) => Number(x.toFixed(4))),
+          lane_width: Number(rightRef.laneWidth.toFixed(4)),
+          scan_y_top: Number(Math.min(0.9, recY + rightRef.laneWidth * 0.65).toFixed(4)),
+          scan_y_bottom: 0.92,
+          confidence: peakConf(gRight.score),
+        });
+      }
+    }
+  } else {
+    let usedCoop = false;
+    if (coopCand && !singleHints.length && !doubleHints.length) {
+      const refC = refine10LaneCoopX(coopCand.xCenter, coopCand.dx, totalColArr);
+      const { ratio, totals } = measureCoopColorStats(refC.laneX, refC.laneWidth, blueCol, redCol, yellowCol);
+      if (ratio >= 0.30 && coopCand.score >= top1.score * 0.60) {
+        layoutType = totals.yellow >= 0.15 * Math.max(totals.red, totals.blue, 1e-6) ? "coop_3" : "coop_2";
+        const recY = detectReceptorY(medianGray, activityMap, width, height, refC.laneX, refC.laneWidth);
+        playfields = buildCoopPlayfields(layoutType, refC.laneX, refC.laneWidth, recY, peakConf(coopCand.score));
+        usedCoop = true;
+      }
+    }
+    if (!usedCoop) {
+      layoutType = "single_solo";
+      const ref = refine5LaneX(top1.xCenter, top1.dx, blueCol, redCol, yellowCol);
+      const recY = detectReceptorY(medianGray, activityMap, width, height, ref.laneX, ref.laneWidth);
       playfields.push({
         id: "p1",
         label: singleHints[0] || "P1",
         mode: "single",
-        receptor_y: Number((Math.abs(recYL - recYR) < 0.04 ? recY : recYL).toFixed(4)),
-        lane_x: leftRef.laneX.map((x) => Number(x.toFixed(4))),
-        lane_width: Number(leftRef.laneWidth.toFixed(4)),
-        scan_y_top: Number(Math.min(0.9, recY + leftRef.laneWidth * 0.65).toFixed(4)),
+        receptor_y: Number(recY.toFixed(4)),
+        lane_x: ref.laneX.map((x) => Number(x.toFixed(4))),
+        lane_width: Number(ref.laneWidth.toFixed(4)),
+        scan_y_top: Number(Math.min(0.9, recY + ref.laneWidth * 0.65).toFixed(4)),
         scan_y_bottom: 0.92,
-        confidence: peakConf(gLeft.score),
-      });
-      playfields.push({
-        id: "p2",
-        label: singleHints[1] || "P2",
-        mode: "single",
-        receptor_y: Number((Math.abs(recYL - recYR) < 0.04 ? recY : recYR).toFixed(4)),
-        lane_x: rightRef.laneX.map((x) => Number(x.toFixed(4))),
-        lane_width: Number(rightRef.laneWidth.toFixed(4)),
-        scan_y_top: Number(Math.min(0.9, recY + rightRef.laneWidth * 0.65).toFixed(4)),
-        scan_y_bottom: 0.92,
-        confidence: peakConf(gRight.score),
+        confidence: peakConf(top1.score),
       });
     }
-  } else {
-    layoutType = "single_solo";
-    const ref = refine5LaneX(top1.xCenter, top1.dx, blueCol, redCol, yellowCol);
-    const recY = detectReceptorY(medianGray, activityMap, width, height, ref.laneX, ref.laneWidth);
-    playfields.push({
-      id: "p1",
-      label: singleHints[0] || "P1",
-      mode: "single",
-      receptor_y: Number(recY.toFixed(4)),
-      lane_x: ref.laneX.map((x) => Number(x.toFixed(4))),
-      lane_width: Number(ref.laneWidth.toFixed(4)),
-      scan_y_top: Number(Math.min(0.9, recY + ref.laneWidth * 0.65).toFixed(4)),
-      scan_y_bottom: 0.92,
-      confidence: peakConf(top1.score),
-    });
   }
 
   const refinedWin = refinePlayWindowByReceptors(

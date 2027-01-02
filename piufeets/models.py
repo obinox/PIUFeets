@@ -6,7 +6,8 @@ from pydantic import BaseModel, Field
 
 
 ModeType = Literal["single", "double"]
-LayoutType = Literal["single_solo", "dual_single", "double"]
+ColorChannel = Literal["blue", "red", "yellow"]
+LayoutType = Literal["single_solo", "dual_single", "double", "coop_2", "coop_3"]
 FootSide = Literal["L", "R"]
 FootPart = Literal["full", "toe", "heel", "bracket"]
 NoteKind = Literal["tap", "hold"]
@@ -37,6 +38,7 @@ class PlayfieldLayout(BaseModel):
     scan_y_top: float
     scan_y_bottom: float
     confidence: float = 1.0
+    color_channel: ColorChannel | None = None
 
 
 class LayoutData(BaseModel):

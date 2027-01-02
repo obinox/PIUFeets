@@ -17,6 +17,7 @@ ProgressCallback = Callable[[float, str], None]
 
 _YT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
 _DIFF_RE = re.compile(r"(?<![A-Za-z0-9])([SDsd])(?:[Pp])?(\d{1,2})(?![A-Za-z0-9])")
+_COOP_RE = re.compile(r"(?<![A-Za-z0-9])CO[\s-]?OP\s*[xX×]?\s*([23])(?![A-Za-z0-9])", re.IGNORECASE)
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
 
@@ -47,9 +48,14 @@ def extract_youtube_id(url: str) -> str:
 
 
 def parse_difficulty_hints(title: str) -> list[str]:
-    """Parse Pump It Up difficulty tags such as S16, S19, D22 from a video title."""
+    """Parse Pump It Up difficulty tags such as S16, S19, D22, COOP2, COOP3 from a video title."""
     hints: list[str] = []
-    for match in _DIFF_RE.finditer(title or ""):
+    text = title or ""
+    for match in _COOP_RE.finditer(text):
+        tag = f"COOP{match.group(1)}"
+        if tag not in hints:
+            hints.append(tag)
+    for match in _DIFF_RE.finditer(text):
         prefix = match.group(1).upper()
         level = int(match.group(2))
         if 1 <= level <= 30:

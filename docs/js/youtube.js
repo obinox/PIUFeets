@@ -1,5 +1,6 @@
 const YT_ID_RE = /^[A-Za-z0-9_-]{11}$/;
 const DIFF_RE = /(?<![A-Za-z0-9])([SDsd])(?:[Pp])?(\d{1,2})(?![A-Za-z0-9])/g;
+const COOP_RE = /(?<![A-Za-z0-9])CO[\s-]?OP\s*[xX×]?\s*([23])(?![A-Za-z0-9])/gi;
 
 export function extractYouTubeId(input) {
   const text = (input || "").trim();
@@ -35,6 +36,11 @@ export function parseDifficultyHints(title) {
   const hints = [];
   if (!title) return hints;
   let m;
+  COOP_RE.lastIndex = 0;
+  while ((m = COOP_RE.exec(title)) !== null) {
+    const tag = `COOP${m[1]}`;
+    if (!hints.includes(tag)) hints.push(tag);
+  }
   DIFF_RE.lastIndex = 0;
   while ((m = DIFF_RE.exec(title)) !== null) {
     const prefix = m[1].toUpperCase();

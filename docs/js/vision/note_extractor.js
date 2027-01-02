@@ -29,20 +29,23 @@ function medianFilter1D(arr, k) {
  * Extract raw per-captured-frame lane strips WITHOUT temporal linear interpolation
  * (eliminates ghosting/smearing on fast scrolling arrows at 2x tab-capture frame rates!).
  */
+const COLOR_CHANNEL_CLASS = { blue: 1, red: 2, yellow: 3 };
+
 function extractRawPlayfieldStrips(packedFrames, width, height, pf) {
   const nRaw = packedFrames.length;
   const nLanes = pf.lane_x.length;
   const y0 = Math.max(0, Math.round(pf.receptor_y * height));
   const y1 = Math.min(height, Math.max(y0 + 16, Math.round(pf.scan_y_bottom * height)));
   const stripH = y1 - y0;
-  const halfW = Math.max(1, Math.round(pf.lane_width * width * 0.32));
+  const fixedCls = pf.color_channel ? COLOR_CHANNEL_CLASS[pf.color_channel] || 0 : 0;
+  const halfW = Math.max(1, Math.round(pf.lane_width * width * (fixedCls ? 0.40 : 0.32)));
 
   const laneRanges = pf.lane_x.map((lx, k) => {
     const cx = Math.round(lx * width);
     return {
       x0: Math.max(0, cx - halfW),
       x1: Math.min(width - 1, cx + halfW),
-      cls: laneColorClass(k),
+      cls: fixedCls || laneColorClass(k),
     };
   });
 
@@ -887,7 +890,15 @@ function extractReceptorFlashEval(packedFrames, timestamps, width, height, pf, t
   return out;
 }
 
-export function calibrateWithReceptorFlash(notes, recFlash, nEval, nLanes, t0, evalFps = EVAL_FPS) {
+export function calibrateWithReceptorFlash(
+  notes,
+  recFlash,
+  nEval,
+  nLanes,
+  t0,
+  evalFps = EVAL_FPS,
+  colorChannel = null
+) {
   if (!notes || notes.length === 0 || !recFlash || nEval < 15 || nLanes <= 0) {
     return notes;
   }
@@ -920,6 +931,9 @@ export function calibrateWithReceptorFlash(notes, recFlash, nEval, nLanes, t0, e
   }
 
   const groupName = (lane) => {
+    if (colorChannel === "blue" || colorChannel === "red" || colorChannel === "yellow") {
+      return colorChannel;
+    }
     const m = lane % 5;
     if (m === 0 || m === 4) return "blue";
     if (m === 2) return "yellow";
@@ -1034,20 +1048,49 @@ export function extractChartsFromPacked({
 }) {
   const charts = {};
   const totalPfs = Math.max(1, layout.playfields.length);
+  const isCoop =
+    layout.layout_type === "coop_2" ||
+    layout.layout_type === "coop_3" ||
+    (layout.playfields.length >= 2 && layout.playfields.every((pf) => pf.color_channel));
+
+  // Pre-extract raw strips for CO-OP so all players share one scroll velocity estimate
+  const stripMap = {};
+  let sharedVel = null;
+  if (isCoop && layout.playfields.length > 0) {
+    for (const pf of layout.playfields) {
+      stripMap[pf.id] = extractRawPlayfieldStrips(packedFrames, width, height, pf);
+    }
+    const first = stripMap[layout.playfields[0].id];
+    const combinedStrips = first.strips.map((laneArr) => new Float32Array(laneArr));
+    for (let i = 1; i < layout.playfields.length; i++) {
+      const cur = stripMap[layout.playfields[i].id];
+      for (let lane = 0; lane < combinedStrips.length; lane++) {
+        const dst = combinedStrips[lane];
+        const src = cur.strips[lane];
+        if (!src || src.length !== dst.length) continue;
+        for (let idx = 0; idx < dst.length; idx++) {
+          if (src[idx] > dst[idx]) dst[idx] = src[idx];
+        }
+      }
+    }
+    sharedVel = estimateScrollVelocityDirect(
+      combinedStrips,
+      timestamps,
+      first.nRaw,
+      first.stripH,
+      layout.playfields[0]
+    );
+  }
 
   for (let i = 0; i < layout.playfields.length; i++) {
     const pf = layout.playfields[i];
     if (onProgress) {
       onProgress(i / totalPfs, `${pf.label} 시공간 궤적 및 롱노트 분석 중...`);
     }
-    const { strips, nRaw, stripH } = extractRawPlayfieldStrips(packedFrames, width, height, pf);
-    const { vPerEval, t0, nEval, segments } = estimateScrollVelocityDirect(
-      strips,
-      timestamps,
-      nRaw,
-      stripH,
-      pf
-    );
+    const { strips, nRaw, stripH } =
+      stripMap[pf.id] || extractRawPlayfieldStrips(packedFrames, width, height, pf);
+    const { vPerEval, t0, nEval, segments } =
+      sharedVel || estimateScrollVelocityDirect(strips, timestamps, nRaw, stripH, pf);
 
     const allNotes = [];
     for (let lane = 0; lane < strips.length; lane++) {
@@ -1060,7 +1103,15 @@ export function extractChartsFromPacked({
     const maxNoteT = (layout.play_end_sec || Infinity) + 0.15;
     const inWindow = allNotes.filter((n) => n.time_sec >= minNoteT && n.time_sec <= maxNoteT);
     const recFlash = extractReceptorFlashEval(packedFrames, timestamps, width, height, pf, t0, nEval);
-    const calibrated = calibrateWithReceptorFlash(inWindow, recFlash, nEval, strips.length, t0, EVAL_FPS);
+    const calibrated = calibrateWithReceptorFlash(
+      inWindow,
+      recFlash,
+      nEval,
+      strips.length,
+      t0,
+      EVAL_FPS,
+      pf.color_channel || null
+    );
     const quantized = quantizeNotes96th(calibrated, vPerEval, t0);
     const aligned = alignChordsAndNumber(quantized);
 

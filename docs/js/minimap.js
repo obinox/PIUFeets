@@ -18,6 +18,14 @@ const FOOT_STYLE = {
   R: { fill: "rgba(56, 189, 248, 0.24)", stroke: "#38bdf8", text: "#e0f2fe" },
 };
 
+const PLAYER_STYLE = {
+  red: { fill: "rgba(244, 63, 94, 0.24)", stroke: "#f43f5e", text: "#ffe4e6", panelTint: "rgba(244, 63, 94, 0.26)" },
+  blue: { fill: "rgba(56, 189, 248, 0.24)", stroke: "#38bdf8", text: "#e0f2fe", panelTint: "rgba(56, 189, 248, 0.26)" },
+  yellow: { fill: "rgba(250, 204, 21, 0.24)", stroke: "#facc15", text: "#fef9c3", panelTint: "rgba(250, 204, 21, 0.24)" },
+};
+
+const COOP_FALLBACK_CHANNELS = ["red", "blue", "yellow"];
+
 function clamp01(v) {
   return v < 0 ? 0 : v > 1 ? 1 : v;
 }
@@ -401,8 +409,9 @@ export class MinimapRenderer {
   }
 
   /**
-   * Render 1 playfield (Single or Double) or 2 playfields side-by-side (Dual Single "양쪽" mode).
-   * entries: [{ label, mode, footing }]
+   * Render 1 playfield (Single or Double), 2 playfields side-by-side (Dual Single "양쪽"),
+   * or 2-3 CO-OP players sharing one 10-panel Double pad (each player's CoM & feet share color).
+   * entries: [{ label, mode, footing, colorChannel? }]
    */
   renderPlayfields(entries, tNow, options = {}) {
     this.resize();
@@ -420,7 +429,13 @@ export class MinimapRenderer {
 
     if (entries.length === 1) {
       const e = entries[0];
-      this._renderSingleSlot(ctx, { x: 0, y: 0, w: cw, h: ch }, e.label, e.mode, e.footing, tNow, false, showTrail, showCom);
+      const styleOverride = e.colorChannel ? PLAYER_STYLE[e.colorChannel] || null : null;
+      this._renderSingleSlot(ctx, { x: 0, y: 0, w: cw, h: ch }, e.label, e.mode, e.footing, tNow, false, showTrail, showCom, styleOverride);
+      return;
+    }
+
+    if (entries.every((e) => e.mode === "double")) {
+      this._renderCoopSlot(ctx, { x: 0, y: 0, w: cw, h: ch }, entries, tNow, showTrail, showCom);
       return;
     }
 
@@ -436,7 +451,138 @@ export class MinimapRenderer {
     this._renderSingleSlot(ctx, { x: halfW, y: 0, w: cw - halfW, h: ch }, entries[1].label, entries[1].mode, entries[1].footing, tNow, true, showTrail, showCom);
   }
 
-  _renderSingleSlot(ctx, box, label, mode, footing, tNow, compact, showTrail, showCom) {
+  _renderCoopSlot(ctx, box, entries, tNow, showTrail, showCom) {
+    const cols = 6;
+    const rows = 3;
+    const topPad = 30;
+    const pad = 10;
+    const availW = box.w - pad * 2;
+    const availH = box.h - topPad - pad;
+    const cell = Math.floor(Math.min(availW / cols, availH / rows));
+    const gridW = cell * cols;
+    const gridH = cell * rows;
+    const ox = Math.floor(box.x + (box.w - gridW) * 0.5);
+    const oy = Math.floor(box.y + topPad + (availH - gridH) * 0.5);
+
+    const gridToPx = (gx, gy) => ({
+      x: ox + (gx + 0.5) * cell,
+      y: oy + (2 - gy + 0.5) * cell,
+    });
+    const panelCenter = (p) => {
+      const g = PANEL_GRID[p];
+      return gridToPx(g.x, g.y);
+    };
+
+    const playerSamples = entries.map((e, idx) => {
+      const channel = e.colorChannel || COOP_FALLBACK_CHANNELS[idx % COOP_FALLBACK_CHANNELS.length];
+      const pStyle = PLAYER_STYLE[channel] || PLAYER_STYLE.red;
+      const sample =
+        e.footing && e.footing.steps
+          ? sampleContinuousPose(e.footing.steps, tNow, panelCenter, gridToPx, cell)
+          : null;
+      return { entry: e, channel, style: pStyle, sample };
+    });
+
+    // Stage frame
+    ctx.strokeStyle = "#2b2b30";
+    ctx.lineWidth = 1;
+    ctx.strokeRect(ox - 2, oy - 2, gridW + 4, gridH + 4);
+    ctx.beginPath();
+    ctx.moveTo(ox + cell * 3, oy - 2);
+    ctx.lineTo(ox + cell * 3, oy + gridH + 2);
+    ctx.stroke();
+
+    // Draw shared 10 panels; highlight with pressing player's color
+    for (let p = 0; p < 10; p++) {
+      const g = PANEL_GRID[p];
+      const px = ox + g.x * cell;
+      const py = oy + (2 - g.y) * cell;
+      const pressers = playerSamples.filter((ps) => ps.sample && ps.sample.pressedNow.has(p));
+
+      ctx.fillStyle = pressers.length ? pressers[pressers.length - 1].style.panelTint : "#161619";
+      ctx.fillRect(px + 2, py + 2, cell - 4, cell - 4);
+      ctx.strokeStyle = pressers.length ? pressers[pressers.length - 1].style.stroke : "#2e2e35";
+      ctx.lineWidth = pressers.length ? 1.6 : 1;
+      ctx.strokeRect(px + 2, py + 2, cell - 4, cell - 4);
+
+      if (pressers.length >= 2) {
+        ctx.strokeStyle = pressers[0].style.stroke;
+        ctx.lineWidth = 1.2;
+        ctx.strokeRect(px + 4.5, py + 4.5, cell - 9, cell - 9);
+      }
+
+      ctx.fillStyle = pressers.length ? "#e6e6e8" : "#4a4a54";
+      ctx.font = `600 ${Math.max(9, Math.round(cell * 0.27))}px "JetBrains Mono", monospace`;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(g.sym, px + cell * 0.5, py + cell * 0.5);
+    }
+
+    // Compact multi-player legend & facing angles along top header
+    const segW = box.w / Math.max(1, playerSamples.length);
+    const cyHead = box.y + 15;
+    for (let i = 0; i < playerSamples.length; i++) {
+      const { entry, style, sample } = playerSamples[i];
+      const sx = box.x + segW * i + segW * 0.5;
+      const facingDeg = sample ? sample.facingDeg : 0;
+      const yawDeg = sample ? sample.yawDeg : 0;
+      const rad = (yawDeg * Math.PI) / 180;
+      const r = 6.5;
+      const circleX = sx - 24;
+      ctx.save();
+      ctx.strokeStyle = style.stroke;
+      ctx.lineWidth = 1.3;
+      ctx.beginPath();
+      ctx.arc(circleX, cyHead, r, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(circleX, cyHead);
+      ctx.lineTo(circleX + Math.sin(rad) * r, cyHead - Math.cos(rad) * r);
+      ctx.stroke();
+
+      ctx.fillStyle = style.text;
+      ctx.font = '600 10px "JetBrains Mono", monospace';
+      ctx.textAlign = "left";
+      ctx.textBaseline = "middle";
+      const lbl = `${entry.label || `${i + 1}P`} ${facingDeg >= 0 ? "+" : ""}${facingDeg}°`;
+      ctx.fillText(lbl, circleX + r + 5, cyHead + 0.5);
+      ctx.restore();
+    }
+
+    // Trails first so feet/CoM stay legible on top
+    for (const { style, sample } of playerSamples) {
+      if (!sample) continue;
+      if (showTrail) {
+        this._drawMinMovementTrail(ctx, sample.L, style.stroke);
+        this._drawMinMovementTrail(ctx, sample.R, style.stroke);
+      }
+      this._drawTravelTrail(ctx, sample.L, style.stroke);
+      this._drawTravelTrail(ctx, sample.R, style.stroke);
+    }
+
+    // Player feet & CoM + facing arrow all sharing that player's color
+    for (const { style, sample } of playerSamples) {
+      if (!sample) continue;
+      this._drawContinuousFoot(ctx, "L", sample.L, sample.L.footYawDeg, cell, style);
+      this._drawContinuousFoot(ctx, "R", sample.R, sample.R.footYawDeg, cell, style);
+      if (showCom) {
+        this._drawCenterOfMass(
+          ctx,
+          sample.com,
+          sample.L.pose,
+          sample.R.pose,
+          sample.yawDeg,
+          sample.facingDeg,
+          sample.tags,
+          cell,
+          true,
+          style.stroke
+        );
+      }
+    }
+  }
+
+  _renderSingleSlot(ctx, box, label, mode, footing, tNow, compact, showTrail, showCom, styleOverride = null) {
     const isDouble = mode === "double";
     const cols = isDouble ? 6 : 3;
     const rows = 3;
@@ -500,30 +646,44 @@ export class MinimapRenderer {
       return;
     }
 
+    const stL = styleOverride || FOOT_STYLE.L;
+    const stR = styleOverride || FOOT_STYLE.R;
+
     // Next-step ghost markers (only for the foot that is about to change panel)
     if (sample.nextStep) {
       if (!samePanels(sample.displayStep.left_panels, sample.nextStep.left_panels)) {
-        this._drawGhostFoot(ctx, sample.nextStep.left_panels, panelCenter, cell, FOOT_STYLE.L.stroke, "L");
+        this._drawGhostFoot(ctx, sample.nextStep.left_panels, panelCenter, cell, stL.stroke, "L");
       }
       if (!samePanels(sample.displayStep.right_panels, sample.nextStep.right_panels)) {
-        this._drawGhostFoot(ctx, sample.nextStep.right_panels, panelCenter, cell, FOOT_STYLE.R.stroke, "R");
+        this._drawGhostFoot(ctx, sample.nextStep.right_panels, panelCenter, cell, stR.stroke, "R");
       }
     }
 
     // Draw trajectory trails when '궤적' toggle is enabled + active glide trails
     if (showTrail) {
-      this._drawMinMovementTrail(ctx, sample.L, FOOT_STYLE.L.stroke);
-      this._drawMinMovementTrail(ctx, sample.R, FOOT_STYLE.R.stroke);
+      this._drawMinMovementTrail(ctx, sample.L, stL.stroke);
+      this._drawMinMovementTrail(ctx, sample.R, stR.stroke);
     }
-    this._drawTravelTrail(ctx, sample.L, FOOT_STYLE.L.stroke);
-    this._drawTravelTrail(ctx, sample.R, FOOT_STYLE.R.stroke);
+    this._drawTravelTrail(ctx, sample.L, stL.stroke);
+    this._drawTravelTrail(ctx, sample.R, stR.stroke);
 
     // Draw compass + independently rotated feet + Center of Mass & facing arrow
     this._drawTorsoCompass(ctx, box, label, sample.yawDeg, sample.facingDeg, sample.tags, compact);
-    this._drawContinuousFoot(ctx, "L", sample.L, sample.L.footYawDeg, cell);
-    this._drawContinuousFoot(ctx, "R", sample.R, sample.R.footYawDeg, cell);
+    this._drawContinuousFoot(ctx, "L", sample.L, sample.L.footYawDeg, cell, styleOverride);
+    this._drawContinuousFoot(ctx, "R", sample.R, sample.R.footYawDeg, cell, styleOverride);
     if (showCom) {
-      this._drawCenterOfMass(ctx, sample.com, sample.L.pose, sample.R.pose, sample.yawDeg, sample.facingDeg, sample.tags, cell, compact);
+      this._drawCenterOfMass(
+        ctx,
+        sample.com,
+        sample.L.pose,
+        sample.R.pose,
+        sample.yawDeg,
+        sample.facingDeg,
+        sample.tags,
+        cell,
+        compact,
+        styleOverride ? styleOverride.stroke : null
+      );
     }
   }
 
@@ -626,19 +786,22 @@ export class MinimapRenderer {
     ctx.restore();
   }
 
-  _drawCenterOfMass(ctx, com, lPose, rPose, yawDeg, facingDeg, tags, cell, compact) {
+  _drawCenterOfMass(ctx, com, lPose, rPose, yawDeg, facingDeg, tags, cell, compact, accentOverride = null) {
     if (!com) return;
-    const accent = tags.includes("SPIN_360")
-      ? "#2dd4bf"
-      : Math.abs(facingDeg) >= 135
-        ? "#c054ff"
-        : "#e6e6e8";
+    const accent =
+      accentOverride ||
+      (tags.includes("SPIN_360")
+        ? "#2dd4bf"
+        : Math.abs(facingDeg) >= 135
+          ? "#c054ff"
+          : "#e6e6e8");
 
     ctx.save();
 
     // Subtle hip-line connector between left & right foot anchors
     if (lPose && rPose) {
-      ctx.strokeStyle = "rgba(230, 230, 232, 0.18)";
+      ctx.strokeStyle = accentOverride || "rgba(230, 230, 232, 0.18)";
+      if (accentOverride) ctx.globalAlpha = 0.28;
       ctx.lineWidth = 1.2;
       ctx.setLineDash([2, 3]);
       ctx.beginPath();
@@ -646,6 +809,7 @@ export class MinimapRenderer {
       ctx.lineTo(rPose.cx, rPose.cy);
       ctx.stroke();
       ctx.setLineDash([]);
+      ctx.globalAlpha = 1.0;
     }
 
     // Torso facing direction arrow originating at Center of Mass
@@ -719,10 +883,10 @@ export class MinimapRenderer {
     ctx.restore();
   }
 
-  _drawContinuousFoot(ctx, side, footSample, yawDeg, cell) {
+  _drawContinuousFoot(ctx, side, footSample, yawDeg, cell, styleOverride = null) {
     if (!footSample || !footSample.pose) return;
     const { pose, moveU, landingPulse } = footSample;
-    const st = FOOT_STYLE[side];
+    const st = styleOverride || FOOT_STYLE[side];
 
     // Lift scale while stepping between panels (0 -> peak 1.15 -> 1.0 on landing)
     const liftScale = moveU > 0 ? 1.0 + 0.16 * Math.sin(Math.PI * moveU) : 1.0;

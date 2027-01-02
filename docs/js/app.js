@@ -332,6 +332,8 @@ function buildPlayfieldSwitcher() {
   }));
   if (state.layout.layout_type === "dual_single") {
     options.push({ key: "both", label: "양쪽" });
+  } else if (state.layout.layout_type === "coop_2" || state.layout.layout_type === "coop_3") {
+    options.push({ key: "both", label: "전체" });
   }
 
   for (const opt of options) {
@@ -397,7 +399,8 @@ function applyAnalysisResult({ layout, charts, footings }) {
 
   const firstPf = layout.playfields[0];
   state.inspectorPfId = firstPf ? firstPf.id : "p1";
-  state.activeView = state.inspectorPfId;
+  const isCoop = layout.layout_type === "coop_2" || layout.layout_type === "coop_3";
+  state.activeView = isCoop ? "both" : state.inspectorPfId;
   state.lastStepIdx = -999;
 
   buildPlayfieldSwitcher();
@@ -960,6 +963,30 @@ function buildDefaultLayoutForType(type) {
       ],
     };
   }
+  if (type === "coop_2" || type === "coop_3") {
+    const laneX = mkLanes(0.5, 0.062, 10);
+    const specs = [
+      ["p1", "1P", "red"],
+      ["p2", "2P", "blue"],
+    ];
+    if (type === "coop_3") specs.push(["p3", "3P", "yellow"]);
+    return {
+      ...base,
+      layout_type: type,
+      playfields: specs.map(([id, label, color_channel]) => ({
+        id,
+        label,
+        mode: "double",
+        receptor_y: 0.135,
+        lane_x: [...laneX],
+        lane_width: 0.062,
+        scan_y_top: 0.175,
+        scan_y_bottom: 0.92,
+        confidence: 1.0,
+        color_channel,
+      })),
+    };
+  }
   return {
     ...base,
     layout_type: "double",
@@ -1150,17 +1177,29 @@ els.overlayCanvas.addEventListener("pointermove", (e) => {
   const yNorm = Math.max(0.04, Math.min(0.45, py / Math.max(1, bounds.height)));
   const n = pf.lane_x.length;
 
+  const isCoop =
+    state.calDraftLayout.layout_type === "coop_2" ||
+    state.calDraftLayout.layout_type === "coop_3";
+  const targets = isCoop ? state.calDraftLayout.playfields : [pf];
+
   if (state.calDrag.kind === "receptor_y") {
-    pf.receptor_y = Number(yNorm.toFixed(4));
-    pf.scan_y_top = Number(Math.min(0.88, yNorm + pf.lane_width * 0.45).toFixed(4));
+    const recY = Number(yNorm.toFixed(4));
+    for (const tpf of targets) {
+      tpf.receptor_y = recY;
+      tpf.scan_y_top = Number(Math.min(0.88, yNorm + tpf.lane_width * 0.45).toFixed(4));
+    }
   } else {
     let leftEdge = pf.lane_x[0] - pf.lane_width * 0.5;
     let rightEdge = pf.lane_x[n - 1] + pf.lane_width * 0.5;
     if (state.calDrag.kind === "left") leftEdge = Math.min(rightEdge - 0.12, xNorm);
     if (state.calDrag.kind === "right") rightEdge = Math.max(leftEdge + 0.12, xNorm);
     const lw = (rightEdge - leftEdge) / n;
-    pf.lane_width = Number(lw.toFixed(4));
-    pf.lane_x = Array.from({ length: n }, (_, i) => Number((leftEdge + (i + 0.5) * lw).toFixed(4)));
+    const lwR = Number(lw.toFixed(4));
+    const lanesR = Array.from({ length: n }, (_, i) => Number((leftEdge + (i + 0.5) * lw).toFixed(4)));
+    for (const tpf of targets) {
+      tpf.lane_width = lwR;
+      tpf.lane_x = [...lanesR];
+    }
   }
 });
 
@@ -1229,13 +1268,14 @@ function updateStepTagsUI(entries, tNow) {
     if (state.lastTagKey !== "EMPTY") {
       state.lastTagKey = "EMPTY";
       els.facingReadout.textContent = "0° · 정면";
-      els.stepTags.classList.remove("split");
+      els.stepTags.classList.remove("split", "split-3");
       els.stepTags.innerHTML = "";
     }
     return;
   }
 
   const isSplit = entries.length >= 2;
+  const isSplit3 = entries.length >= 3;
   const resolved = entries.map((entry) => {
     const stepIdx = entry.steps ? findActiveStepIndex(entry.steps, tNow) : -1;
     const step = entry.steps && stepIdx >= 0 ? entry.steps[stepIdx] : null;
@@ -1277,7 +1317,8 @@ function updateStepTagsUI(entries, tNow) {
   if (key === state.lastTagKey) return;
   state.lastTagKey = key;
 
-  els.stepTags.classList.toggle("split", isSplit);
+  els.stepTags.classList.toggle("split", isSplit && !isSplit3);
+  els.stepTags.classList.toggle("split-3", isSplit3);
   els.stepTags.innerHTML = "";
 
   if (isSplit) {
@@ -1317,6 +1358,7 @@ function tick() {
       label: pf.label || pf.id.toUpperCase(),
       mode: pf.mode,
       footing: state.footings[pf.id],
+      colorChannel: pf.color_channel || null,
     }));
     minimap.renderPlayfields(minimapEntries, tNow, { showTrail: state.showTrail, showCom: state.showCom });
 

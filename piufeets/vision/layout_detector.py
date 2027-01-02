@@ -6,8 +6,8 @@ from typing import Callable
 import cv2
 import numpy as np
 
-from piufeets.models import LayoutData, LayoutType, PlayfieldLayout
-from piufeets.vision.color_masks import compute_hsv_color_maps
+from piufeets.models import ColorChannel, LayoutData, LayoutType, PlayfieldLayout
+from piufeets.vision.color_masks import compute_hsv_color_maps, lane_color_name
 
 ProgressCallback = Callable[[float, str], None]
 
@@ -188,6 +188,156 @@ def _refine_5lane_x(
     return fitted, float(slope) / w
 
 
+def _match_10panel_coop_comb(total_col: np.ndarray) -> tuple[float, float, float] | None:
+    """
+    Search for a color-agnostic 10-panel PIU CO-OP comb across the total color activity profile.
+    Returns (score, x_center_px, stride_px) or None if no valid candidate fits.
+    """
+    w = len(total_col)
+    min_dx = max(6, int(round(w * 0.042)))
+    max_dx = int(round(w * 0.092))
+
+    kernel_w = max(5, int(round(w * 0.022)))
+    if kernel_w % 2 == 0:
+        kernel_w += 1
+    kernel = np.ones(kernel_w, dtype=np.float32) / kernel_w
+    s = np.convolve(total_col, kernel, mode="same")
+
+    best_score = 0.0
+    best_cand: tuple[float, float, float] | None = None
+
+    for dx in range(min_dx, max_dx + 1, 1):
+        half_span = int(np.ceil(4.5 * dx))
+        xs = np.arange(half_span + 3, w - half_span - 3)
+        if len(xs) == 0:
+            continue
+        lane_offsets = np.rint((np.arange(10, dtype=np.float32) - 4.5) * dx).astype(np.int32)
+        val_offsets = np.rint((np.arange(9, dtype=np.float32) - 4.0) * dx).astype(np.int32)
+        lanes = np.stack([s[xs + off] for off in lane_offsets], axis=0)  # (10, N)
+        valleys = np.stack([s[xs + off] for off in val_offsets], axis=0)  # (9, N)
+        peak_mean = lanes.mean(axis=0)
+        valley_mean = valleys.mean(axis=0)
+        sorted_lanes = np.sort(lanes, axis=0)
+        support = 0.5 * sorted_lanes[2] + 0.5 * sorted_lanes[4]
+        # Prefer centered 10-panel layouts gently to avoid latching onto edge HUD chrome
+        center_bias = 1.0 - 0.18 * np.abs((xs - 0.5 * w) / (0.5 * w))
+        score = (0.55 * peak_mean + 0.45 * support - 0.30 * valley_mean) * center_bias
+        idx = int(np.argmax(score))
+        sc = float(score[idx])
+        if sc > best_score:
+            best_score = sc
+            best_cand = (sc, float(xs[idx]), float(dx))
+
+    if best_cand is None or best_score <= 1e-4:
+        return None
+    return best_cand
+
+
+def _refine_10lane_coop_x(
+    x_center: float,
+    dx: float,
+    total_col: np.ndarray,
+) -> tuple[list[float], float]:
+    """Refine 10 evenly spaced lane centers from total color activity (color-agnostic)."""
+    w = len(total_col)
+    search_r = max(3, int(round(dx * 0.24)))
+    points: list[tuple[int, float, float]] = []
+    for k in range(10):
+        approx = x_center + (k - 4.5) * dx
+        lo = max(0, int(round(approx - search_r)))
+        hi = min(w, int(round(approx + search_r + 1)))
+        seg = total_col[lo:hi]
+        if len(seg) > 0 and float(seg.max()) > 1e-4:
+            pk = int(np.argmax(seg))
+            pk_val = float(seg[pk])
+            sub_lo = max(0, pk - 3)
+            sub_hi = min(len(seg), pk + 4)
+            sub = seg[sub_lo:sub_hi]
+            coords = np.arange(lo + sub_lo, lo + sub_hi, dtype=np.float32)
+            rx = float(np.sum(coords * sub) / max(1e-6, float(np.sum(sub))))
+            points.append((k, rx, pk_val))
+        else:
+            points.append((k, approx, 0.0))
+
+    max_pk = max((p[2] for p in points), default=0.0)
+    strong = [p for p in points if max_pk > 0.0 and p[2] >= 0.20 * max_pk]
+    fit_pts = strong if len(strong) >= 4 else points
+
+    ks = np.array([p[0] for p in fit_pts], dtype=np.float32)
+    xs = np.array([p[1] for p in fit_pts], dtype=np.float32)
+    slope, intercept = np.polyfit(ks, xs, 1)
+    if slope < dx * 0.965 or slope > dx * 1.035:
+        slope = dx
+        if strong:
+            intercept = float(np.mean([p[1] - p[0] * dx for p in strong]))
+        else:
+            intercept = x_center - 4.5 * dx
+    fitted = [float(intercept + k * slope) / w for k in range(10)]
+    return fitted, float(slope) / w
+
+
+def _measure_coop_color_stats(
+    lane_x_norm: list[float],
+    lane_w_norm: float,
+    blue_col: np.ndarray,
+    red_col: np.ndarray,
+    yellow_col: np.ndarray,
+) -> tuple[float, dict[str, float]]:
+    """Return (non_canonical_to_canonical_ratio, per_color_totals) across 10 lanes."""
+    w = len(blue_col)
+    half_w = max(2, int(round(lane_w_norm * w * 0.30)))
+    cols = {"blue": blue_col, "red": red_col, "yellow": yellow_col}
+    canon_sum = 0.0
+    off_sum = 0.0
+    totals = {"blue": 0.0, "red": 0.0, "yellow": 0.0}
+    for k, lx in enumerate(lane_x_norm):
+        cx = int(round(lx * w))
+        lo = max(0, cx - half_w)
+        hi = min(w, cx + half_w + 1)
+        if hi <= lo:
+            continue
+        canon = lane_color_name(k)
+        for cname, prof in cols.items():
+            val = float(prof[lo:hi].mean())
+            totals[cname] += val
+            if cname == canon:
+                canon_sum += val
+            else:
+                off_sum += val
+    ratio = off_sum / max(1e-6, canon_sum)
+    return ratio, totals
+
+
+def _build_coop_playfields(
+    layout_type: LayoutType,
+    all_lanes: list[float],
+    avg_lw: float,
+    rec_y: float,
+    conf: float,
+) -> list[PlayfieldLayout]:
+    specs: list[tuple[str, str, ColorChannel]] = [
+        ("p1", "1P", "red"),
+        ("p2", "2P", "blue"),
+    ]
+    if layout_type == "coop_3":
+        specs.append(("p3", "3P", "yellow"))
+    return [
+        PlayfieldLayout(
+            id=pid,
+            label=label,
+            mode="double",
+            receptor_y=round(rec_y, 4),
+            lane_x=[round(x, 4) for x in all_lanes],
+            lane_width=round(avg_lw, 4),
+            scan_y_top=round(min(0.90, rec_y + avg_lw * 0.65), 4),
+            scan_y_bottom=0.92,
+            confidence=conf,
+            color_channel=channel,
+        )
+        for pid, label, channel in specs
+    ]
+
+
 def _detect_receptor_y(
     median_bgr: np.ndarray,
     activity_map: np.ndarray,
@@ -311,7 +461,7 @@ def detect_layout(
 ) -> LayoutData:
     """
     Pass 1: Detect play window, static receptors, lane X coordinates, and layout type
-    (`single_solo`, `dual_single`, or `double`).
+    (`single_solo`, `dual_single`, `double`, `coop_2`, or `coop_3`).
     """
     hints = difficulty_hints or []
     frames, times, orig_w, orig_h, fps, duration = _sample_gameplay_frames(
@@ -355,17 +505,79 @@ def detect_layout(
     blue_col = blue_acc[y_band_lo:y_band_hi, :].mean(axis=0)
     red_col = red_acc[y_band_lo:y_band_hi, :].mean(axis=0)
     yellow_col = yellow_acc[y_band_lo:y_band_hi, :].mean(axis=0)
+    total_col = blue_col + red_col + yellow_col
 
     candidates = _match_5panel_comb(blue_col, red_col, yellow_col)
+    coop_cand = _match_10panel_coop_comb(total_col)
 
     if progress_cb:
-        progress_cb(0.85, "싱글 / 듀얼 싱글 / 더블 모드 판별 중...")
+        progress_cb(0.85, "싱글 / 듀얼 싱글 / 더블 / CO-OP 모드 판별 중...")
 
     single_hints = [h for h in hints if h.startswith("S")]
     double_hints = [h for h in hints if h.startswith("D")]
+    coop2_hint = "COOP2" in hints
+    coop3_hint = "COOP3" in hints
 
-    # Decide between single_solo, dual_single, and double
+    # Contrast-based confidence: works equally well for sparse S7 and dense S19/D21 charts
+    col_bg = float(np.median(total_col)) + 1e-4
+
+    def _peak_conf(score: float) -> float:
+        ratio = score / max(1e-4, col_bg)
+        return round(float(np.clip(ratio / (ratio + 1.2), 0.25, 0.99)), 3)
+
+    # Check CO-OP first when title hints CO-OP or when 10-panel total color strongly violates canonical colors
+    force_coop: LayoutType | None = "coop_3" if coop3_hint else ("coop_2" if coop2_hint else None)
+    if force_coop is not None and coop_cand is not None:
+        all_lanes, avg_lw = _refine_10lane_coop_x(coop_cand[1], coop_cand[2], total_col)
+        rec_y = _detect_receptor_y(median_bgr, activity_map, all_lanes, avg_lw)
+        conf = _peak_conf(coop_cand[0])
+        playfields = _build_coop_playfields(force_coop, all_lanes, avg_lw, rec_y, conf)
+        play_start_sec, play_end_sec = _refine_play_window_by_receptors(
+            frames, times, median_bgr, playfields
+        )
+        if progress_cb:
+            progress_cb(1.0, f"레이아웃 탐지 완료 ({force_coop})")
+        return LayoutData(
+            layout_type=force_coop,
+            width=orig_w,
+            height=orig_h,
+            fps=round(fps, 3),
+            duration_sec=round(duration, 3),
+            play_start_sec=round(play_start_sec, 3),
+            play_end_sec=round(play_end_sec, 3),
+            playfields=playfields,
+        )
+
+    # Decide between single_solo, dual_single, double, and hintless coop_2/coop_3
     if not candidates:
+        if coop_cand is not None:
+            all_lanes, avg_lw = _refine_10lane_coop_x(coop_cand[1], coop_cand[2], total_col)
+            cross_ratio, totals = _measure_coop_color_stats(
+                all_lanes, avg_lw, blue_col, red_col, yellow_col
+            )
+            if cross_ratio >= 0.30:
+                coop_type: LayoutType = (
+                    "coop_3"
+                    if totals["yellow"] >= 0.15 * max(totals["red"], totals["blue"], 1e-6)
+                    else "coop_2"
+                )
+                rec_y = _detect_receptor_y(median_bgr, activity_map, all_lanes, avg_lw)
+                playfields = _build_coop_playfields(
+                    coop_type, all_lanes, avg_lw, rec_y, _peak_conf(coop_cand[0])
+                )
+                play_start_sec, play_end_sec = _refine_play_window_by_receptors(
+                    frames, times, median_bgr, playfields
+                )
+                return LayoutData(
+                    layout_type=coop_type,
+                    width=orig_w,
+                    height=orig_h,
+                    fps=round(fps, 3),
+                    duration_sec=round(duration, 3),
+                    play_start_sec=round(play_start_sec, 3),
+                    play_end_sec=round(play_end_sec, 3),
+                    playfields=playfields,
+                )
         # Fallback default centered single layout with low confidence
         fallback_pf = PlayfieldLayout(
             id="p1",
@@ -395,13 +607,6 @@ def detect_layout(
     layout_type: LayoutType
     playfields: list[PlayfieldLayout] = []
 
-    # Contrast-based confidence: works equally well for sparse S7 and dense S19/D21 charts
-    col_bg = float(np.median(blue_col + red_col + yellow_col)) + 1e-4
-
-    def _peak_conf(score: float) -> float:
-        ratio = score / max(1e-4, col_bg)
-        return round(float(np.clip(ratio / (ratio + 1.2), 0.25, 0.99)), 3)
-
     if has_second:
         # Sort the two 5-panel groups left-to-right (P1 left, P2 right)
         g_left, g_right = sorted(candidates[:2], key=lambda c: c[1])
@@ -420,7 +625,6 @@ def detect_layout(
                 is_double = False
 
         if is_double:
-            layout_type = "double"
             # Fit a unified 10-lane uniform spacing across P1+P2 so center lanes (4, 5)
             # cannot drift inward due to bright receptor hit explosions in the center.
             raw_10 = np.array(lx_left + lx_right, dtype=np.float32)
@@ -428,71 +632,150 @@ def detect_layout(
             slope10, intercept10 = np.polyfit(ks10, raw_10, 1)
             all_lanes = [float(intercept10 + k * slope10) for k in range(10)]
             avg_lw = float(slope10)
-            rec_y = _detect_receptor_y(median_bgr, activity_map, all_lanes, avg_lw)
-            conf = _peak_conf(0.5 * (g_left[0] + g_right[0]))
-            playfields.append(
-                PlayfieldLayout(
-                    id="double",
-                    label=double_hints[0] if double_hints else "DOUBLE",
-                    mode="double",
-                    receptor_y=round(rec_y, 4),
-                    lane_x=[round(x, 4) for x in all_lanes],
-                    lane_width=round(avg_lw, 4),
-                    scan_y_top=round(min(0.90, rec_y + avg_lw * 0.65), 4),
-                    scan_y_bottom=0.92,
-                    confidence=conf,
-                )
+            cross_ratio, totals = _measure_coop_color_stats(
+                all_lanes, avg_lw, blue_col, red_col, yellow_col
             )
+            conf = _peak_conf(0.5 * (g_left[0] + g_right[0]))
+            if cross_ratio >= 0.30 and not double_hints:
+                layout_type = (
+                    "coop_3"
+                    if totals["yellow"] >= 0.15 * max(totals["red"], totals["blue"], 1e-6)
+                    else "coop_2"
+                )
+                if coop_cand is not None:
+                    all_lanes, avg_lw = _refine_10lane_coop_x(
+                        coop_cand[1], coop_cand[2], total_col
+                    )
+                    conf = _peak_conf(coop_cand[0])
+                rec_y = _detect_receptor_y(median_bgr, activity_map, all_lanes, avg_lw)
+                playfields = _build_coop_playfields(layout_type, all_lanes, avg_lw, rec_y, conf)
+            else:
+                layout_type = "double"
+                rec_y = _detect_receptor_y(median_bgr, activity_map, all_lanes, avg_lw)
+                playfields.append(
+                    PlayfieldLayout(
+                        id="double",
+                        label=double_hints[0] if double_hints else "DOUBLE",
+                        mode="double",
+                        receptor_y=round(rec_y, 4),
+                        lane_x=[round(x, 4) for x in all_lanes],
+                        lane_width=round(avg_lw, 4),
+                        scan_y_top=round(min(0.90, rec_y + avg_lw * 0.65), 4),
+                        scan_y_bottom=0.92,
+                        confidence=conf,
+                    )
+                )
         else:
-            layout_type = "dual_single"
-            rec_y_l = _detect_receptor_y(median_bgr, activity_map, lx_left, lw_left)
-            rec_y_r = _detect_receptor_y(median_bgr, activity_map, lx_right, lw_right)
-            rec_y = 0.5 * (rec_y_l + rec_y_r) if abs(rec_y_l - rec_y_r) < 0.04 else rec_y_l
-            lbl_p1 = single_hints[0] if len(single_hints) >= 1 else "P1"
-            lbl_p2 = single_hints[1] if len(single_hints) >= 2 else "P2"
+            # Guard against mismatched bogus 5-panel groups on hintless CO-OPx2 (zero yellow)
+            used_coop_fallback = False
+            if (
+                not single_hints
+                and not double_hints
+                and coop_cand is not None
+                and max(lw_left, lw_right) > 1.22 * max(1e-6, min(lw_left, lw_right))
+            ):
+                all_lanes_c, avg_lw_c = _refine_10lane_coop_x(
+                    coop_cand[1], coop_cand[2], total_col
+                )
+                cross_ratio, totals = _measure_coop_color_stats(
+                    all_lanes_c, avg_lw_c, blue_col, red_col, yellow_col
+                )
+                if cross_ratio >= 0.35:
+                    layout_type = (
+                        "coop_3"
+                        if totals["yellow"] >= 0.15 * max(totals["red"], totals["blue"], 1e-6)
+                        else "coop_2"
+                    )
+                    rec_y = _detect_receptor_y(median_bgr, activity_map, all_lanes_c, avg_lw_c)
+                    playfields = _build_coop_playfields(
+                        layout_type, all_lanes_c, avg_lw_c, rec_y, _peak_conf(coop_cand[0])
+                    )
+                    used_coop_fallback = True
+
+            if not used_coop_fallback:
+                layout_type = "dual_single"
+                rec_y_l = _detect_receptor_y(median_bgr, activity_map, lx_left, lw_left)
+                rec_y_r = _detect_receptor_y(median_bgr, activity_map, lx_right, lw_right)
+                rec_y = 0.5 * (rec_y_l + rec_y_r) if abs(rec_y_l - rec_y_r) < 0.04 else rec_y_l
+                lbl_p1 = single_hints[0] if len(single_hints) >= 1 else "P1"
+                lbl_p2 = single_hints[1] if len(single_hints) >= 2 else "P2"
+                playfields.append(
+                    PlayfieldLayout(
+                        id="p1",
+                        label=lbl_p1,
+                        mode="single",
+                        receptor_y=round(rec_y_l if abs(rec_y_l - rec_y_r) >= 0.04 else rec_y, 4),
+                        lane_x=[round(x, 4) for x in lx_left],
+                        lane_width=round(lw_left, 4),
+                        scan_y_top=round(min(0.90, rec_y + lw_left * 0.65), 4),
+                        scan_y_bottom=0.92,
+                        confidence=_peak_conf(g_left[0]),
+                    )
+                )
+                playfields.append(
+                    PlayfieldLayout(
+                        id="p2",
+                        label=lbl_p2,
+                        mode="single",
+                        receptor_y=round(rec_y_r if abs(rec_y_l - rec_y_r) >= 0.04 else rec_y, 4),
+                        lane_x=[round(x, 4) for x in lx_right],
+                        lane_width=round(lw_right, 4),
+                        scan_y_top=round(min(0.90, rec_y + lw_right * 0.65), 4),
+                        scan_y_bottom=0.92,
+                        confidence=_peak_conf(g_right[0]),
+                    )
+                )
+    else:
+        # Hintless CO-OPx2/x3 may only match 1 weak canonical 5-panel group (e.g. zero yellow in CO-OPx2)
+        if coop_cand is not None and not single_hints and not double_hints:
+            all_lanes_c, avg_lw_c = _refine_10lane_coop_x(coop_cand[1], coop_cand[2], total_col)
+            cross_ratio, totals = _measure_coop_color_stats(
+                all_lanes_c, avg_lw_c, blue_col, red_col, yellow_col
+            )
+            if cross_ratio >= 0.30 and coop_cand[0] >= top1[0] * 0.60:
+                layout_type = (
+                    "coop_3"
+                    if totals["yellow"] >= 0.15 * max(totals["red"], totals["blue"], 1e-6)
+                    else "coop_2"
+                )
+                rec_y = _detect_receptor_y(median_bgr, activity_map, all_lanes_c, avg_lw_c)
+                playfields = _build_coop_playfields(
+                    layout_type, all_lanes_c, avg_lw_c, rec_y, _peak_conf(coop_cand[0])
+                )
+            else:
+                layout_type = "single_solo"
+                lx, lw = _refine_5lane_x(top1[1], top1[2], blue_col, red_col, yellow_col)
+                rec_y = _detect_receptor_y(median_bgr, activity_map, lx, lw)
+                playfields.append(
+                    PlayfieldLayout(
+                        id="p1",
+                        label=single_hints[0] if single_hints else "P1",
+                        mode="single",
+                        receptor_y=round(rec_y, 4),
+                        lane_x=[round(x, 4) for x in lx],
+                        lane_width=round(lw, 4),
+                        scan_y_top=round(min(0.90, rec_y + lw * 0.65), 4),
+                        scan_y_bottom=0.92,
+                        confidence=_peak_conf(top1[0]),
+                    )
+                )
+        else:
+            layout_type = "single_solo"
+            lx, lw = _refine_5lane_x(top1[1], top1[2], blue_col, red_col, yellow_col)
+            rec_y = _detect_receptor_y(median_bgr, activity_map, lx, lw)
             playfields.append(
                 PlayfieldLayout(
                     id="p1",
-                    label=lbl_p1,
+                    label=single_hints[0] if single_hints else "P1",
                     mode="single",
-                    receptor_y=round(rec_y_l if abs(rec_y_l - rec_y_r) >= 0.04 else rec_y, 4),
-                    lane_x=[round(x, 4) for x in lx_left],
-                    lane_width=round(lw_left, 4),
-                    scan_y_top=round(min(0.90, rec_y + lw_left * 0.65), 4),
+                    receptor_y=round(rec_y, 4),
+                    lane_x=[round(x, 4) for x in lx],
+                    lane_width=round(lw, 4),
+                    scan_y_top=round(min(0.90, rec_y + lw * 0.65), 4),
                     scan_y_bottom=0.92,
-                    confidence=_peak_conf(g_left[0]),
+                    confidence=_peak_conf(top1[0]),
                 )
             )
-            playfields.append(
-                PlayfieldLayout(
-                    id="p2",
-                    label=lbl_p2,
-                    mode="single",
-                    receptor_y=round(rec_y_r if abs(rec_y_l - rec_y_r) >= 0.04 else rec_y, 4),
-                    lane_x=[round(x, 4) for x in lx_right],
-                    lane_width=round(lw_right, 4),
-                    scan_y_top=round(min(0.90, rec_y + lw_right * 0.65), 4),
-                    scan_y_bottom=0.92,
-                    confidence=_peak_conf(g_right[0]),
-                )
-            )
-    else:
-        layout_type = "single_solo"
-        lx, lw = _refine_5lane_x(top1[1], top1[2], blue_col, red_col, yellow_col)
-        rec_y = _detect_receptor_y(median_bgr, activity_map, lx, lw)
-        playfields.append(
-            PlayfieldLayout(
-                id="p1",
-                label=single_hints[0] if single_hints else "P1",
-                mode="single",
-                receptor_y=round(rec_y, 4),
-                lane_x=[round(x, 4) for x in lx],
-                lane_width=round(lw, 4),
-                scan_y_top=round(min(0.90, rec_y + lw * 0.65), 4),
-                scan_y_bottom=0.92,
-                confidence=_peak_conf(top1[0]),
-            )
-        )
 
     # Refine play_start_sec / play_end_sec using actual receptor visibility (filters jacket intros!)
     play_start_sec, play_end_sec = _refine_play_window_by_receptors(

@@ -32,6 +32,9 @@ def test_extract_youtube_id_invalid() -> None:
         ("[PIU PHOENIX] Gargoyle Full Song S16 / S19", ["S16", "S19"]),
         ("[PIU XX] 1949 D28 Official Step Chart", ["D28"]),
         ("Beethoven Virus S7 S16", ["S7", "S16"]),
+        ("[PUMP IT UP XX] Beethoven Virus(베토벤 바이러스) CO-OPx2", ["COOP2"]),
+        ("[PUMP IT UP PHOENIX] Tropicanic (트로피카닉) CO-OPx3", ["COOP3"]),
+        ("Song Name co-op ×3 D20", ["COOP3", "D20"]),
         ("No difficulty tag here", []),
     ],
 )
@@ -102,3 +105,55 @@ def test_storage_roundtrip(tmp_path: Path) -> None:
 
     storage.save_overrides(vid, {"p1": {"n_0001": "R"}})
     assert storage.load_overrides(vid) == {"p1": {"n_0001": "R"}}
+
+
+def test_storage_coop_layout_roundtrip(tmp_path: Path) -> None:
+    storage = CacheStorage(tmp_path)
+    vid = "coopTest123"
+    lanes = [round(0.2 + i * 0.065, 4) for i in range(10)]
+    layout = LayoutData(
+        layout_type="coop_3",
+        width=1920,
+        height=1080,
+        fps=60.0,
+        duration_sec=115.0,
+        play_start_sec=2.0,
+        play_end_sec=113.0,
+        playfields=[
+            PlayfieldLayout(
+                id="p1",
+                label="1P",
+                mode="double",
+                receptor_y=0.14,
+                lane_x=lanes,
+                lane_width=0.065,
+                scan_y_top=0.18,
+                scan_y_bottom=0.92,
+                color_channel="red",
+            ),
+            PlayfieldLayout(
+                id="p2",
+                label="2P",
+                mode="double",
+                receptor_y=0.14,
+                lane_x=lanes,
+                lane_width=0.065,
+                scan_y_top=0.18,
+                scan_y_bottom=0.92,
+                color_channel="blue",
+            ),
+            PlayfieldLayout(
+                id="p3",
+                label="3P",
+                mode="double",
+                receptor_y=0.14,
+                lane_x=lanes,
+                lane_width=0.065,
+                scan_y_top=0.18,
+                scan_y_bottom=0.92,
+                color_channel="yellow",
+            ),
+        ],
+    )
+    storage.save_layout(vid, layout)
+    assert storage.load_layout(vid) == layout

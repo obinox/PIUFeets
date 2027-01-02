@@ -282,3 +282,94 @@ def test_short_hold_not_split_into_two_taps() -> None:
     assert abs(notes[1].time_sec - 2.50) < 0.05
     assert abs(notes[2].time_sec - 3.60) < 0.05
     assert abs(notes[3].time_sec - 3.74) < 0.05
+
+
+def _generate_synthetic_coop_video(
+    out_path: Path,
+    player_notes: dict[str, list[SynthNote]],
+    duration_sec: float = 5.0,
+    fps: float = 60.0,
+    width: int = 640,
+    height: int = 360,
+    vy_norm: float = 1.05,
+) -> Path:
+    import cv2
+    import numpy as np
+
+    # BGR colors matching PIU CO-OP: red=1P, blue=2P, yellow=3P
+    ch_bgr = {
+        "red": (65, 50, 240),
+        "blue": (245, 190, 30),
+        "yellow": (35, 210, 250),
+    }
+    rec_y = int(round(height * 0.14))
+    lw = int(round(width * 0.062))
+    arrow_r = max(5, int(round(lw * 0.36)))
+    lane_x = [int(round(width * 0.5 + (k - 4.5) * lw)) for k in range(10)]
+
+    fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+    writer = cv2.VideoWriter(str(out_path), fourcc, fps, (width, height))
+    n_frames = int(round(duration_sec * fps))
+    try:
+        for f in range(n_frames):
+            t = f / fps
+            frame = np.full((height, width, 3), 18, dtype=np.uint8)
+            for cx in lane_x:
+                cv2.rectangle(frame, (cx - arrow_r, rec_y - arrow_r), (cx + arrow_r, rec_y + arrow_r), (180, 180, 190), 2)
+            for cname, notes in player_notes.items():
+                bgr = ch_bgr[cname]
+                for n in notes:
+                    cx = lane_x[n.lane]
+                    y_h = int(round(rec_y + (n.time_sec - t) * vy_norm * height))
+                    if n.end_sec is not None:
+                        y_t = int(round(rec_y + (n.end_sec - t) * vy_norm * height))
+                        y0 = max(rec_y, y_h)
+                        y1 = min(height - 1, y_t)
+                        if y1 > y0:
+                            hw = max(3, arrow_r // 2)
+                            cv2.rectangle(frame, (cx - hw, y0), (cx + hw, y1), bgr, -1)
+                    if rec_y - 4 <= y_h <= height + arrow_r:
+                        cv2.rectangle(frame, (cx - arrow_r, y_h - arrow_r), (cx + arrow_r, y_h + arrow_r), bgr, -1)
+            writer.write(frame)
+    finally:
+        writer.release()
+    return out_path
+
+
+def test_vision_coop_2p_and_3p_detection_and_separation(tmp_path: Path) -> None:
+    # CO-OP x2: only red (1P) and blue (2P) on deliberately non-canonical lanes
+    p1_2 = [SynthNote(0, 1.50), SynthNote(2, 1.85), SynthNote(4, 2.20), SynthNote(6, 2.55), SynthNote(8, 2.90)]
+    p2_2 = [SynthNote(1, 1.65), SynthNote(3, 2.00), SynthNote(5, 2.35), SynthNote(7, 2.70), SynthNote(9, 3.05)]
+    mp4_2 = _generate_synthetic_coop_video(tmp_path / "coop2.mp4", {"red": p1_2, "blue": p2_2}, duration_sec=4.2)
+
+    layout2, charts2 = analyze_video(mp4_2, "syn_coop2", difficulty_hints=[])
+    assert layout2.layout_type == "coop_2"
+    assert [(pf.id, pf.color_channel, pf.mode) for pf in layout2.playfields] == [
+        ("p1", "red", "double"),
+        ("p2", "blue", "double"),
+    ]
+    m1, fp1, fn1, _ = _match_notes(p1_2, charts2["p1"].notes, tol_sec=0.045)
+    m2, fp2, fn2, _ = _match_notes(p2_2, charts2["p2"].notes, tol_sec=0.045)
+    assert (m1, fp1, fn1) == (len(p1_2), 0, 0), f"p1={charts2['p1'].notes}"
+    assert (m2, fp2, fn2) == (len(p2_2), 0, 0), f"p2={charts2['p2'].notes}"
+
+    # CO-OP x3: red (1P), blue (2P), yellow (3P) including non-canonical yellow on outer lanes and a hold
+    p1_3 = [SynthNote(1, 1.45), SynthNote(4, 1.80), SynthNote(5, 2.15), SynthNote(8, 2.50)]
+    p2_3 = [SynthNote(2, 1.60), SynthNote(6, 1.95), SynthNote(7, 2.30), SynthNote(9, 2.65)]
+    p3_3 = [SynthNote(0, 1.70), SynthNote(3, 2.05), SynthNote(8, 2.40, end_sec=3.05)]
+    mp4_3 = _generate_synthetic_coop_video(
+        tmp_path / "coop3.mp4", {"red": p1_3, "blue": p2_3, "yellow": p3_3}, duration_sec=4.2
+    )
+
+    layout3, charts3 = analyze_video(mp4_3, "syn_coop3", difficulty_hints=[])
+    assert layout3.layout_type == "coop_3"
+    assert [(pf.id, pf.color_channel, pf.mode) for pf in layout3.playfields] == [
+        ("p1", "red", "double"),
+        ("p2", "blue", "double"),
+        ("p3", "yellow", "double"),
+    ]
+    for pid, exp in (("p1", p1_3), ("p2", p2_3), ("p3", p3_3)):
+        m, fp, fn, _ = _match_notes(exp, charts3[pid].notes, tol_sec=0.045)
+        assert (m, fp, fn) == (len(exp), 0, 0), f"{pid}={charts3[pid].notes}"
+    holds3 = [n for n in charts3["p3"].notes if n.kind == "hold"]
+    assert len(holds3) == 1 and holds3[0].lane == 8
