@@ -1,13 +1,16 @@
 import {
+  applySimfileBatch,
   cancelJob,
   clearFinishedJobs,
   enqueueReanalyzeBatch,
   enqueueYoutubeBatch,
   expandYoutubePlaylist,
   fetchQueueState,
+  fetchSimfileBatchPreview,
   listVideos,
   retryAllFailed,
   retryJob,
+  searchSimfiles,
   subscribeQueue,
   updateQueueConfig,
   uploadLocalBatch,
@@ -21,6 +24,27 @@ const els = {
   tabYoutube: $("tab-youtube"),
   tabLocal: $("tab-local"),
   tabReanalyze: $("tab-reanalyze"),
+  tabSimfile: $("tab-simfile"),
+  sscBatchSearch: $("ssc-batch-search"),
+  sscBatchRefreshBtn: $("ssc-batch-refresh-btn"),
+  sscBatchOnlyVision: $("ssc-batch-only-vision"),
+  sscSelectMatched: $("ssc-select-matched"),
+  sscSelectAll: $("ssc-select-all"),
+  sscSelectNone: $("ssc-select-none"),
+  sscSelectedCnt: $("ssc-selected-cnt"),
+  sscBatchList: $("ssc-batch-list"),
+  sscBatchApplyBtn: $("ssc-batch-apply-btn"),
+  simfileModal: $("simfile-modal"),
+  simfileCurrentBadge: $("simfile-current-badge"),
+  simfileCloseBtn: $("simfile-close-btn"),
+  simfileSearch: $("simfile-search"),
+  simfileIncludeUcs: $("simfile-include-ucs"),
+  simfileSongList: $("simfile-song-list"),
+  simfileChartAssign: $("simfile-chart-assign"),
+  simfileSpeedScale: $("simfile-speed-scale"),
+  simfileSpeedVal: $("simfile-speed-val"),
+  simfileApplyNowBtn: $("simfile-apply-now-btn"),
+  simfileApplyBtn: $("simfile-apply-btn"),
   ytUrlsInput: $("yt-urls-input"),
   ytOverwrite: $("yt-overwrite"),
   ytEnqueueBtn: $("yt-enqueue-btn"),
@@ -84,6 +108,11 @@ const state = {
   playlistItems: [],
   cachedVideos: [],
   selectedCachedIds: new Set(),
+  simfileAvailable: true,
+  simfileItems: [],
+  simfileInitialized: false,
+  selectedSscIds: new Set(),
+  manualSscOverrides: new Map(), // video_id -> { path, title, chart_assignments, chart_labels, speed_scale }
   lastCompletedCount: 0,
   unsubQueue: null,
   reconnectTimer: null,
@@ -134,7 +163,9 @@ els.inputTabs.addEventListener("click", (e) => {
   els.tabYoutube.classList.toggle("hidden", tab !== "youtube");
   els.tabLocal.classList.toggle("hidden", tab !== "local");
   els.tabReanalyze.classList.toggle("hidden", tab !== "reanalyze");
+  els.tabSimfile?.classList.toggle("hidden", tab !== "simfile");
   if (tab === "reanalyze") refreshCachedVideos();
+  if (tab === "simfile") refreshSimfilePreview();
 });
 
 // --- Tab 1: YouTube URLs / Playlist ---
@@ -409,6 +440,419 @@ els.cachedEnqueueBtn.addEventListener("click", async () => {
     showFeedback(null, { isError: true, message: err.message });
   } finally {
     updateCachedSelectionUI();
+  }
+});
+
+// --- Tab 4: Batch SSC auto-match & linking ---
+function extractDefaultSimfileQuery(rawTitle) {
+  const cleaned = String(rawTitle || "").normalize("NFKC").replace(/\[[^\]]*\]/g, " ");
+  const parenRe = /\(([^)]*)\)/g;
+  let m;
+  while ((m = parenRe.exec(cleaned)) !== null) {
+    const inner = (m[1] || "").trim();
+    if (!inner) continue;
+    if (!/[A-Za-z]/.test(inner) || /[가-힣]/.test(inner)) continue;
+    if (/^\d+$|SHD\d+|EZ2ON|BEMANI|OFFICIAL|VER\.|SHORT\s*CUT|FULL\s*SONG|REMIX|CO[\s\-_]?OP/i.test(inner)) continue;
+    return inner;
+  }
+  return cleaned
+    .replace(/\([^)]*\)/g, " ")
+    .replace(/\b(?:CO[\s\-_]?OP\s*(?:X?\s*[234]\s*P?|\(\s*[234]\s*\))?|SP\s*\d{1,2}|DP\s*\d{1,2}|[SD]\s*\d{1,2}|HD\s*\d{1,2})\b/gi, " ")
+    .replace(/[,/|]+/g, " ")
+    .replace(/\s+/g, " ")
+    .replace(/[\s:\-]+$/g, "")
+    .trim();
+}
+
+function getEffectiveSscMatch(item) {
+  return state.manualSscOverrides.get(item.video_id) || item.auto_match || null;
+}
+
+function updateSscSelectionUI() {
+  const cnt = state.selectedSscIds.size;
+  if (els.sscSelectedCnt) els.sscSelectedCnt.textContent = `${cnt}곡 선택`;
+  if (els.sscBatchApplyBtn) els.sscBatchApplyBtn.disabled = cnt === 0;
+}
+
+function renderSimfileBatchList() {
+  if (!els.sscBatchList) return;
+  els.sscBatchList.innerHTML = "";
+  if (!state.simfileAvailable) {
+    els.sscBatchList.innerHTML =
+      '<div class="simfile-empty">로컬 data/PIU-Simfiles 클론이 없습니다.</div>';
+    updateSscSelectionUI();
+    return;
+  }
+  const q = (els.sscBatchSearch?.value || "").trim().toLowerCase();
+  const onlyVision = Boolean(els.sscBatchOnlyVision?.checked);
+  const filtered = state.simfileItems.filter((it) => {
+    if (onlyVision && it.current_source === "simfile") return false;
+    if (!q) return true;
+    const match = getEffectiveSscMatch(it);
+    return (
+      (it.title || "").toLowerCase().includes(q) ||
+      it.video_id.toLowerCase().includes(q) ||
+      (match?.title || "").toLowerCase().includes(q)
+    );
+  });
+
+  if (!filtered.length) {
+    els.sscBatchList.innerHTML = '<div class="simfile-empty">조건에 맞는 캐시곡이 없습니다.</div>';
+    updateSscSelectionUI();
+    return;
+  }
+
+  for (const item of filtered) {
+    const match = getEffectiveSscMatch(item);
+    const isManual = state.manualSscOverrides.has(item.video_id);
+    const row = document.createElement("div");
+    row.className = "ssc-batch-row";
+
+    const main = document.createElement("div");
+    main.className = "ssc-row-main";
+
+    const cb = document.createElement("input");
+    cb.type = "checkbox";
+    cb.disabled = !match;
+    cb.checked = Boolean(match) && state.selectedSscIds.has(item.video_id);
+    cb.addEventListener("change", () => {
+      if (cb.checked) state.selectedSscIds.add(item.video_id);
+      else state.selectedSscIds.delete(item.video_id);
+      updateSscSelectionUI();
+    });
+
+    const title = document.createElement("span");
+    title.className = "check-title";
+    title.textContent = (item.title || item.video_id).replace(/^\s*\[[^\]]+\]\s*/, "");
+    title.title = item.title || item.video_id;
+
+    const srcTag = document.createElement("span");
+    srcTag.className = `mini-tag${item.current_source === "simfile" ? " simfile" : ""}`;
+    srcTag.textContent = item.current_source === "simfile" ? "SSC" : "비전";
+
+    main.append(cb, title, srcTag);
+
+    const sub = document.createElement("div");
+    sub.className = "ssc-row-sub";
+
+    const matchEl = document.createElement("span");
+    if (match) {
+      matchEl.className = "ssc-match-text ssc-match-ok mono";
+      matchEl.textContent = `${isManual ? "지정" : "매칭"}: ${match.title} · ${match.chart_labels || ""}`;
+      matchEl.title = `${match.path} (${match.chart_labels || ""})`;
+    } else {
+      matchEl.className = "ssc-match-text ssc-match-miss";
+      matchEl.textContent = "자동 매칭 없음";
+    }
+
+    const pickBtn = document.createElement("button");
+    pickBtn.type = "button";
+    pickBtn.className = "btn compact-btn";
+    pickBtn.textContent = match ? "변경" : "검색";
+    pickBtn.addEventListener("click", () => openBatchSimfileModal(item));
+
+    sub.append(matchEl, pickBtn);
+    row.append(main, sub);
+    els.sscBatchList.appendChild(row);
+  }
+  updateSscSelectionUI();
+}
+
+async function refreshSimfilePreview({ autoSelectUnlinked = false } = {}) {
+  if (!els.sscBatchList) return;
+  els.sscBatchList.innerHTML = '<div class="simfile-empty">자동 매칭 검색 중...</div>';
+  try {
+    const data = await fetchSimfileBatchPreview();
+    state.simfileAvailable = Boolean(data.available);
+    state.simfileItems = data.items || [];
+    if (autoSelectUnlinked || !state.simfileInitialized) {
+      state.simfileInitialized = true;
+      state.selectedSscIds.clear();
+      for (const it of state.simfileItems) {
+        if (it.current_source !== "simfile" && getEffectiveSscMatch(it)) {
+          state.selectedSscIds.add(it.video_id);
+        }
+      }
+    }
+    renderSimfileBatchList();
+  } catch (err) {
+    showFeedback(null, { isError: true, message: err.message });
+    els.sscBatchList.innerHTML = `<div class="simfile-empty">${err.message}</div>`;
+  }
+}
+
+els.sscBatchSearch?.addEventListener("input", renderSimfileBatchList);
+els.sscBatchOnlyVision?.addEventListener("change", renderSimfileBatchList);
+els.sscBatchRefreshBtn?.addEventListener("click", () => refreshSimfilePreview({ autoSelectUnlinked: true }));
+els.sscSelectMatched?.addEventListener("click", () => {
+  state.selectedSscIds.clear();
+  for (const it of state.simfileItems) {
+    if (it.current_source !== "simfile" && getEffectiveSscMatch(it)) {
+      state.selectedSscIds.add(it.video_id);
+    }
+  }
+  renderSimfileBatchList();
+});
+els.sscSelectAll?.addEventListener("click", () => {
+  for (const it of state.simfileItems) {
+    if (getEffectiveSscMatch(it)) state.selectedSscIds.add(it.video_id);
+  }
+  renderSimfileBatchList();
+});
+els.sscSelectNone?.addEventListener("click", () => {
+  state.selectedSscIds.clear();
+  renderSimfileBatchList();
+});
+
+async function executeSscBatchApply(items) {
+  if (!items.length) return;
+  const res = await applySimfileBatch(items, { strict: false });
+  const appList = res.applied || [];
+  const skipList = res.skipped || [];
+  const errList = res.errors || [];
+  els.feedback.classList.remove("hidden", "error");
+  els.feedbackDetails.innerHTML = "";
+  els.feedbackSummary.textContent = `SSC 연결 ${appList.length} · 건너뜀 ${skipList.length} · 오류 ${errList.length}`;
+  for (const a of appList) {
+    const li = document.createElement("li");
+    li.className = "muted";
+    const ms = Math.round((a.delta_t || 0) * 1000);
+    li.textContent = `연결: ${a.song_title} · ${a.chart_labels} (${a.note_count}노트, ${ms >= 0 ? "+" : ""}${ms}ms, Z=${a.z_score})`;
+    els.feedbackDetails.appendChild(li);
+  }
+  for (const s of skipList) {
+    const li = document.createElement("li");
+    li.className = "muted";
+    li.textContent = `건너뜀 (${s.reason}): ${s.video_id}`;
+    els.feedbackDetails.appendChild(li);
+  }
+  for (const e of errList) {
+    const li = document.createElement("li");
+    li.className = "err";
+    li.textContent = `오류: ${e.video_id} — ${e.error}`;
+    els.feedbackDetails.appendChild(li);
+  }
+  for (const a of appList) {
+    state.selectedSscIds.delete(a.video_id);
+    state.manualSscOverrides.delete(a.video_id);
+  }
+  await refreshSimfilePreview();
+}
+
+els.sscBatchApplyBtn?.addEventListener("click", async () => {
+  const payload = [];
+  for (const it of state.simfileItems) {
+    if (!state.selectedSscIds.has(it.video_id)) continue;
+    const match = getEffectiveSscMatch(it);
+    if (!match) continue;
+    payload.push({
+      video_id: it.video_id,
+      song_path: match.path,
+      chart_assignments: match.chart_assignments,
+      speed_scale: match.speed_scale || 1.0,
+    });
+  }
+  if (!payload.length) return;
+  els.sscBatchApplyBtn.disabled = true;
+  els.sscBatchApplyBtn.textContent = `연결 중... (${payload.length}곡)`;
+  try {
+    await executeSscBatchApply(payload);
+  } catch (err) {
+    showFeedback(null, { isError: true, message: err.message });
+  } finally {
+    els.sscBatchApplyBtn.textContent = "선택 곡 SSC 일괄 연결";
+    updateSscSelectionUI();
+  }
+});
+
+// Manual per-row SSC override modal
+const sscModalState = {
+  targetItem: null,
+  selectedSong: null,
+  assignments: {},
+  searchTimer: null,
+};
+
+function renderModalChartSelectors() {
+  const box = els.simfileChartAssign;
+  const target = sscModalState.targetItem;
+  const song = sscModalState.selectedSong;
+  if (!box || !target || !song) {
+    box?.classList.add("hidden");
+    if (box) box.innerHTML = "";
+    if (els.simfileApplyBtn) els.simfileApplyBtn.disabled = true;
+    if (els.simfileApplyNowBtn) els.simfileApplyNowBtn.disabled = true;
+    return;
+  }
+  const includeUcs = Boolean(els.simfileIncludeUcs?.checked);
+  const allCharts = song.charts || [];
+  const filtered = includeUcs ? allCharts : allCharts.filter((c) => c.o === 1);
+  const usable = filtered.length ? filtered : allCharts;
+  const isCoop = target.layout_type === "coop_2" || target.layout_type === "coop_3";
+  const rows = isCoop
+    ? [{ key: "coop", label: `CO-OP (${target.playfields.length}P)` }]
+    : target.playfields.map((pf) => ({ key: pf.id, label: `${pf.label} (${pf.mode})` }));
+
+  box.classList.remove("hidden");
+  box.innerHTML = "";
+  sscModalState.assignments = {};
+  for (const row of rows) {
+    const wrap = document.createElement("div");
+    wrap.className = "simfile-assign-row";
+    const lbl = document.createElement("span");
+    lbl.textContent = row.label;
+    const sel = document.createElement("select");
+    sel.className = "select compact";
+
+    const matching = isCoop
+      ? usable.filter((c) => c.t === (target.layout_type === "coop_3" ? "c3" : "c2"))
+      : target.layout_type === "double"
+        ? usable.filter((c) => c.t === "d" || c.t === "hd")
+        : usable.filter((c) => c.t === "s");
+    const list = matching.length ? matching : usable;
+    for (const c of list) {
+      const opt = document.createElement("option");
+      opt.value = String(c.i);
+      opt.textContent = `${c.l}${c.d && c.d !== c.l ? ` (${c.d})` : ""}${c.o ? "" : " · 비공식"}`;
+      sel.appendChild(opt);
+    }
+    if (list.length) sscModalState.assignments[row.key] = list[0].i;
+    sel.addEventListener("change", () => {
+      sscModalState.assignments[row.key] = Number(sel.value);
+    });
+    wrap.append(lbl, sel);
+    box.appendChild(wrap);
+  }
+  const hasAssign = Object.keys(sscModalState.assignments).length > 0;
+  if (els.simfileApplyBtn) els.simfileApplyBtn.disabled = !hasAssign;
+  if (els.simfileApplyNowBtn) els.simfileApplyNowBtn.disabled = !hasAssign;
+}
+
+async function runModalSimfileSearch(query) {
+  if (!els.simfileSongList || !sscModalState.targetItem) return;
+  els.simfileSongList.innerHTML = '<div class="simfile-empty">검색 중...</div>';
+  try {
+    const lt = sscModalState.targetItem.layout_type;
+    const mode = lt === "coop_2" || lt === "coop_3" ? "coop" : lt === "double" ? "double" : "single";
+    const data = await searchSimfiles(query, query.trim() ? null : mode, 30);
+    if (!data.available) {
+      els.simfileSongList.innerHTML = '<div class="simfile-empty">로컬 data/PIU-Simfiles 클론이 없습니다.</div>';
+      return;
+    }
+    const songs = data.songs || [];
+    if (!songs.length) {
+      els.simfileSongList.innerHTML = '<div class="simfile-empty">일치하는 곡이 없습니다.</div>';
+      return;
+    }
+    els.simfileSongList.innerHTML = "";
+    for (const song of songs) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "simfile-song-item";
+      if (sscModalState.selectedSong?.path === song.path) btn.classList.add("active");
+      const titleEl = document.createElement("span");
+      titleEl.textContent = song.title;
+      const metaEl = document.createElement("span");
+      metaEl.className = "simfile-song-meta mono";
+      metaEl.textContent = `${song.artist || ""} · ${song.series}`;
+      btn.append(titleEl, metaEl);
+      btn.addEventListener("click", () => {
+        sscModalState.selectedSong = song;
+        for (const el of els.simfileSongList.querySelectorAll(".simfile-song-item")) {
+          el.classList.toggle("active", el === btn);
+        }
+        renderModalChartSelectors();
+      });
+      els.simfileSongList.appendChild(btn);
+    }
+  } catch (err) {
+    els.simfileSongList.innerHTML = `<div class="simfile-empty">${err.message}</div>`;
+  }
+}
+
+function openBatchSimfileModal(item) {
+  if (!els.simfileModal) return;
+  sscModalState.targetItem = item;
+  sscModalState.selectedSong = null;
+  const curMatch = getEffectiveSscMatch(item);
+  if (els.simfileCurrentBadge) {
+    els.simfileCurrentBadge.classList.toggle("is-simfile", item.current_source === "simfile");
+    els.simfileCurrentBadge.textContent = (item.title || item.video_id).replace(/^\s*\[[^\]]+\]\s*/, "").slice(0, 28);
+  }
+  const initScale = curMatch?.speed_scale || 1.0;
+  if (els.simfileSpeedScale) els.simfileSpeedScale.value = String(initScale);
+  if (els.simfileSpeedVal) els.simfileSpeedVal.textContent = `${Number(initScale).toFixed(2)}x`;
+  if (els.simfileSearch) {
+    els.simfileSearch.value = curMatch?.title || extractDefaultSimfileQuery(item.title || "");
+  }
+  renderModalChartSelectors();
+  els.simfileModal.classList.remove("hidden");
+  runModalSimfileSearch(els.simfileSearch?.value || "");
+}
+
+function closeBatchSimfileModal() {
+  els.simfileModal?.classList.add("hidden");
+}
+
+function buildManualChartLabels(song, assignments) {
+  const byIdx = new Map((song.charts || []).map((c) => [c.i, c.l || c.d || `#${c.i}`]));
+  return Object.keys(assignments)
+    .sort()
+    .map((k) => byIdx.get(assignments[k]) || "")
+    .filter(Boolean)
+    .join(", ");
+}
+
+els.simfileCloseBtn?.addEventListener("click", closeBatchSimfileModal);
+els.simfileModal?.addEventListener("click", (ev) => {
+  if (ev.target === els.simfileModal) closeBatchSimfileModal();
+});
+els.simfileIncludeUcs?.addEventListener("change", renderModalChartSelectors);
+els.simfileSpeedScale?.addEventListener("input", () => {
+  if (els.simfileSpeedVal) {
+    els.simfileSpeedVal.textContent = `${Number(els.simfileSpeedScale.value).toFixed(2)}x`;
+  }
+});
+els.simfileSearch?.addEventListener("input", () => {
+  clearTimeout(sscModalState.searchTimer);
+  sscModalState.searchTimer = setTimeout(() => {
+    runModalSimfileSearch(els.simfileSearch.value);
+  }, 180);
+});
+els.simfileApplyBtn?.addEventListener("click", () => {
+  const target = sscModalState.targetItem;
+  const song = sscModalState.selectedSong;
+  if (!target || !song) return;
+  const speedScale = Number(els.simfileSpeedScale?.value || 1.0);
+  state.manualSscOverrides.set(target.video_id, {
+    song_id: song.id,
+    path: song.path,
+    title: song.title,
+    chart_assignments: { ...sscModalState.assignments },
+    chart_labels: buildManualChartLabels(song, sscModalState.assignments),
+    speed_scale: speedScale,
+  });
+  state.selectedSscIds.add(target.video_id);
+  closeBatchSimfileModal();
+  renderSimfileBatchList();
+});
+els.simfileApplyNowBtn?.addEventListener("click", async () => {
+  const target = sscModalState.targetItem;
+  const song = sscModalState.selectedSong;
+  if (!target || !song) return;
+  const speedScale = Number(els.simfileSpeedScale?.value || 1.0);
+  closeBatchSimfileModal();
+  try {
+    await executeSscBatchApply([
+      {
+        video_id: target.video_id,
+        song_path: song.path,
+        chart_assignments: { ...sscModalState.assignments },
+        speed_scale: speedScale,
+      },
+    ]);
+  } catch (err) {
+    showFeedback(null, { isError: true, message: err.message });
   }
 });
 

@@ -116,6 +116,25 @@ export async function applySimfile(videoId, payload) {
   return res.json();
 }
 
+export async function fetchSimfileBatchPreview() {
+  const res = await fetch("/api/simfiles/batch-preview");
+  if (!res.ok) throw new Error("SSC 자동 매칭 목록을 불러오지 못했습니다.");
+  return res.json();
+}
+
+export async function applySimfileBatch(items, { strict = false } = {}) {
+  const res = await fetch("/api/simfiles/batch-apply", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ items, strict }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || "SSC 일괄 연결에 실패했습니다.");
+  }
+  return res.json();
+}
+
 export async function fetchQueueState() {
   const res = await fetch("/api/jobs");
   if (!res.ok) throw new Error("분석 큐 상태를 불러오지 못했습니다.");

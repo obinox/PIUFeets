@@ -23,9 +23,10 @@
       <main class="batch-workspace">
         <aside class="batch-input-pane">
           <div id="input-tabs" class="segmented full" role="tablist" aria-label="입력 소스">
-            <button type="button" data-tab="youtube" class="active">유튜브 / 재생목록</button>
+            <button type="button" data-tab="youtube" class="active">유튜브</button>
             <button type="button" data-tab="local">로컬 MP4</button>
-            <button type="button" data-tab="reanalyze">캐시곡 재분석</button>
+            <button type="button" data-tab="reanalyze">재분석</button>
+            <button type="button" data-tab="simfile">SSC 연결</button>
           </div>
 
           <!-- Tab 1: YouTube URLs / Playlist -->
@@ -108,6 +109,38 @@
             </div>
           </section>
 
+          <!-- Tab 4: Batch SSC auto-match & linking -->
+          <section id="tab-simfile" class="batch-tab-panel hidden">
+            <div class="batch-search-row">
+              <input
+                id="ssc-batch-search"
+                type="text"
+                class="batch-search-input"
+                placeholder="캐시곡 또는 매칭된 SSC 곡 검색..."
+                spellcheck="false"
+              />
+              <button id="ssc-batch-refresh-btn" type="button" class="btn">자동 검색</button>
+            </div>
+
+            <label class="toggle-row batch-overwrite">
+              <input id="ssc-batch-only-vision" type="checkbox" />
+              <span>비전(미연결) 곡만 보기</span>
+            </label>
+
+            <div class="batch-btn-row tight">
+              <button id="ssc-select-matched" type="button" class="btn compact-btn">미연결 매칭</button>
+              <button id="ssc-select-all" type="button" class="btn compact-btn">매칭 전체</button>
+              <button id="ssc-select-none" type="button" class="btn compact-btn">해제</button>
+              <span id="ssc-selected-cnt" class="mono muted" style="margin-left:auto;font-size:11px;">0곡 선택</span>
+            </div>
+
+            <div id="ssc-batch-list" class="batch-check-list cached-list ssc-batch-list-tall"></div>
+
+            <div class="batch-btn-row">
+              <button id="ssc-batch-apply-btn" type="button" class="btn primary" disabled>선택 곡 SSC 일괄 연결</button>
+            </div>
+          </section>
+
           <div id="batch-feedback" class="batch-feedback hidden">
             <div id="batch-feedback-summary" class="batch-feedback-summary"></div>
             <ul id="batch-feedback-details" class="batch-feedback-details"></ul>
@@ -143,6 +176,44 @@
           <div id="batch-queue-list" class="batch-queue-list"></div>
         </section>
       </main>
+    </div>
+
+    <div id="simfile-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="simfile-modal-title">
+      <div class="modal-card">
+        <div class="modal-head">
+          <div class="modal-title-row">
+            <span id="simfile-modal-title" class="modal-title">SSC 곡·채보 지정</span>
+            <span id="simfile-current-badge" class="simfile-status-pill mono"></span>
+          </div>
+          <button id="simfile-close-btn" type="button" class="btn">닫기</button>
+        </div>
+
+        <div class="modal-body">
+          <div class="simfile-search-row">
+            <input id="simfile-search" type="text" placeholder="곡명 · 아티스트 · 시리즈 검색" spellcheck="false" autocomplete="off" />
+            <label class="toggle-row simfile-ucs-toggle">
+              <input id="simfile-include-ucs" type="checkbox" />
+              <span>UCS/퀘스트 포함</span>
+            </label>
+          </div>
+          <div id="simfile-song-list" class="simfile-song-list"></div>
+
+          <div id="simfile-chart-assign" class="simfile-chart-assign hidden"></div>
+
+          <label class="slider-row simfile-speed-row">
+            <span>배속 미세조정</span>
+            <input id="simfile-speed-scale" type="range" min="0.85" max="1.15" step="0.01" value="1.00" />
+            <output id="simfile-speed-val" class="mono">1.00x</output>
+          </label>
+        </div>
+
+        <div class="modal-foot">
+          <div class="modal-foot-left">
+            <button id="simfile-apply-now-btn" type="button" class="btn" disabled>이 곡 즉시 연결</button>
+          </div>
+          <button id="simfile-apply-btn" type="button" class="btn primary" disabled>선택 지정</button>
+        </div>
+      </div>
     </div>
 
     <script type="module" src="/js/batch.js"></script>

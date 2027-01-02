@@ -383,3 +383,89 @@ def test_ssc_deduplicates_zero_second_combo_gimmick_holds():
     assert len(notes) == 2
     assert notes[0].lane == 0 and notes[0].kind == "tap"
     assert notes[1].lane == 2 and notes[1].kind == "tap" and notes[1].end_sec is None
+
+
+def test_server_simfile_batch_preview_and_apply(tmp_path, monkeypatch):
+    # Create a tiny temporary simfile repo so the test does not depend on local data/ clone
+    sim_dir = tmp_path / "simfiles"
+    song_dir = sim_dir / "14 - XX" / "TestSong"
+    song_dir.mkdir(parents=True)
+    ssc_path = song_dir / "TestSong.ssc"
+    ssc_path.write_text(SAMPLE_SSC, encoding="utf-8")
+    monkeypatch.setenv("PIU_SIMFILES_DIR", str(sim_dir))
+
+    # Reset catalog in-memory cache for clean isolation
+    from piufeets.simfiles import catalog as cat_mod
+    cat_mod._INDEX_CACHE.update({"mtime": -1.0, "dir": "", "index": None})
+
+    cache = CacheStorage(tmp_path / "cache")
+    parsed = parse_ssc_chart(SAMPLE_SSC, 0)
+    from piufeets.models import VideoMeta
+    for vid, shift in (("v_a", 1.2), ("v_b", 2.4)):
+        cache.save_meta(
+            VideoMeta(
+                video_id=vid,
+                title="[PUMP IT UP XX] Re：End of a Dream S19",
+                source_type="youtube",
+                duration_sec=20.0,
+                difficulty_hints=["S19"],
+            )
+        )
+        layout = LayoutData(
+            layout_type="single_solo",
+            width=1280,
+            height=720,
+            fps=60.0,
+            duration_sec=20.0,
+            play_start_sec=0.0,
+            play_end_sec=20.0,
+            playfields=[
+                PlayfieldLayout(id="p1", label="S19", mode="single", receptor_y=0.14, lane_x=[0.3, 0.4, 0.5, 0.6, 0.7], lane_width=0.05, scan_y_top=0.1, scan_y_bottom=0.9)
+            ],
+        )
+        cache.save_layout(vid, layout)
+        shifted = [
+            n.model_copy(update={"time_sec": n.time_sec + shift, "end_sec": (n.end_sec + shift) if n.end_sec else None})
+            for n in parsed.notes_by_player["main"]
+        ]
+        cache.save_chart(
+            ChartData(
+                video_id=vid,
+                playfield_id="p1",
+                label="S19",
+                mode="single",
+                scroll_segments=[ScrollSegment(start_sec=0.0, end_sec=20.0, norm_vy_per_sec=0.8)],
+                notes=shifted,
+            )
+        )
+
+    app = create_app(storage=cache, web_dir=tmp_path)
+    client = TestClient(app)
+
+    r_prev = client.get("/api/simfiles/batch-preview")
+    assert r_prev.status_code == 200
+    prev = r_prev.json()
+    assert prev["available"] is True
+    assert len(prev["items"]) == 2
+    for it in prev["items"]:
+        assert it["current_source"] == "vision"
+        assert it["auto_match"] is not None
+        assert it["auto_match"]["title"] == "Re : End of a Dream"
+        assert it["auto_match"]["chart_labels"] == "S19"
+
+    apply_items = [
+        {
+            "video_id": it["video_id"],
+            "song_path": it["auto_match"]["path"],
+            "chart_assignments": it["auto_match"]["chart_assignments"],
+            "speed_scale": 1.0,
+        }
+        for it in prev["items"]
+    ]
+    r_apply = client.post("/api/simfiles/batch-apply", json={"items": apply_items, "strict": False})
+    assert r_apply.status_code == 200
+    res = r_apply.json()
+    assert len(res["applied"]) == 2
+    assert not res["errors"]
+    assert cache.load_chart("v_a", "p1").chart_source == "simfile"
+    assert cache.load_chart("v_b", "p1").chart_source == "simfile"

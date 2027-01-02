@@ -15,7 +15,12 @@ from piufeets.footing.solver import resolve_coop_spacing, solve_footing
 from piufeets.ingest.downloader import expand_youtube_playlist
 from piufeets.models import ChartData, ChartNote, FootSide, FootingPlan, LayoutData, StyleConfig
 from piufeets.server.jobs import JobManager
-from piufeets.simfiles.catalog import get_simfiles_dir, load_local_index, search_songs
+from piufeets.simfiles.catalog import (
+    get_simfiles_dir,
+    load_local_index,
+    match_video_to_simfile,
+    search_songs,
+)
 from piufeets.simfiles.sync import build_sync_trace_from_charts, sync_simfile_for_layout
 from piufeets.storage import CacheStorage
 
@@ -61,6 +66,28 @@ class ApplySimfileRequest(BaseModel):
     ssc_text: str | None = None
     chart_assignments: dict[str, int]
     speed_scale: float = 1.0
+
+
+class BatchSimfileItem(BaseModel):
+    video_id: str
+    song_path: str
+    chart_assignments: dict[str, int]
+    speed_scale: float = 1.0
+
+
+class BatchSimfileApplyRequest(BaseModel):
+    items: list[BatchSimfileItem]
+    strict: bool = False
+
+
+def _summarize_chart_labels(song: dict, chart_assignments: dict[str, int]) -> str:
+    by_idx = {c["i"]: c.get("l") or c.get("d") or f"#{c['i']}" for c in song.get("charts", [])}
+    labels: list[str] = []
+    for k in sorted(chart_assignments.keys()):
+        lbl = by_idx.get(chart_assignments[k])
+        if lbl:
+            labels.append(str(lbl))
+    return ", ".join(labels)
 
 
 def _file_chunk_iterator(path: Path, start: int, end: int, chunk_size: int = 1024 * 256) -> Iterator[bytes]:
@@ -131,6 +158,162 @@ def create_app(
             "total_songs": len(index.get("songs", [])),
             "songs": songs,
         }
+
+    @app.get("/api/simfiles/batch-preview")
+    def api_simfiles_batch_preview() -> dict:
+        index = load_local_index()
+        if index is None:
+            return {"available": False, "total_songs": 0, "items": []}
+        items: list[dict] = []
+        for meta in cache.list_videos():
+            layout = cache.load_layout(meta.video_id)
+            if layout is None:
+                continue
+            charts = cache.load_all_charts(meta.video_id)
+            if not charts:
+                continue
+            current_source = "vision"
+            current_ref: dict | None = None
+            for ch in charts.values():
+                if ch.chart_source == "simfile":
+                    current_source = "simfile"
+                    if ch.simfile_ref is not None and current_ref is None:
+                        current_ref = ch.simfile_ref.model_dump()
+            match = match_video_to_simfile(
+                index,
+                meta.title,
+                difficulty_hints=meta.difficulty_hints,
+                layout=layout,
+            )
+            auto_match: dict | None = None
+            if match is not None:
+                song = match.song
+                auto_match = {
+                    "song_id": song["id"],
+                    "path": song["path"],
+                    "title": song["title"],
+                    "artist": song.get("artist", ""),
+                    "series": song.get("series", ""),
+                    "chart_assignments": match.chart_assignments,
+                    "chart_labels": _summarize_chart_labels(song, match.chart_assignments),
+                }
+            items.append(
+                {
+                    "video_id": meta.video_id,
+                    "title": meta.title,
+                    "source_type": meta.source_type,
+                    "layout_type": layout.layout_type,
+                    "playfields": [
+                        {"id": pf.id, "label": pf.label or pf.id.upper(), "mode": pf.mode}
+                        for pf in layout.playfields
+                    ],
+                    "current_source": current_source,
+                    "current_ref": current_ref,
+                    "auto_match": auto_match,
+                }
+            )
+        return {
+            "available": True,
+            "total_songs": len(index.get("songs", [])),
+            "items": items,
+        }
+
+    @app.post("/api/simfiles/batch-apply")
+    async def api_simfiles_batch_apply(req: BatchSimfileApplyRequest) -> dict:
+        def _run_batch() -> dict:
+            sim_root = get_simfiles_dir().resolve()
+            index = load_local_index()
+            songs_by_path = {s.get("path"): s for s in (index.get("songs", []) if index else [])}
+            applied: list[dict] = []
+            skipped: list[dict] = []
+            errors: list[dict] = []
+
+            for item in req.items:
+                vid = (item.video_id or "").strip()
+                if not vid:
+                    errors.append({"video_id": vid, "error": "video_id가 비어 있습니다."})
+                    continue
+                layout = cache.load_layout(vid)
+                if layout is None:
+                    errors.append({"video_id": vid, "error": "레이아웃 데이터를 찾을 수 없습니다."})
+                    continue
+                if not item.song_path:
+                    errors.append({"video_id": vid, "error": "song_path가 비어 있습니다."})
+                    continue
+                ssc_file = (sim_root / item.song_path).resolve()
+                if sim_root not in ssc_file.parents and ssc_file != sim_root:
+                    errors.append({"video_id": vid, "error": "잘못된 채보 경로입니다."})
+                    continue
+                if not ssc_file.exists():
+                    errors.append({"video_id": vid, "error": f".ssc 파일을 찾을 수 없습니다: {item.song_path}"})
+                    continue
+
+                sync_trace = cache.load_sync_trace(vid)
+                if sync_trace is None:
+                    existing_charts = cache.load_all_charts(vid)
+                    if not existing_charts:
+                        errors.append({"video_id": vid, "error": "싱크 기준 채보 또는 트레이스를 찾을 수 없습니다."})
+                        continue
+                    sync_trace = build_sync_trace_from_charts(vid, existing_charts, layout)
+
+                song_meta = songs_by_path.get(item.song_path) or {
+                    "id": item.song_path,
+                    "path": item.song_path,
+                    "title": ssc_file.stem,
+                }
+                ssc_text = ssc_file.read_text(encoding="utf-8", errors="replace")
+                speed_scale = max(0.85, min(1.15, float(item.speed_scale or 1.0)))
+
+                try:
+                    charts, sync_info = sync_simfile_for_layout(
+                        ssc_text=ssc_text,
+                        song_meta=song_meta,
+                        chart_assignments=item.chart_assignments,
+                        layout=layout,
+                        trace=sync_trace,
+                        video_id=vid,
+                        speed_scale=speed_scale,
+                        strict=req.strict,
+                    )
+                except Exception as exc:
+                    errors.append({"video_id": vid, "error": str(exc)})
+                    continue
+
+                if charts is None:
+                    if sync_info.get("reason") == "low_confidence":
+                        skipped.append(
+                            {
+                                "video_id": vid,
+                                "reason": "low_confidence",
+                                "z_score": sync_info.get("z_score"),
+                            }
+                        )
+                    else:
+                        errors.append({"video_id": vid, "error": f"싱크 정렬 실패: {sync_info.get('reason', sync_info)}"})
+                    continue
+
+                cache.clear_charts(vid)
+                for ch in charts.values():
+                    cache.save_chart(ch)
+                cache.save_overrides(vid, {})
+
+                first_ch = next(iter(charts.values()))
+                ref = first_ch.simfile_ref
+                total_notes = sum(len(c.notes) for c in charts.values())
+                applied.append(
+                    {
+                        "video_id": vid,
+                        "song_title": song_meta.get("title", ""),
+                        "chart_labels": _summarize_chart_labels(song_meta, item.chart_assignments),
+                        "note_count": total_notes,
+                        "delta_t": ref.sync_offset_sec if ref else 0.0,
+                        "z_score": ref.sync_confidence if ref else 0.0,
+                    }
+                )
+
+            return {"applied": applied, "skipped": skipped, "errors": errors}
+
+        return await asyncio.to_thread(_run_batch)
 
     @app.get("/api/videos")
     def list_videos() -> list[dict]:
